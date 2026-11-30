@@ -7,37 +7,59 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
-import { Plus, Trash2 } from "lucide-react";
+import { History, Plus, Trash2 } from "lucide-react";
 import type { MealEntry } from "@/db/schema";
 import type { MealPhotoDto } from "@/lib/meal-photo";
+import {
+  filterReusableMeals,
+  findLatestSameMeal,
+  type RecentMealGroup,
+} from "@/lib/meal-reuse";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api-client";
 import type { MealType } from "@/lib/nutrition";
 import { FoodPicker } from "./food-picker";
 import { MealPhotoGallery } from "./meal-photo-gallery";
+import {
+  MealHistoryReuseDialog,
+  MealQuickReuseCard,
+  MealReuseUncertainBanner,
+  mealSourceKey,
+  useMealReuse,
+} from "./meal-reuse-controls";
 import { MEAL_STYLES } from "./meal-styles";
 
 export function MealSection({
   date,
+  today,
   mealType,
   label,
   entries,
   photos,
+  recentMeals,
   canRecord,
 }: {
   date: string;
+  today: string;
   mealType: MealType;
   label: string;
   entries: MealEntry[];
   photos: MealPhotoDto[];
+  recentMeals: RecentMealGroup[];
   canRecord: boolean;
 }) {
   const router = useRouter();
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editGrams, setEditGrams] = useState(0);
   const [busy, setBusy] = useState(false);
+
+  const reuse = useMealReuse({ date, today, mealType, mealLabel: label });
+  const latestSameMeal = findLatestSameMeal(recentMeals, date, mealType);
+  const allReusableMeals = filterReusableMeals(recentMeals, date, mealType, "all");
+  const canReuse = canRecord && allReusableMeals.length > 0;
 
   const kcalTotal = Math.round(entries.reduce((s, e) => s + e.calories, 0));
   const style = MEAL_STYLES[mealType];
@@ -88,20 +110,65 @@ export function MealSection({
             <p className="mt-1 text-xs tabular-nums text-muted-foreground">{entries.length > 0 ? `${entries.length} 项食物 · ${kcalTotal} 千卡` : photos.length > 0 ? "已记录照片 · 尚未添加食物" : "等待记录"}</p>
           </div>
         </div>
-        <Button size="sm" variant="secondary" disabled={!canRecord} onClick={() => setPickerOpen(true)}>
-          <Plus className="size-4" aria-hidden />
-          添加
-        </Button>
+        <div className="flex shrink-0 items-center gap-2">
+          {canReuse && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={reuse.busy}
+              onClick={() => setHistoryOpen(true)}
+              aria-label={`复用历史餐次到${label}`}
+            >
+              <History className="size-3.5" aria-hidden />
+              复用
+            </Button>
+          )}
+          <Button size="sm" variant="secondary" disabled={!canRecord} onClick={() => setPickerOpen(true)}>
+            <Plus className="size-4" aria-hidden />
+            添加
+          </Button>
+        </div>
       </div>
 
       <div className="px-4 pb-4 sm:px-5">
         <MealPhotoGallery date={date} mealType={mealType} mealLabel={label} photos={photos} disabled={!canRecord} />
         {!canRecord && <p className="mt-2 text-xs text-muted-foreground">不能记录未来日期</p>}
+        {reuse.uncertainAttempt && (
+          <div className="mt-3">
+            <MealReuseUncertainBanner
+              attempt={reuse.uncertainAttempt}
+              copying={reuse.busy}
+              onRetry={() => void reuse.retryUncertain()}
+              onRefresh={reuse.refreshToVerify}
+            />
+          </div>
+        )}
       </div>
 
       {/* 记录列表 */}
       {entries.length === 0 ? (
-        <button type="button" disabled={!canRecord} onClick={() => setPickerOpen(true)} className="flex min-h-22 w-full items-center justify-center gap-2 px-4 py-5 text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-primary"><Plus className="size-3.5" aria-hidden />添加食物，记录这一餐</button>
+        <div className="space-y-2 border-t px-4 py-4 sm:px-5">
+          {canRecord && latestSameMeal && (
+            <MealQuickReuseCard
+              source={latestSameMeal}
+              today={today}
+              totalReusableCount={allReusableMeals.length}
+              copying={reuse.copyingKey === mealSourceKey(latestSameMeal)}
+              disabled={reuse.busy || reuse.uncertainAttempt !== null}
+              onCopy={() => void reuse.copyMeal(latestSameMeal)}
+              onOpenHistory={() => setHistoryOpen(true)}
+            />
+          )}
+          <button
+            type="button"
+            disabled={!canRecord}
+            onClick={() => setPickerOpen(true)}
+            className="flex min-h-14 w-full items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-3 text-xs text-muted-foreground transition-colors hover:bg-muted/50 hover:text-primary disabled:pointer-events-none"
+          >
+            <Plus className="size-3.5" aria-hidden />
+            {canRecord && latestSameMeal ? "或单独添加食物" : "添加食物，记录这一餐"}
+          </button>
+        </div>
       ) : (
         <ul className="divide-y">
           {entries.map((e) => (
@@ -178,6 +245,16 @@ export function MealSection({
         mealLabel={label}
         open={pickerOpen}
         onOpenChange={setPickerOpen}
+      />
+      <MealHistoryReuseDialog
+        open={historyOpen}
+        onOpenChange={setHistoryOpen}
+        date={date}
+        today={today}
+        mealType={mealType}
+        mealLabel={label}
+        recentMeals={recentMeals}
+        reuse={reuse}
       />
     </section>
   );

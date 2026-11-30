@@ -7,7 +7,7 @@
 import { and, count, eq, inArray, isNull } from "drizzle-orm";
 import { MEAL_ORDER } from "@/lib/nutrition";
 import { db } from "@/db";
-import { mealEntry, mealPhoto, measurement, supplementIntake, user } from "@/db/schema";
+import { mealCopyRequest, mealEntry, mealPhoto, measurement, supplementIntake, user } from "@/db/schema";
 import { deletePhotoObjectsBestEffort } from "./meal-photos";
 
 export type RecordCounts = {
@@ -60,6 +60,7 @@ export async function clearAllRecords(userId: string): Promise<RecordCounts> {
       .from(mealPhoto).where(mealPhotosForUser).for("update");
     const [photosResult] = await tx.delete(mealPhoto).where(mealPhotosForUser);
     const [mealsResult] = await tx.delete(mealEntry).where(eq(mealEntry.userId, userId));
+    await tx.delete(mealCopyRequest).where(eq(mealCopyRequest.userId, userId));
     const [measurementsResult] = await tx.delete(measurement).where(eq(measurement.userId, userId));
     const [supplementsResult] = await tx.delete(supplementIntake).where(eq(supplementIntake.userId, userId));
     return {

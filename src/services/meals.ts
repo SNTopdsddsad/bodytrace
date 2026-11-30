@@ -4,10 +4,19 @@
  * “服务层”是专门放业务逻辑的地方：页面（展示）和 API（给 app 调）都调用
  * 这里的函数，保证两边行为完全一致，规则只写一遍。
  */
-import { and, asc, eq, getTableColumns, gte, lte, sql } from "drizzle-orm";
+import { createHash, randomUUID } from "node:crypto";
+import { and, asc, desc, eq, getTableColumns, gte, inArray, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { food, mealEntry } from "@/db/schema";
+import { food, mealCopyRequest, mealEntry, user } from "@/db/schema";
+import { shiftDate } from "@/lib/date";
+import {
+  RECENT_MEALS_DEFAULT_DAYS,
+  RECENT_MEALS_MAX_DAYS,
+  groupRecentMealEntries,
+  mealCopySchema,
+  type RecentMealGroup,
+} from "@/lib/meal-reuse";
 import { MEAL_ORDER, MEAL_LABELS, ZERO_MACRO, addMacro, round1, scaleMacro } from "@/lib/nutrition";
 import type { MacroLike, MealType } from "@/lib/nutrition";
 import { getGoals } from "./goals";
@@ -47,6 +56,24 @@ export const mealCreateSchema = z.union([
 export const mealPatchSchema = z.object({
   grams: z.number().min(1).max(5000),
 });
+
+export { mealCopySchema };
+
+export class MealCopyNotFound extends Error {}
+export class MealCopyConflict extends Error {}
+
+function mealCopyPayloadHash(input: z.infer<typeof mealCopySchema>): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify({
+        date: input.date,
+        mealType: input.mealType,
+        sourceDate: input.sourceDate,
+        sourceMealType: input.sourceMealType,
+      }),
+    )
+    .digest("hex");
+}
 
 /** 添加一条饮食记录：按食物库或一次性每 100g 营养基准折算 → 存快照。 */
 export async function addEntry(
@@ -147,8 +174,183 @@ export async function getDayEntries(
     .select(entryColumns)
     .from(mealEntry)
     .where(and(eq(mealEntry.userId, userId), eq(mealEntry.date, date)))
-    .orderBy(asc(mealEntry.createdAt));
+    .orderBy(asc(mealEntry.createdAt), asc(mealEntry.id));
   return entries;
+}
+
+/**
+ * 查询某日期往前近 N 天（含当天）的历史餐次摘要，按日期倒序、餐次正序排列。
+ * 若指定 mealType，只返回该餐次且自动排除 (date, mealType) 自身。
+ */
+export async function getRecentMeals(
+  userId: string,
+  date: string,
+  options?: { days?: number; mealType?: MealType },
+): Promise<RecentMealGroup[]> {
+  const days = Math.max(
+    1,
+    Math.min(RECENT_MEALS_MAX_DAYS, Math.trunc(options?.days ?? RECENT_MEALS_DEFAULT_DAYS)),
+  );
+  const fromDate = shiftDate(date, -(days - 1));
+  const conditions = [
+    eq(mealEntry.userId, userId),
+    gte(mealEntry.date, fromDate),
+    lte(mealEntry.date, date),
+  ];
+  if (options?.mealType) {
+    conditions.push(eq(mealEntry.mealType, options.mealType));
+  }
+
+  const rows = await db
+    .select({
+      id: mealEntry.id,
+      date: mealEntry.date,
+      mealType: mealEntry.mealType,
+      foodId: mealEntry.foodId,
+      name: mealEntry.name,
+      grams: mealEntry.grams,
+      calories: mealEntry.calories,
+      protein: mealEntry.protein,
+      carbs: mealEntry.carbs,
+      fat: mealEntry.fat,
+    })
+    .from(mealEntry)
+    .where(and(...conditions))
+    .orderBy(desc(mealEntry.date), asc(mealEntry.createdAt), asc(mealEntry.id));
+
+  return groupRecentMealEntries(
+    rows,
+    options?.mealType ? { excludeSlot: { date, mealType: options.mealType } } : undefined,
+  );
+}
+
+/**
+ * 原子复制历史某一餐到目标日期与餐次：
+ * - 沿用源记录当时的名称与营养基准（支持已删食物、旧行回填基准及 AI 一次性快照）；
+ * - 仅复制食物条目，不复制餐次照片；
+ * - 按 (userId, requestId) 幂等，与一键清空共享用户行锁顺序。
+ */
+export async function copyMealEntries(
+  userId: string,
+  input: z.infer<typeof mealCopySchema>,
+): Promise<{ entries: MealEntry[]; created: boolean }> {
+  const payloadHash = mealCopyPayloadHash(input);
+
+  return db.transaction(async (tx) => {
+    const [owner] = await tx
+      .select({ id: user.id })
+      .from(user)
+      .where(eq(user.id, userId))
+      .for("update");
+    if (!owner) {
+      throw new MealCopyNotFound("用户不存在");
+    }
+
+    const [existingRequest] = await tx
+      .select()
+      .from(mealCopyRequest)
+      .where(
+        and(
+          eq(mealCopyRequest.userId, userId),
+          eq(mealCopyRequest.requestId, input.requestId),
+        ),
+      );
+
+    if (existingRequest) {
+      if (existingRequest.payloadHash !== payloadHash) {
+        throw new MealCopyConflict("本次复用请求标识已用于其他餐次，请重新操作。");
+      }
+      const savedIds = Array.isArray(existingRequest.entryIds) ? existingRequest.entryIds : [];
+      if (savedIds.length === 0) {
+        throw new MealCopyConflict("这次复用的记录已删除，请重新操作。");
+      }
+      const existingRows = await tx
+        .select(entryColumns)
+        .from(mealEntry)
+        .where(and(eq(mealEntry.userId, userId), inArray(mealEntry.id, savedIds)));
+      if (existingRows.length === 0) {
+        throw new MealCopyConflict("这次复用的记录已删除，请重新操作。");
+      }
+      const byId = new Map(existingRows.map((row) => [row.id, row]));
+      const ordered = savedIds
+        .map((id) => byId.get(id))
+        .filter((row): row is MealEntry => row !== undefined);
+      return { entries: ordered, created: false };
+    }
+
+    const sourceRows = await tx
+      .select({ ...entryColumns, nutritionBasis })
+      .from(mealEntry)
+      .where(
+        and(
+          eq(mealEntry.userId, userId),
+          eq(mealEntry.date, input.sourceDate),
+          eq(mealEntry.mealType, input.sourceMealType),
+        ),
+      )
+      .orderBy(asc(mealEntry.createdAt), asc(mealEntry.id));
+
+    if (sourceRows.length === 0) {
+      throw new MealCopyNotFound("该历史餐次没有可复用的食物记录");
+    }
+
+    const referencedFoodIds = Array.from(
+      new Set(
+        sourceRows
+          .map((row) => row.foodId)
+          .filter((foodId): foodId is string => typeof foodId === "string"),
+      ),
+    );
+    const aliveFoodIds = new Set<string>();
+    if (referencedFoodIds.length > 0) {
+      const foodRows = await tx
+        .select({ id: food.id })
+        .from(food)
+        .where(and(eq(food.userId, userId), inArray(food.id, referencedFoodIds)))
+        .for("share");
+      for (const row of foodRows) aliveFoodIds.add(row.id);
+    }
+
+    const baseTimeMs = Date.now();
+    const newEntries = sourceRows.map((source, index) => {
+      const id = randomUUID();
+      const basis = source.nutritionBasis ?? snapshot(source, source.grams);
+      return {
+        id,
+        userId,
+        date: input.date,
+        mealType: input.mealType,
+        foodId: source.foodId && aliveFoodIds.has(source.foodId) ? source.foodId : null,
+        name: source.name,
+        grams: source.grams,
+        nutritionBasis: basis,
+        calories: source.calories,
+        protein: source.protein,
+        carbs: source.carbs,
+        fat: source.fat,
+        createdAt: new Date(baseTimeMs + index),
+      };
+    });
+
+    await tx.insert(mealEntry).values(newEntries);
+    const entryIds = newEntries.map((row) => row.id);
+    await tx.insert(mealCopyRequest).values({
+      userId,
+      requestId: input.requestId,
+      payloadHash,
+      entryIds,
+    });
+
+    const insertedRows = await tx
+      .select(entryColumns)
+      .from(mealEntry)
+      .where(and(eq(mealEntry.userId, userId), inArray(mealEntry.id, entryIds)));
+    const byId = new Map(insertedRows.map((row) => [row.id, row]));
+    const ordered = entryIds
+      .map((id) => byId.get(id))
+      .filter((row): row is MealEntry => row !== undefined);
+    return { entries: ordered, created: true };
+  });
 }
 
 export type DaySummary = {

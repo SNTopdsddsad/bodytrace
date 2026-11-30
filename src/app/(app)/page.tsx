@@ -2,9 +2,10 @@ import { redirect } from "next/navigation";
 import { EditorialJournal } from "@/components/app/editorial-journal";
 import { getSession } from "@/lib/api-auth";
 import { isValidDateStr, todayStr } from "@/lib/date";
+import { RECENT_MEALS_DEFAULT_DAYS } from "@/lib/meal-reuse";
 import type { MealType } from "@/lib/nutrition";
 import { listFoods, listRecentFoods } from "@/services/foods";
-import { getDaySummary } from "@/services/meals";
+import { getDaySummary, getRecentMeals } from "@/services/meals";
 import { getMeasurementDashboard, getRecentBloodPressure } from "@/services/measurements";
 import { getProfile } from "@/services/profile";
 import { getRecordCounts } from "@/services/records";
@@ -53,6 +54,7 @@ export default async function HomePage({
   const userId = session.user.id;
   const [
     daySummary,
+    recentMeals,
     recentFoods,
     myFoods,
     measurementData,
@@ -62,6 +64,7 @@ export default async function HomePage({
     recordCounts,
   ] = await Promise.all([
     getDaySummary(userId, date),
+    getRecentMeals(userId, date, { days: RECENT_MEALS_DEFAULT_DAYS }),
     listRecentFoods(userId, 12),
     listFoods(userId),
     getMeasurementDashboard(userId, "30"),
@@ -79,6 +82,7 @@ export default async function HomePage({
       today={today}
       defaultMeal={inferDefaultMeal()}
       daySummary={daySummary}
+      recentMeals={recentMeals}
       recentFoods={recentFoods}
       myFoods={myFoods}
       measurementData={{ ...measurementData, recentBloodPressure }}

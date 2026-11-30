@@ -6,7 +6,8 @@ import { MealSection } from "@/components/app/meal-section";
 import { PageHeader } from "@/components/app/page-header";
 import { getSession } from "@/lib/api-auth";
 import { formatDateCn, isValidDateStr, todayStr } from "@/lib/date";
-import { getDaySummary } from "@/services/meals";
+import { RECENT_MEALS_DEFAULT_DAYS } from "@/lib/meal-reuse";
+import { getDaySummary, getRecentMeals } from "@/services/meals";
 import Link from "next/link";
 import { redirect } from "next/navigation";
 
@@ -14,8 +15,12 @@ export default async function DiaryPage({ searchParams }: { searchParams: Promis
   const session = await getSession();
   if (!session) redirect("/login");
   const params = await searchParams;
-  const date = typeof params.date === "string" && isValidDateStr(params.date) ? params.date : todayStr();
-  const { totals, goals, byMeal } = await getDaySummary(session.user.id, date);
+  const today = todayStr();
+  const date = typeof params.date === "string" && isValidDateStr(params.date) ? params.date : today;
+  const [{ totals, goals, byMeal }, recentMeals] = await Promise.all([
+    getDaySummary(session.user.id, date),
+    getRecentMeals(session.user.id, date, { days: RECENT_MEALS_DEFAULT_DAYS }),
+  ]);
 
   return (
     <div className="space-y-8">
@@ -33,7 +38,19 @@ export default async function DiaryPage({ searchParams }: { searchParams: Promis
           </CardContent>
         </Card>
         <div className="min-w-0 space-y-4">
-          {byMeal.map((meal) => <MealSection key={`${date}:${meal.mealType}`} date={date} mealType={meal.mealType} label={meal.label} entries={meal.entries} photos={meal.photos} canRecord={date <= todayStr()} />)}
+          {byMeal.map((meal) => (
+            <MealSection
+              key={`${date}:${meal.mealType}`}
+              date={date}
+              today={today}
+              mealType={meal.mealType}
+              label={meal.label}
+              entries={meal.entries}
+              photos={meal.photos}
+              recentMeals={recentMeals}
+              canRecord={date <= today}
+            />
+          ))}
         </div>
       </div>
     </div>

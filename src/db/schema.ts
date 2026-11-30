@@ -149,6 +149,27 @@ export const mealEntry = mysqlTable(
   (t) => [index("meal_entry_user_date_idx").on(t.userId, t.date)],
 );
 
+/** 餐次复用幂等记录：按 (userId, requestId) 防止弱网重试重复写入同一餐。 */
+export const mealCopyRequest = mysqlTable(
+  "bodytrace_meal_copy_request",
+  {
+    userId: varchar("user_id", { length: 255 }).notNull(),
+    requestId: varchar("request_id", { length: 36 }).notNull(),
+    payloadHash: varchar("payload_hash", { length: 64 }).notNull(),
+    entryIds: json("entry_ids").$type<string[]>().notNull(),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.requestId] }),
+    foreignKey({
+      name: "meal_copy_request_user_fk",
+      columns: [t.userId],
+      foreignColumns: [user.id],
+    }).onDelete("cascade"),
+    check("meal_copy_request_entries_valid", sql`JSON_TYPE(${t.entryIds}) = 'ARRAY'`),
+  ],
+);
+
 /**
  * 饮食照片归属用户、日期与餐次，每餐最多 6 张有效照片。
  * 与食物记录独立。照片表兼容历史身材照分组，清空记录仅处理餐次照片。

@@ -15,6 +15,8 @@
     "test:openapi": "node --test scripts/openapi.test.mjs",
     "test:meal-photo": "node --test scripts/meal-photo.test.mjs scripts/meal-photo-client.test.mjs scripts/meal-photo-ui.test.mjs scripts/meal-photo-service.test.mjs scripts/meal-photo-route.test.mjs",
     "test:meal-photo-integration": "node scripts/meal-photo-integration-test.mjs",
+    "test:meal-reuse": "node --test scripts/meal-reuse.test.mjs scripts/meal-reuse-ui.test.mjs",
+    "test:meal-reuse-integration": "node scripts/meal-reuse-integration-test.mjs",
     "test:request-timeout": "node --test scripts/request-timeout.test.mjs",
     "test:password-reset": "node scripts/password-reset-test.mjs",
     "test:mysql": "node scripts/mysql-integration-test.mjs",

@@ -19,8 +19,9 @@ import {
 } from "@asteasolutions/zod-to-openapi";
 import { z } from "zod";
 import { todayStr } from "@/lib/date";
+import { RECENT_MEALS_DEFAULT_DAYS, RECENT_MEALS_MAX_DAYS } from "@/lib/meal-reuse";
 import { MEAL_ORDER } from "@/lib/nutrition";
-import { mealCreateSchema, mealPatchSchema } from "@/services/meals";
+import { mealCopySchema, mealCreateSchema, mealPatchSchema } from "@/services/meals";
 import { mealSlotSchema } from "@/services/meal-slot";
 import { foodInputSchema, foodPatchSchema } from "@/services/foods";
 import { goalsSchema } from "@/services/goals";
@@ -135,6 +136,30 @@ const MealEntry = registry.register(
     carbs: z.number(),
     fat: z.number(),
     createdAt: dateTime,
+  }),
+);
+const RecentMealItem = registry.register(
+  "RecentMealItem",
+  z.object({
+    id: uuid,
+    foodId: uuid.nullable(),
+    name: z.string(),
+    grams: z.number(),
+    calories: z.number(),
+    protein: z.number(),
+    carbs: z.number(),
+    fat: z.number(),
+  }),
+);
+const RecentMealGroup = registry.register(
+  "RecentMealGroup",
+  z.object({
+    date: z.string(),
+    mealType: z.enum(MEAL_ORDER),
+    label: z.string(),
+    itemCount: z.number().int(),
+    totals: Macro,
+    items: z.array(RecentMealItem),
   }),
 );
 const MealPhoto = registry.register(
@@ -630,6 +655,70 @@ registry.registerPath({
       description: "食物不存在或非本人",
       content: { "application/json": { schema: ApiError } },
     },
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/v1/meals/recent",
+  operationId: "listRecentMeals",
+  tags: ["饮食记录"],
+  summary: "查询近 N 天可复用的历史餐次",
+  description:
+    `返回基准日期往前近 N 天（含当天，默认 ${RECENT_MEALS_DEFAULT_DAYS} 天，最多 ${RECENT_MEALS_MAX_DAYS} 天）按日期与餐次分组的非空历史记录，按日期倒序、同日早/午/晚/加餐顺序排列。传入 mealType 时仅返回该餐次并自动排除基准日期当天同餐次。`,
+  request: {
+    query: z.object({
+      date: z.string().optional().describe("基准日期 YYYY-MM-DD，省略默认应用时区今天"),
+      days: z.coerce
+        .number()
+        .int()
+        .min(1)
+        .max(RECENT_MEALS_MAX_DAYS)
+        .optional()
+        .default(RECENT_MEALS_DEFAULT_DAYS),
+      mealType: z.enum(MEAL_ORDER).optional().describe("可选；按餐次筛选并排除 (date, mealType) 自身"),
+    }),
+  },
+  responses: {
+    "200": {
+      description: "历史餐次摘要列表",
+      content: {
+        "application/json": {
+          schema: z.object({
+            date: z.string(),
+            days: z.number().int(),
+            meals: z.array(RecentMealGroup),
+          }),
+        },
+      },
+    },
+    "400": { description: "date、days 或 mealType 参数非法", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/v1/meals/copy",
+  operationId: "copyMealEntries",
+  tags: ["饮食记录"],
+  summary: "一键复用历史某一餐到目标日期与餐次",
+  description:
+    "在单事务内复制源餐次的全部食物条目，沿用源记录当时的名称与营养基准（支持已删食物、旧记录与 AI 一次性快照），不复制餐次照片。以 requestId 在当前用户内幂等：首次 201，相同载荷重放 200，同编号换餐次或已全删返回 409；禁止复制同一天同一餐次到自身，目标日期拒绝未来日期。",
+  request: { body: { required: true, content: { "application/json": { schema: mealCopySchema } } } },
+  responses: {
+    "201": {
+      description: "首次复制成功",
+      content: { "application/json": { schema: z.object({ entries: z.array(MealEntry) }) } },
+    },
+    "200": {
+      description: "幂等重放，返回原复制生成的记录",
+      content: { "application/json": { schema: z.object({ entries: z.array(MealEntry) }) } },
+    },
+    "400": { description: "参数校验失败、未来日期或复制到自身", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录或 Origin 校验失败", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "源历史餐次没有食物记录", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "requestId 冲突或对应复制记录已全部删除", content: { "application/json": { schema: ApiError } } },
   },
 });
 

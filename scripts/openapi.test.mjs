@@ -14,6 +14,7 @@ const requiredBodies = [
   ["post", "/api/v1/foods"],
   ["patch", "/api/v1/foods/{id}"],
   ["post", "/api/v1/meals"],
+  ["post", "/api/v1/meals/copy"],
   ["patch", "/api/v1/meals/{id}"],
   ["post", "/api/v1/meal-photos"],
   ["put", "/api/v1/goals"],
@@ -60,4 +61,10 @@ test("移动客户端契约保留号码约束、密码重置响应和可空字�
   assert.deepEqual(responseSchema("/api/auth/reset-password", "post").required, ["status"]);
   assert.ok(document.components.schemas.ReferenceFood.properties.category.type.includes("null"));
   assert.ok(responseSchema("/api/v1/meal-photos", "get").properties.photo.anyOf.some(schema => schema.type === "null"));
+  const mealCopySchema = document.paths["/api/v1/meals/copy"].post.requestBody.content["application/json"].schema;
+  assert.equal(mealCopySchema.additionalProperties, false);
+  assert.deepEqual(
+    new Set(mealCopySchema.required),
+    new Set(["date", "mealType", "requestId", "sourceDate", "sourceMealType"]),
+  );
 });

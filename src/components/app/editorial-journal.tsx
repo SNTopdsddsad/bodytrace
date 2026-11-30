@@ -11,6 +11,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { OPEN_MODAL_EVENT, type EditorialModalName } from "@/lib/editorial-events";
+import type { RecentMealGroup } from "@/lib/meal-reuse";
 import type { BloodPressureHistory, MeasurementDashboard } from "@/lib/measurements";
 import { MEAL_LABELS, type MealType } from "@/lib/nutrition";
 import type { BodyProfile } from "@/lib/profile";
@@ -32,6 +33,7 @@ export function EditorialJournal({
   today,
   defaultMeal,
   daySummary,
+  recentMeals,
   recentFoods,
   myFoods,
   measurementData,
@@ -45,6 +47,7 @@ export function EditorialJournal({
   today: string;
   defaultMeal: MealType;
   daySummary: DaySummary;
+  recentMeals: RecentMealGroup[];
   recentFoods: Food[];
   myFoods: Food[];
   measurementData: MeasurementDashboard & { recentBloodPressure: BloodPressureHistory };
@@ -185,8 +188,10 @@ export function EditorialJournal({
         >
           <EditorialMealsStream
             date={date}
+            today={today}
             canRecord={canRecord}
             byMeal={daySummary.byMeal}
+            recentMeals={recentMeals}
             myFoods={myFoods}
             targetMeal={targetMeal}
             onPickMeal={handlePickMeal}

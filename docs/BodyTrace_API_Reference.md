@@ -276,6 +276,62 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
 
 删除一条记录，返回 `{ "ok": true }`；不存在（含重复删除）返回 404。该餐的照片及删除标记不受影响，即使删除最后一条食物记录也保留照片。
 
+### GET /api/v1/meals/recent
+
+查询某基准日期往前近 N 天（含当天）可复用的历史餐次摘要，按日期倒序、同日早/午/晚/加餐顺序排列，每餐内保留原条目顺序。
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `date` | 否 | 合法日历日期 `YYYY-MM-DD`，省略默认应用时区今天；非法返回 400 |
+| `days` | 否 | `1–30` 的整数，默认 `14`。传 `1` 只查基准日，默认窗口从基准日前 13 天起算。非法返回 400 |
+| `mealType` | 否 | `breakfast` / `lunch` / `dinner` / `snack`；传入时仅返回该餐次并自动排除 `(date, mealType)` 自身 |
+
+```json
+{
+  "date": "2026-10-18",
+  "days": 14,
+  "meals": [
+    {
+      "date": "2026-10-17",
+      "mealType": "breakfast",
+      "label": "早餐",
+      "itemCount": 2,
+      "totals": { "calories": 386, "protein": 31.2, "carbs": 42, "fat": 9.8 },
+      "items": [
+        { "id": "5a1f7c2e-1111-4c8a-9d3d-2f4b5a6c7d8e", "foodId": "0b6b2c6e-6d61-4b0f-9e6f-0b9e6f0b9e6f", "name": "鸡蛋", "grams": 100, "calories": 156, "protein": 12.8, "carbs": 2.4, "fat": 11.1 }
+      ]
+    }
+  ]
+}
+```
+
+### POST /api/v1/meals/copy
+
+将某历史餐次的全部食物条目在单事务内原子复制到目标日期与餐次，沿用源记录当时的名称与营养基准（支持已删除食物、迁移前旧记录和 AI 一次性快照），不复制餐次照片。请求体拒绝多余字段，按当前用户内的 `requestId` 幂等：
+
+```json
+{
+  "requestId": "7f3a9c1e-3333-4d8a-b6f5-9e8d7c6b5a4f",
+  "date": "2026-10-18",
+  "mealType": "breakfast",
+  "sourceDate": "2026-10-17",
+  "sourceMealType": "breakfast"
+}
+```
+
+| 字段 | 类型 | 校验 |
+| --- | --- | --- |
+| `requestId` | UUID | 必填，当前用户内唯一；重试复用同一编号 |
+| `date` | string | 目标业务日期，合法日历日期且不能是未来日期 |
+| `mealType` | enum | 目标餐次：`breakfast` / `lunch` / `dinner` / `snack` |
+| `sourceDate` | string | 源历史日期，合法日历日期 |
+| `sourceMealType` | enum | 源餐次；禁止与 `(date, mealType)` 完全相同（400） |
+
+- 首次复制成功返回 `201 { entries }`（数组顺序与源餐一致，不含 `photos` 与内部 `nutritionBasis`）。
+- 相同用户、相同 `requestId` 与相同载荷重放返回 `200 { entries }`，不重复创建记录。
+- 源历史餐次为空返回 `404`。
+- `requestId` 已用于其他餐次、或该次复制生成的记录已全部删除时返回 `409`。
+
 ### 饮食照片接口
 
 上传、按请求编号核对和删除的响应均带 `Cache-Control: private, no-store`，包括错误响应。
@@ -619,7 +675,7 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 一键清空当前用户的**全部饮食记录、餐次照片、身体指标与补剂服用记录**：同一事务内硬删除，包含此前软删除行。个人食物库、个人补剂库配置、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时返回数量 0。清空与照片写入先锁同一用户行，在事务内取得对象 key 并删除记录，COS 对象在事务提交后批量清理；对象清理失败只记录日志，不影响清空结果。
 
-返回的 `cleared.measurements` / `cleared.mealPhotos` / `cleared.supplementIntakes` 包括各自已软删除的行，所以可能大于清空前界面可见的记录数。硬删除会清除测量、照片和补剂记录的 `requestId` 占用与删除标记；清空后重放旧新增请求可能重新创建记录，客户端应停止上传、丢弃待重试的旧新增操作并刷新状态。用户行锁只保证事务串行，不会使尚在转码/上传或其他设备保留的旧请求失效；这些请求在清空后提交仍可能创建照片。跨设备阻止恢复需要另外的服务端失效机制。
+返回的 `cleared.measurements` / `cleared.mealPhotos` / `cleared.supplementIntakes` 包括各自已软删除的行，所以可能大于清空前界面可见的记录数。硬删除会清除测量、照片、补剂记录和餐次复用的 `requestId` 占用与删除标记；清空后重放旧新增请求可能重新创建记录，客户端应停止上传、丢弃待重试的旧新增操作并刷新状态。用户行锁只保证事务串行，不会使尚在转码/上传或其他设备保留的旧请求失效；这些请求在清空后提交仍可能创建照片。跨设备阻止恢复需要另外的服务端失效机制。
 
 ```json
 { "ok": true, "cleared": { "mealEntries": 42, "measurements": 17, "mealPhotos": 8, "supplementIntakes": 35 } }

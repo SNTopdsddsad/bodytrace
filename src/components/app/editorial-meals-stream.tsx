@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import NumberFlow from "@number-flow/react";
-import { Camera, ImagePlus, Loader2, Pencil, Plus, X } from "lucide-react";
+import { Camera, History, ImagePlus, Loader2, Pencil, Plus, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { toast } from "sonner";
 import type { Food, MealEntry } from "@/db/schema";
@@ -18,8 +18,20 @@ import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api-client";
 import { MEAL_PHOTO_ACCEPT, MEAL_PHOTO_MAX, type MealPhotoDto } from "@/lib/meal-photo";
 import { prepareMealPhoto, uploadMealPhoto } from "@/lib/meal-photo-client";
+import {
+  filterReusableMeals,
+  findLatestSameMeal,
+  type RecentMealGroup,
+} from "@/lib/meal-reuse";
 import { round1, type MealType } from "@/lib/nutrition";
 import { InlineConfirmButton } from "./inline-confirm-button";
+import {
+  MealHistoryReuseDialog,
+  MealQuickReuseCard,
+  MealReuseUncertainBanner,
+  mealSourceKey,
+  useMealReuse,
+} from "./meal-reuse-controls";
 import { MEAL_STYLES } from "./meal-styles";
 import { SOFT_SPRING, TAB_SPRING, TAP_SPRING } from "./motion-provider";
 
@@ -38,14 +50,18 @@ function validGrams(grams: number) {
 
 function MealCard({
   date,
+  today,
   meal,
+  recentMeals,
   canRecord,
   isTargetMeal,
   foodServingMap,
   onPickMeal,
 }: {
   date: string;
+  today: string;
   meal: MealGroup;
+  recentMeals: RecentMealGroup[];
   canRecord: boolean;
   isTargetMeal: boolean;
   foodServingMap: Map<string, number>;
@@ -59,6 +75,18 @@ function MealCard({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editGrams, setEditGrams] = useState<string>("");
   const [busyEntryId, setBusyEntryId] = useState<string | null>(null);
+
+  // 历史复用状态
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const reuse = useMealReuse({
+    date,
+    today,
+    mealType: meal.mealType,
+    mealLabel: meal.label,
+  });
+  const latestSameMeal = findLatestSameMeal(recentMeals, date, meal.mealType);
+  const allReusableMeals = filterReusableMeals(recentMeals, date, meal.mealType, "all");
+  const canReuse = canRecord && allReusableMeals.length > 0;
 
   // 照片上传与灯箱状态
   const [dragging, setDragging] = useState(false);
@@ -283,6 +311,23 @@ function MealCard({
             </motion.button>
           )}
 
+          {canReuse && (
+            <motion.button
+              type="button"
+              whileHover={{ y: -1 }}
+              whileTap={{ scale: 0.94 }}
+              transition={TAP_SPRING}
+              disabled={reuse.busy}
+              onClick={() => setHistoryOpen(true)}
+              className="inline-flex items-center gap-1 rounded-lg border bg-background px-2 py-1 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:bg-secondary/70 hover:text-foreground disabled:opacity-45"
+              title={`从近 14 天历史餐次复用食物到${meal.label}`}
+              aria-label={`复用历史餐次到${meal.label}`}
+            >
+              <History className="size-3.5" aria-hidden />
+              复用
+            </motion.button>
+          )}
+
           <motion.button
             type="button"
             whileHover={{ y: -1 }}
@@ -437,17 +482,39 @@ function MealCard({
 
       {/* 食物条目列表 */}
       <div className="space-y-2">
+        <MealReuseUncertainBanner
+          attempt={reuse.uncertainAttempt}
+          copying={reuse.busy}
+          onRetry={() => void reuse.retryUncertain()}
+          onRefresh={reuse.refreshToVerify}
+        />
+
         {meal.entries.length === 0 ? (
-          <motion.button
-            type="button"
-            whileTap={{ scale: 0.99 }}
-            transition={TAP_SPRING}
-            disabled={!canRecord}
-            onClick={() => onPickMeal(meal.mealType)}
-            className="w-full rounded-xl border border-dashed px-3 py-2.5 text-center text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:bg-background hover:text-foreground disabled:pointer-events-none"
-          >
-            点「+ 记食物」或从右侧食物百宝箱一键添加 · 图片可直接拖入本卡
-          </motion.button>
+          <div className="space-y-2">
+            {canRecord && latestSameMeal && (
+              <MealQuickReuseCard
+                source={latestSameMeal}
+                today={today}
+                totalReusableCount={allReusableMeals.length}
+                copying={reuse.copyingKey === mealSourceKey(latestSameMeal)}
+                disabled={reuse.busy || reuse.uncertainAttempt !== null}
+                onCopy={() => void reuse.copyMeal(latestSameMeal)}
+                onOpenHistory={() => setHistoryOpen(true)}
+              />
+            )}
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.99 }}
+              transition={TAP_SPRING}
+              disabled={!canRecord}
+              onClick={() => onPickMeal(meal.mealType)}
+              className="w-full rounded-xl border border-dashed px-3 py-2.5 text-center text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:bg-background hover:text-foreground disabled:pointer-events-none"
+            >
+              {canRecord && latestSameMeal
+                ? "或点「+ 记食物」单独添加 · 图片可直接拖入本卡"
+                : "点「+ 记食物」或从右侧食物百宝箱一键添加 · 图片可直接拖入本卡"}
+            </motion.button>
+          </div>
         ) : (
           <AnimatePresence initial={false}>
             {meal.entries.map((entry) => {
@@ -597,6 +664,18 @@ function MealCard({
         )}
       </div>
 
+      {/* 复用近 14 天历史餐次弹窗 */}
+      <MealHistoryReuseDialog
+        open={historyOpen}
+        onOpenChange={setHistoryOpen}
+        date={date}
+        today={today}
+        mealType={meal.mealType}
+        mealLabel={meal.label}
+        recentMeals={recentMeals}
+        reuse={reuse}
+      />
+
       {/* 餐照灯箱弹窗 */}
       <Dialog open={viewerOpen} onOpenChange={setViewerOpen}>
         <DialogContent className="max-h-[85svh] overflow-y-auto rounded-2xl sm:max-w-2xl">
@@ -644,15 +723,19 @@ function MealCard({
 
 export function EditorialMealsStream({
   date,
+  today,
   canRecord,
   byMeal,
+  recentMeals,
   myFoods,
   targetMeal,
   onPickMeal,
 }: {
   date: string;
+  today: string;
   canRecord: boolean;
   byMeal: MealGroup[];
+  recentMeals: RecentMealGroup[];
   myFoods: Food[];
   targetMeal: MealType;
   onPickMeal: (mealType: MealType) => void;
@@ -670,7 +753,7 @@ export function EditorialMealsStream({
         <div>
           <h2 className="text-sm font-bold">四餐饮食手账</h2>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            点 <span className="font-mono text-primary">0.5x/1x/1.5x</span> 快切份量，或点克数精调；照片可拖入餐卡
+            重复餐可一键复用历史；点 <span className="font-mono text-primary">0.5x/1x/1.5x</span> 快切份量或点克数精调
           </p>
         </div>
         <span className="rounded-lg border border-primary/15 bg-secondary/75 px-2.5 py-1 text-xs font-medium text-secondary-foreground">
@@ -683,7 +766,9 @@ export function EditorialMealsStream({
           <MealCard
             key={`${date}:${meal.mealType}`}
             date={date}
+            today={today}
             meal={meal}
+            recentMeals={recentMeals}
             canRecord={canRecord}
             isTargetMeal={targetMeal === meal.mealType}
             foodServingMap={foodServingMap}
