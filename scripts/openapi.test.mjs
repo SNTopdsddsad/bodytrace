@@ -27,6 +27,12 @@ const requiredBodies = [
   ["post", "/api/v1/supplements/intakes/batch"],
   ["patch", "/api/v1/supplements/intakes/{id}"],
   ["delete", "/api/v1/supplements/intakes/{id}"],
+  ["post", "/api/v1/workouts/exercises"],
+  ["post", "/api/v1/workouts/exercises/reorder"],
+  ["patch", "/api/v1/workouts/exercises/{id}"],
+  ["post", "/api/v1/workouts/logs"],
+  ["patch", "/api/v1/workouts/logs/{id}"],
+  ["delete", "/api/v1/workouts/logs/{id}"],
   ["put", "/api/v1/profile"],
 ];
 

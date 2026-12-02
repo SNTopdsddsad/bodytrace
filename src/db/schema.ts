@@ -8,6 +8,7 @@
 import { randomUUID } from "node:crypto";
 import type { MacroLike } from "@/lib/nutrition";
 import type { SupplementScheduleItem } from "@/lib/supplements";
+import type { WorkoutSet } from "@/lib/workouts";
 import { sql } from "drizzle-orm";
 import {
   mysqlTable,
@@ -498,6 +499,111 @@ export const supplementCreateRequest = mysqlTable(
   ],
 );
 
+/* ---------------- 力量训练动作打卡与对比 ---------------- */
+
+/** 个人力量训练动作清单（扁平，不强制分组）；归档或删除不影响历史打卡快照。 */
+export const workoutExercise = mysqlTable(
+  "bodytrace_workout_exercise",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().$defaultFn(randomUUID),
+    userId: varchar("user_id", { length: 255 })
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    name: varchar("name", { length: 100 }).notNull(),
+    note: varchar("note", { length: 255 }),
+    status: varchar("status", { length: 16, enum: ["active", "archived"] }).notNull().default("active"),
+    sortOrder: int("sort_order").notNull().default(0),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+    updatedAt: datetime("updated_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [
+    index("workout_exercise_user_idx").on(t.userId, t.status, t.sortOrder),
+    check("workout_exercise_status_valid", sql`${t.status} IN ('active', 'archived')`),
+  ],
+);
+
+/** 动作新建幂等记录；删除动作后迟到的同编号重试仍可识别。 */
+export const workoutExerciseCreateRequest = mysqlTable(
+  "bodytrace_workout_exercise_create_request",
+  {
+    userId: varchar("user_id", { length: 255 }).notNull(),
+    requestId: varchar("request_id", { length: 36 }).notNull(),
+    payloadHash: varchar("payload_hash", { length: 64 }).notNull(),
+    exerciseId: varchar("exercise_id", { length: 36 }),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.requestId] }),
+    foreignKey({
+      name: "workout_exercise_req_user_fk",
+      columns: [t.userId],
+      foreignColumns: [user.id],
+    }).onDelete("cascade"),
+    foreignKey({
+      name: "workout_exercise_req_exercise_fk",
+      columns: [t.exerciseId],
+      foreignColumns: [workoutExercise.id],
+    }).onDelete("set null"),
+  ],
+);
+
+/**
+ * 力量训练按动作打卡记录：同一动作同一业务日期最多一条有效记录（在用户行锁事务内保障）；
+ * 保留动作名快照，删除动作后历史数据仍可读、可编辑、可删除。
+ */
+export const workoutLog = mysqlTable(
+  "bodytrace_workout_log",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().$defaultFn(randomUUID),
+    userId: varchar("user_id", { length: 255 })
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    exerciseId: varchar("exercise_id", { length: 36 }),
+    date: date("date", { mode: "string" }).notNull(),
+    /** 保留原动作编号，删除动作后仍可按同一序列复算历史。旧孤立快照可能为空。 */
+    seriesId: varchar("series_id", { length: 36 }),
+    /** 首次创建的规范化载荷摘要。迁移前的记录可能为空。 */
+    createPayloadHash: varchar("create_payload_hash", { length: 64 }),
+    timeZone: varchar("time_zone", { length: 64 }).notNull(),
+    exerciseName: varchar("exercise_name", { length: 100 }).notNull(),
+    sets: json("sets").$type<WorkoutSet[]>().notNull(),
+    setCount: int("set_count").notNull(),
+    totalReps: int("total_reps").notNull(),
+    maxWeightKg: decimal("max_weight_kg", { precision: 7, scale: 2 }).notNull(),
+    totalVolumeKg: decimal("total_volume_kg", { precision: 12, scale: 2 }).notNull(),
+    note: varchar("note", { length: 300 }),
+    requestId: varchar("request_id", { length: 36 }).notNull(),
+    version: int("version").notNull().default(1),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+    updatedAt: datetime("updated_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+    /** 保留请求编号，阻止删除后重放旧的新增请求。 */
+    deletedAt: datetime("deleted_at", { mode: "date", fsp: 3 }),
+  },
+  (t) => [
+    foreignKey({
+      name: "workout_log_exercise_fk",
+      columns: [t.exerciseId],
+      foreignColumns: [workoutExercise.id],
+    }).onDelete("set null"),
+    unique("workout_log_user_request_unique").on(t.userId, t.requestId),
+    index("workout_log_user_date_idx").on(t.userId, t.date),
+    index("workout_log_user_exercise_date_idx").on(t.userId, t.exerciseId, t.date),
+    index("workout_log_user_series_date_idx").on(t.userId, t.seriesId, t.date),
+    check(
+      "workout_log_values_valid",
+      sql`
+        ${t.setCount} >= 1 AND ${t.setCount} <= 30
+        AND ${t.totalReps} >= 1
+        AND ${t.maxWeightKg} > 0 AND ${t.maxWeightKg} <= 1000
+        AND ${t.totalVolumeKg} > 0
+        AND ${t.version} > 0
+        AND JSON_TYPE(${t.sets}) = 'ARRAY'
+        AND JSON_LENGTH(${t.sets}) >= 1
+        AND JSON_LENGTH(${t.sets}) <= 30
+      `,
+    ),
+  ],
+);
+
 export type Food = typeof food.$inferSelect;
 export type MealEntry = Omit<typeof mealEntry.$inferSelect, "nutritionBasis">;
 export type DailyGoal = typeof dailyGoal.$inferSelect;
@@ -505,3 +611,5 @@ export type DietPlanItem = typeof dietPlanItem.$inferSelect;
 export type UserProfile = typeof userProfile.$inferSelect;
 export type SupplementRow = typeof supplement.$inferSelect;
 export type SupplementIntakeRow = typeof supplementIntake.$inferSelect;
+export type WorkoutExerciseRow = typeof workoutExercise.$inferSelect;
+export type WorkoutLogRow = typeof workoutLog.$inferSelect;

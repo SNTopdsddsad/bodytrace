@@ -35,6 +35,14 @@ import {
   supplementIntakeSchemas,
   supplementPatchSchema,
 } from "@/lib/supplements";
+import {
+  WORKOUT_EXERCISE_STATUSES,
+  workoutExerciseCreateSchema,
+  workoutExercisePatchSchema,
+  workoutExerciseReorderSchema,
+  workoutLogSchemas,
+  workoutSetSchema,
+} from "@/lib/workouts";
 
 extendZodWithOpenApi(z);
 
@@ -1272,6 +1280,330 @@ registry.registerPath({
   },
 });
 
+/* ───────────────────────────── 力量训练 ───────────────────────────── */
+
+const WorkoutExercise = registry.register(
+  "WorkoutExercise",
+  z.object({
+    id: uuid,
+    name: z.string(),
+    note: z.string().nullable(),
+    status: z.enum(WORKOUT_EXERCISE_STATUSES),
+    sortOrder: z.number().int(),
+    createdAt: dateTime,
+    updatedAt: dateTime,
+  }),
+);
+
+const WorkoutComparison = registry.register(
+  "WorkoutComparison",
+  z.object({
+    isFirstRecord: z.boolean(),
+    previousDate: z.string().nullable(),
+    previousVolumeKg: z.number().nullable(),
+    previousMaxWeightKg: z.number().nullable(),
+    previousTotalReps: z.number().int().nullable(),
+    previousSetCount: z.number().int().nullable(),
+    volumeDeltaKg: z.number().nullable(),
+    volumeDeltaPct: z.number().nullable(),
+    maxWeightDeltaKg: z.number().nullable(),
+    repsDelta: z.number().int().nullable(),
+    setCountDelta: z.number().int().nullable(),
+    isVolumePr: z.boolean(),
+    isMaxWeightPr: z.boolean(),
+  }),
+);
+
+const WorkoutLogEntry = registry.register(
+  "WorkoutLogEntry",
+  z.object({
+    id: uuid,
+    exerciseId: uuid.nullable(),
+    exerciseName: z.string(),
+    exerciseArchived: z.boolean(),
+    date: z.string(),
+    timeZone: z.string(),
+    sets: z.array(workoutSetSchema),
+    setCount: z.number().int(),
+    totalReps: z.number().int(),
+    maxWeightKg: z.number(),
+    totalVolumeKg: z.number(),
+    note: z.string().nullable(),
+    version: z.number().int(),
+    createdAt: dateTime,
+    updatedAt: dateTime,
+    comparison: WorkoutComparison,
+  }),
+);
+
+const WorkoutPreviousHint = registry.register(
+  "WorkoutPreviousHint",
+  z.object({
+    logId: uuid,
+    date: z.string(),
+    sets: z.array(workoutSetSchema),
+    setCount: z.number().int(),
+    totalReps: z.number().int(),
+    maxWeightKg: z.number(),
+    totalVolumeKg: z.number(),
+  }),
+);
+
+const WorkoutWeekSummary = registry.register(
+  "WorkoutWeekSummary",
+  z.object({
+    weekStart: z.string(),
+    weekEnd: z.string(),
+    trainingDays: z.number().int(),
+    exerciseCheckins: z.number().int(),
+    totalSets: z.number().int(),
+    totalVolumeKg: z.number(),
+    prCount: z.number().int(),
+  }),
+);
+
+const WorkoutWeekReview = registry.register(
+  "WorkoutWeekReview",
+  z.object({
+    weekStart: z.string(),
+    weekEnd: z.string(),
+    previousWeekStart: z.string(),
+    previousWeekEnd: z.string(),
+    current: WorkoutWeekSummary,
+    previous: WorkoutWeekSummary,
+    entries: z.array(WorkoutLogEntry),
+  }),
+);
+
+const WorkoutRecentDay = registry.register(
+  "WorkoutRecentDay",
+  z.object({
+    date: z.string(),
+    exerciseCount: z.number().int(),
+    totalSets: z.number().int(),
+    totalVolumeKg: z.number(),
+  }),
+);
+
+const WorkoutDashboard = registry.register(
+  "WorkoutDashboard",
+  z.object({
+    date: z.string(),
+    today: z.string(),
+    timeZone: z.string(),
+    exercises: z.array(WorkoutExercise),
+    dayLogs: z.array(WorkoutLogEntry),
+    previousByExercise: z.record(z.string(), WorkoutPreviousHint),
+    recentDays: z.array(WorkoutRecentDay),
+    weekReview: WorkoutWeekReview,
+  }),
+);
+
+const WorkoutBestRecord = registry.register(
+  "WorkoutBestRecord",
+  z.object({
+    valueKg: z.number(),
+    date: z.string(),
+    logId: uuid,
+  }),
+);
+
+const WorkoutExerciseDetail = registry.register(
+  "WorkoutExerciseDetail",
+  z.object({
+    exercise: WorkoutExercise,
+    summary: z.object({
+      totalSessions: z.number().int(),
+      totalSets: z.number().int(),
+      bestVolume: WorkoutBestRecord.nullable(),
+      bestMaxWeight: WorkoutBestRecord.nullable(),
+      latestComparison: WorkoutComparison.nullable(),
+    }),
+    history: z.array(WorkoutLogEntry),
+  }),
+);
+
+const workoutLogDocs = workoutLogSchemas(todayStr());
+
+registry.registerPath({
+  method: "get",
+  path: "/api/v1/workouts",
+  operationId: "getWorkoutDashboard",
+  tags: ["力量训练"],
+  summary: "读取指定日期与自然周的力量训练面板",
+  description:
+    "返回个人动作清单、当日打卡记录（含较上次对比与新高标记）、各动作上次参考、近 15 天摘要以及指定自然周的周复盘数据。",
+  request: {
+    query: z.object({
+      date: z.string().optional().describe(`${BUSINESS_DATE}；省略时为今天`),
+      weekStart: z.string().optional().describe("可选自然周基准日期 YYYY-MM-DD（自动对齐到所在周一），拒绝未来自然周"),
+    }),
+  },
+  responses: {
+    "200": { description: "训练面板", content: { "application/json": { schema: WorkoutDashboard } } },
+    "400": { description: "日期参数不合法或为未来日期", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/v1/workouts/exercises",
+  operationId: "listWorkoutExercises",
+  tags: ["力量训练"],
+  summary: "列出个人力量训练动作清单",
+  responses: {
+    "200": {
+      description: "动作列表",
+      content: { "application/json": { schema: z.object({ exercises: z.array(WorkoutExercise) }) } },
+    },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/v1/workouts/exercises",
+  operationId: "createWorkoutExercise",
+  tags: ["力量训练"],
+  summary: "新建个人力量训练动作",
+  description:
+    "新建动作追加在列表末尾；传入 requestId 时支持幂等重试（首次 201，同内容重放 200，编号冲突或动作已删除返回 409）。",
+  request: { body: { required: true, content: { "application/json": { schema: workoutExerciseCreateSchema } } } },
+  responses: {
+    "201": { description: "创建成功", content: { "application/json": { schema: z.object({ exercise: WorkoutExercise }) } } },
+    "200": { description: "幂等重放", content: { "application/json": { schema: z.object({ exercise: WorkoutExercise }) } } },
+    "400": { description: "参数校验失败", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "requestId 冲突或对应动作已删除", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/v1/workouts/exercises/reorder",
+  operationId: "reorderWorkoutExercises",
+  tags: ["力量训练"],
+  summary: "批量调整个人动作清单顺序",
+  request: { body: { required: true, content: { "application/json": { schema: workoutExerciseReorderSchema } } } },
+  responses: {
+    "200": { description: "排序已更新", content: { "application/json": { schema: OkResult } } },
+    "400": { description: "参数校验失败", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "包含不存在或非本人动作", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/v1/workouts/exercises/{id}",
+  operationId: "getWorkoutExerciseDetail",
+  tags: ["力量训练"],
+  summary: "查看单动作详情与历次走势对比",
+  description: "返回动作信息、历史最高单次容量/最大重量摘要，以及按日期倒序的历次记录与较上次对比。",
+  request: { params: z.object({ id: uuid }) },
+  responses: {
+    "200": { description: "单动作详情", content: { "application/json": { schema: WorkoutExerciseDetail } } },
+    "400": { description: "编号不合法", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "动作不存在或非本人", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/v1/workouts/exercises/{id}",
+  operationId: "updateWorkoutExercise",
+  tags: ["力量训练"],
+  summary: "编辑、归档或恢复个人动作",
+  description: "修改名称保持历史曲线连续；归档后仍可查看单动作历史并随时恢复。",
+  request: {
+    params: z.object({ id: uuid }),
+    body: { required: true, content: { "application/json": { schema: workoutExercisePatchSchema } } },
+  },
+  responses: {
+    "200": { description: "更新成功", content: { "application/json": { schema: z.object({ exercise: WorkoutExercise }) } } },
+    "400": { description: "参数校验失败", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "动作不存在或非本人", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/v1/workouts/exercises/{id}",
+  operationId: "deleteWorkoutExercise",
+  tags: ["力量训练"],
+  summary: "删除个人动作",
+  description: "删除后历史打卡记录的 exerciseId 置空，动作名、逐组数据和历史对比保留，可继续编辑或撤销打卡。",
+  request: { params: z.object({ id: uuid }) },
+  responses: {
+    "200": { description: "删除成功", content: { "application/json": { schema: OkResult } } },
+    "400": { description: "编号不合法", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "动作不存在或非本人", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/v1/workouts/logs",
+  operationId: "createWorkoutLog",
+  tags: ["力量训练"],
+  summary: "新增一条力量训练动作打卡记录",
+  description:
+    "同一动作同一业务日期最多一条有效打卡。首次返回 201，携带原 requestId 与原始内容重放返回 200 和当前版本的记录。载荷冲突、打卡已撤销、同日重复打卡或旧记录无法核对原始载荷时返回 409。拒绝未来日期。",
+  request: { body: { required: true, content: { "application/json": { schema: workoutLogDocs.create } } } },
+  responses: {
+    "201": { description: "打卡成功", content: { "application/json": { schema: z.object({ entry: WorkoutLogEntry }) } } },
+    "200": { description: "幂等重放", content: { "application/json": { schema: z.object({ entry: WorkoutLogEntry }) } } },
+    "400": { description: "参数校验失败", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "动作不存在或非本人", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "requestId 冲突、对应记录已删或同日已打卡", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/v1/workouts/logs/{id}",
+  operationId: "updateWorkoutLog",
+  tags: ["力量训练"],
+  summary: "修改单条力量训练打卡记录（乐观并发）",
+  description: "更新逐组重量/次数或备注，重新计算单次总容量、最大重量与对比；version 冲突返回 409，丢失响应同内容重试返回最新记录。",
+  request: {
+    params: z.object({ id: uuid }),
+    body: { required: true, content: { "application/json": { schema: workoutLogDocs.update } } },
+  },
+  responses: {
+    "200": { description: "修改成功", content: { "application/json": { schema: z.object({ entry: WorkoutLogEntry }) } } },
+    "400": { description: "参数校验失败", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "记录不存在或非本人", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "版本冲突", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/v1/workouts/logs/{id}",
+  operationId: "deleteWorkoutLog",
+  tags: ["力量训练"],
+  summary: "软删除一条力量训练打卡记录",
+  description: "保留删除标记防止旧 requestId 重放；删除后允许同日重新打卡；相同 version 重试幂等返回 200，版本冲突返回 409。",
+  request: {
+    params: z.object({ id: uuid }),
+    body: { required: true, content: { "application/json": { schema: workoutLogDocs.remove } } },
+  },
+  responses: {
+    "200": { description: "删除成功", content: { "application/json": { schema: OkResult } } },
+    "400": { description: "参数校验失败", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "记录不存在或非本人", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "版本冲突", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
 /* ───────────────────────────── 数据管理 ───────────────────────────── */
 
 registry.registerPath({
@@ -1281,7 +1613,7 @@ registry.registerPath({
   tags: ["数据管理"],
   summary: "一键清空本人全部业务记录",
   description:
-    "同一事务内硬删除全部饮食记录、餐次照片、身体指标与补剂服用记录（含此前软删除行）。个人食物库、个人补剂库配置、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时数量为 0。cleared 含已软删除的行，可能大于界面可见数量。硬删除会清除幂等编号占用：清空后重放旧新增请求可能重新创建记录，客户端应停止上传并刷新状态。",
+    "同一事务内硬删除全部饮食记录、餐次照片、身体指标、补剂服用记录与力量训练打卡记录（含此前软删除行）。个人食物库、个人补剂库配置、训练动作清单、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时数量为 0。cleared 含已软删除的行，可能大于界面可见数量。硬删除会清除幂等编号占用：清空后重放旧新增请求可能重新创建记录，客户端应停止上传并刷新状态。",
   responses: {
     "200": {
       description: "清空结果",
@@ -1294,6 +1626,7 @@ registry.registerPath({
               measurements: z.number().int(),
               mealPhotos: z.number().int(),
               supplementIntakes: z.number().int(),
+              workoutLogs: z.number().int(),
             }),
           }),
         },
@@ -1359,6 +1692,7 @@ const doc = generator.generateDocument({
     { name: "每日目标", description: "每个用户一行每日营养目标，未设置时使用默认值" },
     { name: "身体指标", description: "体重 kg / 体脂率 % / 血压 mmHg；乐观并发（version）与 requestId 幂等" },
     { name: "补剂记录", description: "个人补剂库（多时段/按星期/按需）与每日服用快照记录，支持批量全服与 requestId 幂等" },
+    { name: "力量训练", description: "个人力量训练动作清单、按日期逐组打卡记录、单次总容量/新高对比、自然周复盘与单动作走势" },
     { name: "个人资料", description: "性别 / 身高 / 体重 / 目标体重，null 表示未填写" },
     { name: "数据管理", description: "一键清空本人全部业务记录" },
   ],

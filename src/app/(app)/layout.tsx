@@ -11,6 +11,7 @@ import { shiftDate, todayStr } from "@/lib/date";
 import { countFoods } from "@/services/foods";
 import { getDailyTotals } from "@/services/meals";
 import { getSupplementNavSummary } from "@/services/supplements";
+import { getWorkoutNavSummary } from "@/services/workouts";
 import { AppMotionProvider } from "@/components/app/motion-provider";
 import { SiteNav } from "@/components/app/site-nav";
 
@@ -19,10 +20,11 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   if (!session) redirect("/login");
 
   const today = todayStr();
-  const [foodsCount, recentTotals, supplementNav] = await Promise.all([
+  const [foodsCount, recentTotals, supplementNav, workoutNav] = await Promise.all([
     countFoods(session.user.id),
     getDailyTotals(session.user.id, shiftDate(today, -14), today),
     getSupplementNavSummary(session.user.id, today),
+    getWorkoutNavSummary(session.user.id, today),
   ]);
 
   return (
@@ -41,6 +43,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
           foodsCount={foodsCount}
           recentDays={recentTotals.map((t) => ({ date: t.date, calories: t.calories }))}
           supplementSummary={supplementNav}
+          workoutSummary={workoutNav}
         >
           {children}
         </SiteNav>

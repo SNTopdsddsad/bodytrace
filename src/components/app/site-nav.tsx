@@ -11,6 +11,7 @@ import {
   ChartNoAxesCombined,
   ChevronLeft,
   ChevronRight,
+  Dumbbell,
   KeyRound,
   Lock,
   LogOut,
@@ -44,6 +45,7 @@ import {
 } from "@/lib/editorial-events";
 import { maskPhoneNumber } from "@/lib/phone-number";
 import type { SupplementRecentDay } from "@/lib/supplements";
+import type { WorkoutRecentDay } from "@/lib/workouts";
 import { Brand } from "./brand";
 import {
   DeepSeekConfigDialog,
@@ -72,10 +74,17 @@ export type NavSupplementSummary = {
   recentDays: SupplementRecentDay[];
 };
 
+export type NavWorkoutSummary = {
+  todayExercises: number;
+  todaySets: number;
+  recentDays: WorkoutRecentDay[];
+};
+
 function WeekStrip({
   today,
   recentDays,
   supplementDays,
+  workoutDays,
   scope,
   isPending,
   navigate,
@@ -83,6 +92,7 @@ function WeekStrip({
   today: string;
   recentDays: RecentDaySummary[];
   supplementDays: SupplementRecentDay[];
+  workoutDays: WorkoutRecentDay[];
   scope: "desktop" | "mobile";
   isPending: boolean;
   navigate: (href: string) => void;
@@ -93,16 +103,29 @@ function WeekStrip({
   const rawDate = searchParams.get("date");
   const selectedDate = rawDate && isValidDateStr(rawDate) ? rawDate : today;
   const isSupplements = pathname === "/supplements";
-  const targetBase = pathname === "/diary" ? "/diary" : isSupplements ? "/supplements" : "/";
+  const isWorkouts = pathname.startsWith("/workouts");
+  const targetBase =
+    pathname === "/diary"
+      ? "/diary"
+      : isSupplements
+        ? "/supplements"
+        : isWorkouts
+          ? "/workouts"
+          : "/";
 
   const calMap = new Map(recentDays.map((d) => [d.date, Math.round(d.calories)]));
   const supMap = new Map(supplementDays.map((d) => [d.date, d]));
+  const workoutMap = new Map(workoutDays.map((d) => [d.date, d]));
   const { days, tomorrow, showsToday } = buildWeekStripDays(selectedDate, today);
   const recentWindowStart = shiftDate(today, -14);
 
   function goDate(next: string) {
-    if (!isValidDateStr(next) || next > today || next === selectedDate) return;
-    navigate(next === today && (targetBase === "/" || targetBase === "/supplements") ? targetBase : `${targetBase}?date=${next}`);
+    if (!isValidDateStr(next) || next > today || (next === selectedDate && pathname === targetBase)) return;
+    navigate(
+      next === today && (targetBase === "/" || targetBase === "/supplements" || targetBase === "/workouts")
+        ? targetBase
+        : `${targetBase}?date=${next}`,
+    );
   }
 
   return (
@@ -131,6 +154,7 @@ function WeekStrip({
           const active = d.date === selectedDate;
           const kcal = calMap.get(d.date);
           const sup = supMap.get(d.date);
+          const wkt = workoutMap.get(d.date);
           const inWindow = d.date >= recentWindowStart && d.date <= today;
           let subText: string;
           if (isSupplements) {
@@ -143,6 +167,14 @@ function WeekStrip({
               subText = `已记 ${sup.taken} 次`;
             } else if (inWindow) {
               subText = d.isToday ? "今日待记" : "未记录";
+            } else {
+              subText = d.isToday ? "今日" : "查看";
+            }
+          } else if (isWorkouts) {
+            if (wkt && wkt.exerciseCount > 0) {
+              subText = `已练 ${wkt.exerciseCount} 项`;
+            } else if (inWindow) {
+              subText = d.isToday ? "今日待练" : "未记录";
             } else {
               subText = d.isToday ? "今日" : "查看";
             }
@@ -260,6 +292,7 @@ export function SiteNav({
   foodsCount,
   recentDays,
   supplementSummary,
+  workoutSummary,
   children,
 }: {
   children: React.ReactNode;
@@ -268,6 +301,7 @@ export function SiteNav({
   foodsCount: number;
   recentDays: RecentDaySummary[];
   supplementSummary: NavSupplementSummary;
+  workoutSummary: NavWorkoutSummary;
 }) {
   const pathname = usePathname();
   const router = useRouter();
@@ -362,6 +396,7 @@ export function SiteNav({
                   today={today}
                   recentDays={recentDays}
                   supplementDays={supplementSummary.recentDays}
+                  workoutDays={workoutSummary.recentDays}
                   isPending={switchingDate}
                   navigate={navigateDate}
                   scope="desktop"
@@ -369,8 +404,36 @@ export function SiteNav({
               </Suspense>
             </div>
 
-            {/* 右侧：补剂独立页 + 三个杂志浮层触发器 + 明暗切换 + 账号按钮 */}
+            {/* 右侧：力量训练 + 补剂独立页 + 三个杂志浮层触发器 + 明暗切换 + 账号按钮 */}
             <div className="flex items-center gap-2">
+              <Link
+                href="/workouts"
+                aria-current={pathname.startsWith("/workouts") ? "page" : undefined}
+                className={`hidden items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors md:inline-flex ${
+                  pathname.startsWith("/workouts")
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "bg-background text-foreground hover:border-primary/40 hover:bg-secondary/70"
+                }`}
+              >
+                <Dumbbell
+                  className={`size-3.5 ${
+                    pathname.startsWith("/workouts") ? "text-primary-foreground" : "text-primary"
+                  }`}
+                  aria-hidden
+                />
+                <span>力量训练</span>
+                {workoutSummary.todayExercises > 0 && (
+                  <span
+                    className={`rounded-full border px-1.5 py-0.2 font-mono text-[11px] tabular-nums ${
+                      pathname.startsWith("/workouts")
+                        ? "border-white/30 bg-white/15 text-primary-foreground"
+                        : "border-primary/15 bg-secondary text-secondary-foreground"
+                    }`}
+                  >
+                    {workoutSummary.todayExercises} 项
+                  </span>
+                )}
+              </Link>
               <Link
                 href="/supplements"
                 aria-current={pathname === "/supplements" ? "page" : undefined}
@@ -530,6 +593,7 @@ export function SiteNav({
                 today={today}
                 recentDays={recentDays}
                 supplementDays={supplementSummary.recentDays}
+                workoutDays={workoutSummary.recentDays}
                 isPending={switchingDate}
                 navigate={navigateDate}
                 scope="mobile"
@@ -542,7 +606,7 @@ export function SiteNav({
       {/* 移动端底部快捷栏 */}
       <nav
         aria-label="移动端快捷导航"
-        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t bg-card/95 px-1 pb-[env(safe-area-inset-bottom)] backdrop-blur-lg md:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-6 border-t bg-card/95 px-1 pb-[env(safe-area-inset-bottom)] backdrop-blur-lg md:hidden"
       >
         <Link
           href="/"
@@ -553,6 +617,16 @@ export function SiteNav({
         >
           <BookOpen className="size-4" aria-hidden />
           主手账
+        </Link>
+        <Link
+          href="/workouts"
+          aria-current={pathname.startsWith("/workouts") ? "page" : undefined}
+          className={`flex min-h-14 flex-col items-center justify-center gap-1 text-[11px] font-medium ${
+            pathname.startsWith("/workouts") ? "text-primary font-semibold" : "text-muted-foreground"
+          }`}
+        >
+          <Dumbbell className="size-4" aria-hidden />
+          训练
         </Link>
         <Link
           href="/supplements"

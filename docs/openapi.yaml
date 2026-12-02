@@ -46,6 +46,8 @@ tags:
     description: 体重 kg / 体脂率 % / 血压 mmHg；乐观并发（version）与 requestId 幂等
   - name: 补剂记录
     description: 个人补剂库（多时段/按星期/按需）与每日服用快照记录，支持批量全服与 requestId 幂等
+  - name: 力量训练
+    description: 个人力量训练动作清单、按日期逐组打卡记录、单次总容量/新高对比、自然周复盘与单动作走势
   - name: 个人资料
     description: 性别 / 身高 / 体重 / 目标体重，null 表示未填写
   - name: 数据管理
@@ -732,6 +734,380 @@ components:
         - planned
         - completed
         - taken
+    WorkoutExercise:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        note:
+          type:
+            - string
+            - "null"
+        status:
+          type: string
+          enum:
+            - active
+            - archived
+        sortOrder:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+      required:
+        - id
+        - name
+        - note
+        - status
+        - sortOrder
+        - createdAt
+        - updatedAt
+    WorkoutComparison:
+      type: object
+      properties:
+        isFirstRecord:
+          type: boolean
+        previousDate:
+          type:
+            - string
+            - "null"
+        previousVolumeKg:
+          type:
+            - number
+            - "null"
+        previousMaxWeightKg:
+          type:
+            - number
+            - "null"
+        previousTotalReps:
+          type:
+            - integer
+            - "null"
+        previousSetCount:
+          type:
+            - integer
+            - "null"
+        volumeDeltaKg:
+          type:
+            - number
+            - "null"
+        volumeDeltaPct:
+          type:
+            - number
+            - "null"
+        maxWeightDeltaKg:
+          type:
+            - number
+            - "null"
+        repsDelta:
+          type:
+            - integer
+            - "null"
+        setCountDelta:
+          type:
+            - integer
+            - "null"
+        isVolumePr:
+          type: boolean
+        isMaxWeightPr:
+          type: boolean
+      required:
+        - isFirstRecord
+        - previousDate
+        - previousVolumeKg
+        - previousMaxWeightKg
+        - previousTotalReps
+        - previousSetCount
+        - volumeDeltaKg
+        - volumeDeltaPct
+        - maxWeightDeltaKg
+        - repsDelta
+        - setCountDelta
+        - isVolumePr
+        - isMaxWeightPr
+    WorkoutLogEntry:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        exerciseId:
+          type:
+            - string
+            - "null"
+          format: uuid
+        exerciseName:
+          type: string
+        exerciseArchived:
+          type: boolean
+        date:
+          type: string
+        timeZone:
+          type: string
+        sets:
+          type: array
+          items:
+            type: object
+            properties:
+              weightKg:
+                type: number
+                minimum: 0.01
+                maximum: 1000
+              reps:
+                type: integer
+                minimum: 1
+                maximum: 200
+            required:
+              - weightKg
+              - reps
+            additionalProperties: false
+        setCount:
+          type: integer
+        totalReps:
+          type: integer
+        maxWeightKg:
+          type: number
+        totalVolumeKg:
+          type: number
+        note:
+          type:
+            - string
+            - "null"
+        version:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        comparison:
+          $ref: "#/components/schemas/WorkoutComparison"
+      required:
+        - id
+        - exerciseId
+        - exerciseName
+        - exerciseArchived
+        - date
+        - timeZone
+        - sets
+        - setCount
+        - totalReps
+        - maxWeightKg
+        - totalVolumeKg
+        - note
+        - version
+        - createdAt
+        - updatedAt
+        - comparison
+    WorkoutPreviousHint:
+      type: object
+      properties:
+        logId:
+          type: string
+          format: uuid
+        date:
+          type: string
+        sets:
+          type: array
+          items:
+            type: object
+            properties:
+              weightKg:
+                type: number
+                minimum: 0.01
+                maximum: 1000
+              reps:
+                type: integer
+                minimum: 1
+                maximum: 200
+            required:
+              - weightKg
+              - reps
+            additionalProperties: false
+        setCount:
+          type: integer
+        totalReps:
+          type: integer
+        maxWeightKg:
+          type: number
+        totalVolumeKg:
+          type: number
+      required:
+        - logId
+        - date
+        - sets
+        - setCount
+        - totalReps
+        - maxWeightKg
+        - totalVolumeKg
+    WorkoutWeekSummary:
+      type: object
+      properties:
+        weekStart:
+          type: string
+        weekEnd:
+          type: string
+        trainingDays:
+          type: integer
+        exerciseCheckins:
+          type: integer
+        totalSets:
+          type: integer
+        totalVolumeKg:
+          type: number
+        prCount:
+          type: integer
+      required:
+        - weekStart
+        - weekEnd
+        - trainingDays
+        - exerciseCheckins
+        - totalSets
+        - totalVolumeKg
+        - prCount
+    WorkoutWeekReview:
+      type: object
+      properties:
+        weekStart:
+          type: string
+        weekEnd:
+          type: string
+        previousWeekStart:
+          type: string
+        previousWeekEnd:
+          type: string
+        current:
+          $ref: "#/components/schemas/WorkoutWeekSummary"
+        previous:
+          $ref: "#/components/schemas/WorkoutWeekSummary"
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkoutLogEntry"
+      required:
+        - weekStart
+        - weekEnd
+        - previousWeekStart
+        - previousWeekEnd
+        - current
+        - previous
+        - entries
+    WorkoutRecentDay:
+      type: object
+      properties:
+        date:
+          type: string
+        exerciseCount:
+          type: integer
+        totalSets:
+          type: integer
+        totalVolumeKg:
+          type: number
+      required:
+        - date
+        - exerciseCount
+        - totalSets
+        - totalVolumeKg
+    WorkoutDashboard:
+      type: object
+      properties:
+        date:
+          type: string
+        today:
+          type: string
+        timeZone:
+          type: string
+        exercises:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkoutExercise"
+        dayLogs:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkoutLogEntry"
+        previousByExercise:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/WorkoutPreviousHint"
+        recentDays:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkoutRecentDay"
+        weekReview:
+          $ref: "#/components/schemas/WorkoutWeekReview"
+      required:
+        - date
+        - today
+        - timeZone
+        - exercises
+        - dayLogs
+        - previousByExercise
+        - recentDays
+        - weekReview
+    WorkoutBestRecord:
+      type: object
+      properties:
+        valueKg:
+          type: number
+        date:
+          type: string
+        logId:
+          type: string
+          format: uuid
+      required:
+        - valueKg
+        - date
+        - logId
+    WorkoutExerciseDetail:
+      type: object
+      properties:
+        exercise:
+          $ref: "#/components/schemas/WorkoutExercise"
+        summary:
+          type: object
+          properties:
+            totalSessions:
+              type: integer
+            totalSets:
+              type: integer
+            bestVolume:
+              allOf:
+                - $ref: "#/components/schemas/WorkoutBestRecord"
+                - type:
+                    - object
+                    - "null"
+            bestMaxWeight:
+              allOf:
+                - $ref: "#/components/schemas/WorkoutBestRecord"
+                - type:
+                    - object
+                    - "null"
+            latestComparison:
+              allOf:
+                - $ref: "#/components/schemas/WorkoutComparison"
+                - type:
+                    - object
+                    - "null"
+          required:
+            - totalSessions
+            - totalSets
+            - bestVolume
+            - bestMaxWeight
+            - latestComparison
+        history:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkoutLogEntry"
+      required:
+        - exercise
+        - summary
+        - history
   parameters: {}
 paths:
   /api/auth/sign-up/email:
@@ -3551,13 +3927,599 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiError"
+  /api/v1/workouts:
+    get:
+      operationId: getWorkoutDashboard
+      tags:
+        - 力量训练
+      summary: 读取指定日期与自然周的力量训练面板
+      description: 返回个人动作清单、当日打卡记录（含较上次对比与新高标记）、各动作上次参考、近 15 天摘要以及指定自然周的周复盘数据。
+      parameters:
+        - schema:
+            type: string
+            description: 真实日历日期 YYYY-MM-DD；记录类接口拒绝未来日期；省略时为今天
+          required: false
+          description: 真实日历日期 YYYY-MM-DD；记录类接口拒绝未来日期；省略时为今天
+          name: date
+          in: query
+        - schema:
+            type: string
+            description: 可选自然周基准日期 YYYY-MM-DD（自动对齐到所在周一），拒绝未来自然周
+          required: false
+          description: 可选自然周基准日期 YYYY-MM-DD（自动对齐到所在周一），拒绝未来自然周
+          name: weekStart
+          in: query
+      responses:
+        "200":
+          description: 训练面板
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkoutDashboard"
+        "400":
+          description: 日期参数不合法或为未来日期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/workouts/exercises:
+    get:
+      operationId: listWorkoutExercises
+      tags:
+        - 力量训练
+      summary: 列出个人力量训练动作清单
+      responses:
+        "200":
+          description: 动作列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exercises:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/WorkoutExercise"
+                required:
+                  - exercises
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+    post:
+      operationId: createWorkoutExercise
+      tags:
+        - 力量训练
+      summary: 新建个人力量训练动作
+      description: 新建动作追加在列表末尾；传入 requestId 时支持幂等重试（首次 201，同内容重放 200，编号冲突或动作已删除返回 409）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                requestId:
+                  type: string
+                  format: uuid
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+                note:
+                  type:
+                    - string
+                    - "null"
+                  maxLength: 255
+              required:
+                - name
+              additionalProperties: false
+      responses:
+        "200":
+          description: 幂等重放
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exercise:
+                    $ref: "#/components/schemas/WorkoutExercise"
+                required:
+                  - exercise
+        "201":
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exercise:
+                    $ref: "#/components/schemas/WorkoutExercise"
+                required:
+                  - exercise
+        "400":
+          description: 参数校验失败
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "409":
+          description: requestId 冲突或对应动作已删除
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/workouts/exercises/reorder:
+    post:
+      operationId: reorderWorkoutExercises
+      tags:
+        - 力量训练
+      summary: 批量调整个人动作清单顺序
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                exerciseIds:
+                  type: array
+                  items:
+                    type: string
+                    format: uuid
+                  minItems: 1
+                  maxItems: 200
+              required:
+                - exerciseIds
+              additionalProperties: false
+      responses:
+        "200":
+          description: 排序已更新
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResult"
+        "400":
+          description: 参数校验失败
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: 包含不存在或非本人动作
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/workouts/exercises/{id}:
+    get:
+      operationId: getWorkoutExerciseDetail
+      tags:
+        - 力量训练
+      summary: 查看单动作详情与历次走势对比
+      description: 返回动作信息、历史最高单次容量/最大重量摘要，以及按日期倒序的历次记录与较上次对比。
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          required: true
+          name: id
+          in: path
+      responses:
+        "200":
+          description: 单动作详情
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkoutExerciseDetail"
+        "400":
+          description: 编号不合法
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: 动作不存在或非本人
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+    patch:
+      operationId: updateWorkoutExercise
+      tags:
+        - 力量训练
+      summary: 编辑、归档或恢复个人动作
+      description: 修改名称保持历史曲线连续；归档后仍可查看单动作历史并随时恢复。
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          required: true
+          name: id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+                note:
+                  type:
+                    - string
+                    - "null"
+                  maxLength: 255
+                status:
+                  type: string
+                  enum:
+                    - active
+                    - archived
+                sortOrder:
+                  type: integer
+                  minimum: 0
+                  maximum: 10000
+              additionalProperties: false
+      responses:
+        "200":
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exercise:
+                    $ref: "#/components/schemas/WorkoutExercise"
+                required:
+                  - exercise
+        "400":
+          description: 参数校验失败
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: 动作不存在或非本人
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+    delete:
+      operationId: deleteWorkoutExercise
+      tags:
+        - 力量训练
+      summary: 删除个人动作
+      description: 删除后历史打卡记录的 exerciseId 置空，动作名、逐组数据和历史对比保留，可继续编辑或撤销打卡。
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          required: true
+          name: id
+          in: path
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResult"
+        "400":
+          description: 编号不合法
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: 动作不存在或非本人
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/workouts/logs:
+    post:
+      operationId: createWorkoutLog
+      tags:
+        - 力量训练
+      summary: 新增一条力量训练动作打卡记录
+      description: 同一动作同一业务日期最多一条有效打卡。首次返回 201，携带原 requestId 与原始内容重放返回 200 和当前版本的记录。载荷冲突、打卡已撤销、同日重复打卡或旧记录无法核对原始载荷时返回 409。拒绝未来日期。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                requestId:
+                  type: string
+                  format: uuid
+                log:
+                  type: object
+                  properties:
+                    exerciseId:
+                      type: string
+                      format: uuid
+                    date:
+                      type: string
+                    sets:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          weightKg:
+                            type: number
+                            minimum: 0.01
+                            maximum: 1000
+                          reps:
+                            type: integer
+                            minimum: 1
+                            maximum: 200
+                        required:
+                          - weightKg
+                          - reps
+                        additionalProperties: false
+                      minItems: 1
+                      maxItems: 30
+                    note:
+                      type:
+                        - string
+                        - "null"
+                      maxLength: 300
+                  required:
+                    - exerciseId
+                    - date
+                    - sets
+                  additionalProperties: false
+              required:
+                - requestId
+                - log
+              additionalProperties: false
+      responses:
+        "200":
+          description: 幂等重放
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entry:
+                    $ref: "#/components/schemas/WorkoutLogEntry"
+                required:
+                  - entry
+        "201":
+          description: 打卡成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entry:
+                    $ref: "#/components/schemas/WorkoutLogEntry"
+                required:
+                  - entry
+        "400":
+          description: 参数校验失败
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: 动作不存在或非本人
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "409":
+          description: requestId 冲突、对应记录已删或同日已打卡
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/workouts/logs/{id}:
+    patch:
+      operationId: updateWorkoutLog
+      tags:
+        - 力量训练
+      summary: 修改单条力量训练打卡记录（乐观并发）
+      description: 更新逐组重量/次数或备注，重新计算单次总容量、最大重量与对比；version 冲突返回 409，丢失响应同内容重试返回最新记录。
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          required: true
+          name: id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                version:
+                  type: integer
+                  minimum: 1
+                log:
+                  type: object
+                  properties:
+                    sets:
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          weightKg:
+                            type: number
+                            minimum: 0.01
+                            maximum: 1000
+                          reps:
+                            type: integer
+                            minimum: 1
+                            maximum: 200
+                        required:
+                          - weightKg
+                          - reps
+                        additionalProperties: false
+                      minItems: 1
+                      maxItems: 30
+                    note:
+                      type:
+                        - string
+                        - "null"
+                      maxLength: 300
+                  required:
+                    - sets
+                  additionalProperties: false
+              required:
+                - version
+                - log
+              additionalProperties: false
+      responses:
+        "200":
+          description: 修改成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entry:
+                    $ref: "#/components/schemas/WorkoutLogEntry"
+                required:
+                  - entry
+        "400":
+          description: 参数校验失败
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: 记录不存在或非本人
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "409":
+          description: 版本冲突
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+    delete:
+      operationId: deleteWorkoutLog
+      tags:
+        - 力量训练
+      summary: 软删除一条力量训练打卡记录
+      description: 保留删除标记防止旧 requestId 重放；删除后允许同日重新打卡；相同 version 重试幂等返回 200，版本冲突返回 409。
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          required: true
+          name: id
+          in: path
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                version:
+                  type: integer
+                  minimum: 1
+              required:
+                - version
+              additionalProperties: false
+      responses:
+        "200":
+          description: 删除成功
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResult"
+        "400":
+          description: 参数校验失败
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: 记录不存在或非本人
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "409":
+          description: 版本冲突
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
   /api/v1/records:
     delete:
       operationId: clearAllRecords
       tags:
         - 数据管理
       summary: 一键清空本人全部业务记录
-      description: 同一事务内硬删除全部饮食记录、餐次照片、身体指标与补剂服用记录（含此前软删除行）。个人食物库、个人补剂库配置、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时数量为 0。cleared 含已软删除的行，可能大于界面可见数量。硬删除会清除幂等编号占用：清空后重放旧新增请求可能重新创建记录，客户端应停止上传并刷新状态。
+      description: 同一事务内硬删除全部饮食记录、餐次照片、身体指标、补剂服用记录与力量训练打卡记录（含此前软删除行）。个人食物库、个人补剂库配置、训练动作清单、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时数量为 0。cleared 含已软删除的行，可能大于界面可见数量。硬删除会清除幂等编号占用：清空后重放旧新增请求可能重新创建记录，客户端应停止上传并刷新状态。
       responses:
         "200":
           description: 清空结果
@@ -3581,11 +4543,14 @@ paths:
                         type: integer
                       supplementIntakes:
                         type: integer
+                      workoutLogs:
+                        type: integer
                     required:
                       - mealEntries
                       - measurements
                       - mealPhotos
                       - supplementIntakes
+                      - workoutLogs
                 required:
                   - ok
                   - cleared

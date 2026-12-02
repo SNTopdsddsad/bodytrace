@@ -13,6 +13,7 @@
 - [饮食照片接口](#饮食照片接口)
 - [每日目标（goals）](#每日目标goals)
 - [身体指标（measurements）](#身体指标measurements)
+- [力量训练（workouts）](#力量训练workouts)
 - [个人资料（profile）](#个人资料profile)
 - [数据管理（records）](#数据管理records)
 
@@ -669,14 +670,76 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 软删除单条服用记录，请求体 `{ "version": 1 }`。成功返回 `{ "ok": true }`；同 `version` 重试幂等返回 200，版本冲突返回 409。
 
+## 力量训练（workouts）
+
+个人力量训练动作清单（扁平，不分组）与按日期逐组打卡记录，提供单次总容量、最大重量、较上次对比、历史新高、自然周复盘与单动作走势。写操作统一支持 `requestId` 幂等或 `version` 乐观锁；`date` 与 `weekStart` 拒绝未来日期。
+
+### GET /api/v1/workouts
+
+读取指定日期与自然周的力量训练面板。查询参数：`date`（默认今天）、`weekStart`（可选，自然周任意日期自动对齐到周一）。返回 `{ date, today, timeZone, exercises, dayLogs, previousByExercise, recentDays, weekReview }`。
+
+### GET /api/v1/workouts/exercises
+
+列出本人全部动作清单（`active` 在前，按 `sortOrder`、`createdAt` 排序），返回 `{ exercises }`。
+
+### POST /api/v1/workouts/exercises
+
+新建个人动作，请求体 `{ "requestId"?: "uuid", "name": "杠铃平板卧推", "note"?: "杠铃总重" }`。携带 `requestId` 时首次返回 `201`，同载荷重放返回 `200`，编号冲突或动作已删除返回 `409`；响应 `{ exercise }`。
+
+### POST /api/v1/workouts/exercises/reorder
+
+批量更新动作顺序，请求体 `{ "exerciseIds": ["uuid-1", "uuid-2"] }`。若包含不存在或他人动作返回 `404`，成功返回 `{ "ok": true }`。
+
+### GET /api/v1/workouts/exercises/:id
+
+查看单动作详情与历次走势，返回 `{ exercise, summary: { totalSessions, totalSets, bestVolume, bestMaxWeight, latestComparison }, history }`（`history` 按日期倒序）。
+
+### PATCH /api/v1/workouts/exercises/:id
+
+修改动作名称、备注、归档状态（`active` / `archived`）或 `sortOrder`。改名保持历史曲线连续；返回 `{ exercise }`。
+
+### DELETE /api/v1/workouts/exercises/:id
+
+删除个人动作，返回 `{ "ok": true }`。历史打卡记录的 `exerciseId` 置为 `null`，保留动作名、逐组快照和历史对比。仍可按打卡记录 ID 编辑或撤销。后来创建的同名动作单独计算历史新高。
+
+### POST /api/v1/workouts/logs
+
+新增一条按动作逐组打卡记录，同一动作同一业务日期最多一条有效打卡。请求体：
+
+```json
+{
+  "requestId": "6f7b9a18-4f2d-4c88-b4cb-0d634e2bc540",
+  "log": {
+    "exerciseId": "0b6b2c6e-6d61-4b0f-9e6f-0b9e6f0b9e6f",
+    "date": "2026-12-01",
+    "sets": [
+      { "weightKg": 62.5, "reps": 8 },
+      { "weightKg": 62.5, "reps": 8 },
+      { "weightKg": 60, "reps": 8 }
+    ],
+    "note": null
+  }
+}
+```
+
+每组重量为 `[0.01, 1000]` kg，最多两位小数。次数为 `[1, 200]` 整数，每次 `1–30` 组。首次返回 `201`。重放原始创建内容返回 `200` 和当前版本的 `{ entry }`，即使之后编辑了记录或删除了动作。换用其他内容、打卡已撤销、同日同动作重复打卡，或迁移前已无法核对原始载荷时，返回 `409`。
+
+### PATCH /api/v1/workouts/logs/:id
+
+乐观并发修改单条打卡记录，请求体 `{ "version": 1, "log": { "sets": [...], "note": null } }`。重新计算单次总容量、最大重量与对比，成功返回 `{ entry }`（`version + 1`）；版本冲突返回 `409`，丢包同内容重试直接返回最新结果。
+
+### DELETE /api/v1/workouts/logs/:id
+
+软删除单条打卡记录，请求体 `{ "version": 1 }`。保留删除标记阻止旧 `requestId` 重放，并释放该动作当天可重新打卡；同 `version` 重试幂等返回 `200`，版本冲突返回 `409`。
+
 ## 数据管理（records）
 
 ### DELETE /api/v1/records
 
-一键清空当前用户的**全部饮食记录、餐次照片、身体指标与补剂服用记录**：同一事务内硬删除，包含此前软删除行。个人食物库、个人补剂库配置、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时返回数量 0。清空与照片写入先锁同一用户行，在事务内取得对象 key 并删除记录，COS 对象在事务提交后批量清理；对象清理失败只记录日志，不影响清空结果。
+一键清空当前用户的**全部饮食记录、餐次照片、身体指标、补剂服用记录与力量训练打卡记录**：同一事务内硬删除，包含此前软删除行。个人食物库、个人补剂库配置、训练动作清单、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时返回数量 0。清空与照片写入先锁同一用户行，在事务内取得对象 key 并删除记录，COS 对象在事务提交后批量清理；对象清理失败只记录日志，不影响清空结果。
 
-返回的 `cleared.measurements` / `cleared.mealPhotos` / `cleared.supplementIntakes` 包括各自已软删除的行，所以可能大于清空前界面可见的记录数。硬删除会清除测量、照片、补剂记录和餐次复用的 `requestId` 占用与删除标记；清空后重放旧新增请求可能重新创建记录，客户端应停止上传、丢弃待重试的旧新增操作并刷新状态。用户行锁只保证事务串行，不会使尚在转码/上传或其他设备保留的旧请求失效；这些请求在清空后提交仍可能创建照片。跨设备阻止恢复需要另外的服务端失效机制。
+返回的 `cleared.measurements` / `cleared.mealPhotos` / `cleared.supplementIntakes` / `cleared.workoutLogs` 包括各自已软删除的行，所以可能大于清空前界面可见的记录数。硬删除会清除测量、照片、补剂、训练记录和餐次复用的 `requestId` 占用与删除标记；清空后重放旧新增请求可能重新创建记录，客户端应停止上传、丢弃待重试的旧新增操作并刷新状态。用户行锁只保证事务串行，不会使尚在转码/上传或其他设备保留的旧请求失效；这些请求在清空后提交仍可能创建照片。跨设备阻止恢复需要另外的服务端失效机制。
 
 ```json
-{ "ok": true, "cleared": { "mealEntries": 42, "measurements": 17, "mealPhotos": 8, "supplementIntakes": 35 } }
+{ "ok": true, "cleared": { "mealEntries": 42, "measurements": 17, "mealPhotos": 8, "supplementIntakes": 35, "workoutLogs": 24 } }
 ```
