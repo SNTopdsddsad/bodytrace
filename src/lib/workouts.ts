@@ -5,6 +5,7 @@ export const WORKOUT_EXERCISE_STATUSES = ["active", "archived"] as const;
 export type WorkoutExerciseStatus = (typeof WORKOUT_EXERCISE_STATUSES)[number];
 
 export const WORKOUT_MAX_SETS = 30;
+export const WORKOUT_MIN_WEIGHT_KG = 0.01;
 export const WORKOUT_MAX_WEIGHT_KG = 1000;
 export const WORKOUT_MAX_REPS = 200;
 
@@ -406,7 +407,7 @@ export const workoutSetSchema = z
     weightKg: z
       .number({ message: "重量必须为数字" })
       .finite("重量必须为有效数字")
-      .gte(0.01, "重量至少为 0.01 kg")
+      .gte(WORKOUT_MIN_WEIGHT_KG, `重量至少为 ${WORKOUT_MIN_WEIGHT_KG} kg`)
       .lte(WORKOUT_MAX_WEIGHT_KG, `单组重量不能超过 ${WORKOUT_MAX_WEIGHT_KG} kg`)
       .refine((v) => v === round2(v), "重量最多保留两位小数"),
     reps: z

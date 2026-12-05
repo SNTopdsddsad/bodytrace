@@ -1,18 +1,21 @@
 "use client";
 
-import { useMemo, useRef, useState, useTransition } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import NumberFlow from "@number-flow/react";
 import {
   Archive,
   ArchiveRestore,
   ArrowDown,
   ArrowDownRight,
+  ArrowRight,
   ArrowUp,
   ArrowUpDown,
   ArrowUpRight,
   CalendarRange,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Dumbbell,
@@ -20,14 +23,14 @@ import {
   LoaderCircle,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
   Sparkles,
   Trophy,
 } from "lucide-react";
-import { motion } from "motion/react";
+import { AnimatePresence, motion } from "motion/react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { api, ApiError } from "@/lib/api-client";
 import { formatDateCn, shiftDate } from "@/lib/date";
@@ -48,7 +51,7 @@ import {
   type WorkoutLogEntry,
 } from "@/lib/workouts";
 import { InlineConfirmButton } from "./inline-confirm-button";
-import { TAB_SPRING, TAP_SPRING } from "./motion-provider";
+import { SOFT_SPRING, TAB_SPRING, TAP_SPRING } from "./motion-provider";
 import {
   WorkoutComparisonSummary,
   WorkoutPrBadges,
@@ -56,7 +59,9 @@ import {
 import { WorkoutExerciseDialog } from "./workout-exercise-dialog";
 import { WorkoutSetEditor } from "./workout-set-editor";
 
-type ActiveTab = "checkin" | "weekly";
+type ActiveTab = "checkin" | "weekly" | "manage";
+
+const WEEKDAY_SHORT = ["一", "二", "三", "四", "五", "六", "日"] as const;
 
 function buildWorkoutsHref({
   date,
@@ -74,19 +79,42 @@ function buildWorkoutsHref({
   if (tab === "weekly") {
     params.set("tab", "weekly");
     if (weekStart) params.set("week", weekStart);
+  } else if (tab === "manage") {
+    params.set("tab", "manage");
   }
   const qs = params.toString();
   return qs ? `/workouts?${qs}` : "/workouts";
 }
 
-function DeltaPill({ text, positive, negative }: { text: string; positive?: boolean; negative?: boolean }) {
-  const tone = positive
-    ? "text-primary"
-    : negative
-      ? "text-destructive"
-      : "text-muted-foreground";
+function DeltaPill({
+  text,
+  positive,
+  negative,
+  inverted = false,
+}: {
+  text: string;
+  positive?: boolean;
+  negative?: boolean;
+  inverted?: boolean;
+}) {
+  const tone = inverted
+    ? positive
+      ? "bg-white/14 text-[var(--brand-light)]"
+      : negative
+        ? "bg-white/12 text-amber-200"
+        : "bg-white/10 text-white/75"
+    : positive
+      ? "text-primary"
+      : negative
+        ? "text-destructive"
+        : "text-muted-foreground";
+
   return (
-    <span className={`inline-flex items-center gap-0.5 font-mono text-[11px] tabular-nums ${tone}`}>
+    <span
+      className={`inline-flex items-center gap-0.5 font-mono text-[11px] tabular-nums ${
+        inverted ? "rounded-full px-2 py-0.5 font-medium" : ""
+      } ${tone}`}
+    >
       {positive && <ArrowUpRight className="size-3" aria-hidden />}
       {negative && <ArrowDownRight className="size-3" aria-hidden />}
       {text}
@@ -94,97 +122,106 @@ function DeltaPill({ text, positive, negative }: { text: string; positive?: bool
   );
 }
 
-function WorkoutExerciseTemplates() {
-  const router = useRouter();
-  const [refreshing, startTransition] = useTransition();
-  const [busyName, setBusyName] = useState<string | null>(null);
-  const busyRef = useRef(false);
-  const templateRequests = useRef(new Map<string, string>());
-  const [templateError, setTemplateError] = useState("");
-
-  async function addFromTemplate(template: WorkoutExerciseTemplate) {
-    if (busyRef.current || refreshing) return;
-    busyRef.current = true;
-    setBusyName(template.name);
-    setTemplateError("");
-    const requestId = templateRequests.current.get(template.name) ?? crypto.randomUUID();
-    templateRequests.current.set(template.name, requestId);
-    try {
-      const { exercise } = await withRequestTimeout((signal) =>
-        api<{ exercise: WorkoutExercise }>("/api/v1/workouts/exercises", {
-          method: "POST",
-          signal,
-          body: JSON.stringify({
-            requestId,
-            name: template.name,
-            note: template.note,
-          }),
-        }),
-      );
-      templateRequests.current.delete(template.name);
-      toast.success(`已添加「${exercise.name}」`);
-      startTransition(() => router.refresh());
-    } catch (err) {
-      if (err instanceof ApiError && [400, 401, 404, 409].includes(err.status)) {
-        templateRequests.current.delete(template.name);
-        setTemplateError(err.message);
-      } else {
-        startTransition(() => router.refresh());
-        setTemplateError(`正在刷新动作清单核对结果。如果仍未显示「${template.name}」，可再次点击该模板，用原编号重试。`);
-      }
-    } finally {
-      busyRef.current = false;
-      setBusyName(null);
+/** 周一～周日 7 天打卡节奏条（供右栏常驻卡和周复盘复用）。 */
+function WeekDaysStrip({
+  weekStart,
+  today,
+  selectedDate,
+  entries,
+  inverted = false,
+}: {
+  weekStart: string;
+  today: string;
+  selectedDate: string;
+  entries: WorkoutLogEntry[];
+  inverted?: boolean;
+}) {
+  const countByDate = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of entries) {
+      map.set(item.date, (map.get(item.date) ?? 0) + 1);
     }
-  }
+    return map;
+  }, [entries]);
+
+  const days = useMemo(
+    () =>
+      WEEKDAY_SHORT.map((label, idx) => {
+        const date = shiftDate(weekStart, idx);
+        return {
+          label,
+          date,
+          dayNum: Number(date.slice(8, 10)),
+          count: countByDate.get(date) ?? 0,
+          isToday: date === today,
+          isSelected: date === selectedDate,
+          isFuture: date > today,
+        };
+      }),
+    [weekStart, today, selectedDate, countByDate],
+  );
 
   return (
-    <Card className="rounded-3xl">
-      <CardContent className="space-y-5 p-6">
-        <div className="space-y-1.5">
-          <h2 className="text-base font-bold text-foreground">
-            先建立你的常练动作清单
-          </h2>
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            点选下方常见健身房动作一键加入，或点击右上角「新建动作」自定义。动作建好后，每次练完回家直接点开动作编辑重量和组数即可。
-          </p>
-        </div>
+    <div className="grid grid-cols-7 gap-1.5" aria-label="本周每日训练节奏">
+      {days.map((d) => {
+        const done = d.count > 0;
+        const baseCls = inverted
+          ? done
+            ? "bg-[var(--brand-light)] text-[#1f3b2a] font-semibold"
+            : d.isFuture
+              ? "bg-white/5 text-white/35"
+              : "bg-white/10 text-white/75 hover:bg-white/18"
+          : done
+            ? "border-primary/25 bg-primary text-primary-foreground font-semibold"
+            : d.isFuture
+              ? "border-transparent bg-muted/45 text-muted-foreground/45"
+              : "border bg-background text-muted-foreground hover:border-primary/40 hover:text-foreground";
 
-        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-          {WORKOUT_EXERCISE_TEMPLATES.map((tpl) => {
-            const loading = busyName === tpl.name;
-            return (
-              <button
-                key={tpl.name}
-                type="button"
-                disabled={busyName !== null || refreshing}
-                onClick={() => void addFromTemplate(tpl)}
-                className="flex items-center justify-between gap-3 rounded-2xl border bg-background px-3.5 py-3 text-left transition-colors hover:border-primary/40 hover:bg-secondary/45 disabled:opacity-55"
-              >
-                <div className="min-w-0">
-                  <p className="truncate text-sm font-semibold text-foreground">
-                    {tpl.name}
-                  </p>
-                  {tpl.note && (
-                    <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
-                      {tpl.note}
-                    </p>
-                  )}
-                </div>
-                <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-secondary text-primary">
-                  {loading ? (
-                    <LoaderCircle className="size-3.5 animate-spin" aria-hidden />
-                  ) : (
-                    <Plus className="size-3.5" aria-hidden />
-                  )}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-        {templateError && <p role="alert" className="text-xs text-destructive">{templateError}</p>}
-      </CardContent>
-    </Card>
+        const ringCls = d.isSelected
+          ? inverted
+            ? "ring-2 ring-white/80"
+            : "ring-2 ring-primary/50"
+          : d.isToday
+            ? inverted
+              ? "ring-1 ring-white/45"
+              : "ring-1 ring-primary/30"
+            : "";
+
+        const content = (
+          <>
+            <span className="text-[10px] opacity-80">周{d.label}</span>
+            <span className="font-mono text-xs tabular-nums">
+              {done ? `${d.count}项` : d.dayNum}
+            </span>
+          </>
+        );
+
+        if (d.isFuture) {
+          return (
+            <div
+              key={d.date}
+              className={`flex flex-col items-center justify-center gap-0.5 rounded-xl py-2 text-center ${baseCls}`}
+              title={`${d.date}（未来日期）`}
+            >
+              {content}
+            </div>
+          );
+        }
+
+        return (
+          <Link
+            key={d.date}
+            href={d.date === today ? "/workouts" : `/workouts?date=${d.date}`}
+            className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border py-2 text-center transition-colors ${
+              inverted ? "border-transparent" : ""
+            } ${baseCls} ${ringCls}`}
+            title={done ? `${d.date} 已练 ${d.count} 个动作` : `${d.date} 点击补录或查看`}
+          >
+            {content}
+          </Link>
+        );
+      })}
+    </div>
   );
 }
 
@@ -200,16 +237,18 @@ export function WorkoutsManager({
   const [activeTab, setActiveTab] = useState<ActiveTab>(initialTab);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [search, setSearch] = useState("");
-  const [showArchived, setShowArchived] = useState(false);
   const [reordering, setReordering] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingExercise, setEditingExercise] = useState<WorkoutExercise | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const busyRef = useRef(false);
+  const templateRequests = useRef(new Map<string, string>());
+  const [templateNotice, setTemplateNotice] = useState<{ name: string; message: string } | null>(null);
 
   const isToday = data.date === data.today;
   const currentWeekRange = getWeekRange(data.today);
   const isCurrentWeek = data.weekReview.weekStart === currentWeekRange.weekStart;
+  const weekLabel = isCurrentWeek ? "本周" : "所选周";
 
   const activeExercises = useMemo(
     () => data.exercises.filter((item) => item.status === "active"),
@@ -219,6 +258,19 @@ export function WorkoutsManager({
     () => data.exercises.filter((item) => item.status === "archived"),
     [data.exercises],
   );
+  const existingNames = useMemo(
+    () => new Set(data.exercises.map((e) => e.name.trim().toLowerCase())),
+    [data.exercises],
+  );
+  if (templateNotice && existingNames.has(templateNotice.name.toLowerCase())) {
+    setTemplateNotice(null);
+  }
+  useEffect(() => {
+    // 刷新已确认创建成功后，允许用户将来改名或删除后再次从同一模板创建。
+    for (const name of templateRequests.current.keys()) {
+      if (existingNames.has(name.toLowerCase())) templateRequests.current.delete(name);
+    }
+  }, [existingNames]);
 
   const dayLogByExercise = useMemo(() => {
     const map = new Map<string, WorkoutLogEntry>();
@@ -228,17 +280,11 @@ export function WorkoutsManager({
     return map;
   }, [data.dayLogs]);
 
-  // 当天打卡记录中，关联到“已删除”或“已归档（且当前未展开归档列表）”的记录
+  // 当天关联到已删除或已归档动作的历史打卡
   const extraDayLogs = useMemo(() => {
     const activeIds = new Set(activeExercises.map((e) => e.id));
-    const archivedIds = new Set(archivedExercises.map((e) => e.id));
-    return data.dayLogs.filter((log) => {
-      if (!log.exerciseId) return true;
-      if (activeIds.has(log.exerciseId)) return false;
-      if (showArchived && archivedIds.has(log.exerciseId)) return false;
-      return true;
-    });
-  }, [data.dayLogs, activeExercises, archivedExercises, showArchived]);
+    return data.dayLogs.filter((log) => !log.exerciseId || !activeIds.has(log.exerciseId));
+  }, [data.dayLogs, activeExercises]);
 
   const filteredActiveExercises = useMemo(() => {
     const keyword = search.trim().toLowerCase();
@@ -282,6 +328,20 @@ export function WorkoutsManager({
     return groups;
   }, [data.weekReview.entries]);
 
+  // 右栏常驻卡的本周亮点：优先展示新高与有正增长的记录，最多 5 条
+  const weekHighlights = useMemo(() => {
+    const sorted = [...data.weekReview.entries].sort((a, b) => {
+      const aPr = Number(a.comparison.isVolumePr) + Number(a.comparison.isMaxWeightPr);
+      const bPr = Number(b.comparison.isVolumePr) + Number(b.comparison.isMaxWeightPr);
+      if (aPr !== bPr) return bPr - aPr;
+      const aDelta = a.comparison.volumeDeltaKg ?? -Infinity;
+      const bDelta = b.comparison.volumeDeltaKg ?? -Infinity;
+      if (aDelta !== bDelta) return bDelta - aDelta;
+      return b.date.localeCompare(a.date);
+    });
+    return sorted.slice(0, 5);
+  }, [data.weekReview.entries]);
+
   const currentUrl = buildWorkoutsHref({
     date: data.date,
     today: data.today,
@@ -291,6 +351,7 @@ export function WorkoutsManager({
 
   function switchTab(next: ActiveTab) {
     setActiveTab(next);
+    setExpandedKey(null);
     const href = buildWorkoutsHref({
       date: data.date,
       today: data.today,
@@ -315,6 +376,41 @@ export function WorkoutsManager({
     });
   }
 
+  async function addFromTemplate(template: WorkoutExerciseTemplate) {
+    if (busyRef.current || navPending || existingNames.has(template.name.toLowerCase())) return;
+    busyRef.current = true;
+    setBusyId(`tpl:${template.name}`);
+    setTemplateNotice(null);
+    const requestId = templateRequests.current.get(template.name) ?? crypto.randomUUID();
+    templateRequests.current.set(template.name, requestId);
+    try {
+      const { exercise } = await withRequestTimeout((signal) =>
+        api<{ exercise: WorkoutExercise }>("/api/v1/workouts/exercises", {
+          method: "POST",
+          signal,
+          body: JSON.stringify({
+            requestId,
+            name: template.name,
+            note: template.note,
+          }),
+        }),
+      );
+      toast.success(`已添加「${exercise.name}」`);
+      startTransition(() => router.refresh());
+    } catch (err) {
+      if (err instanceof ApiError && [400, 401, 404, 409].includes(err.status)) {
+        templateRequests.current.delete(template.name);
+        setTemplateNotice({ name: template.name, message: err.message });
+      } else {
+        startTransition(() => router.refresh());
+        setTemplateNotice({ name: template.name, message: `正在核对「${template.name}」。若刷新后仍未出现在清单中，可再次点击该模板重试。` });
+      }
+    } finally {
+      busyRef.current = false;
+      setBusyId(null);
+    }
+  }
+
   async function toggleArchive(exercise: WorkoutExercise) {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -330,7 +426,7 @@ export function WorkoutsManager({
       );
       toast.success(
         nextStatus === "archived"
-          ? `已归档「${exercise.name}」（历史记录仍保留）`
+          ? `已归档「${exercise.name}」（历史记录保留）`
           : `已恢复「${exercise.name}」到打卡清单`,
       );
       if (expandedKey === exercise.id) setExpandedKey(null);
@@ -351,7 +447,7 @@ export function WorkoutsManager({
       await withRequestTimeout((signal) =>
         api(`/api/v1/workouts/exercises/${exercise.id}`, { method: "DELETE", signal }),
       );
-      toast.success(`已删除动作「${exercise.name}」，历史打卡快照已保留`);
+      toast.success(`已删除「${exercise.name}」，历史打卡快照已保留`);
       if (expandedKey === exercise.id) setExpandedKey(null);
       router.refresh();
     } catch (err) {
@@ -403,42 +499,67 @@ export function WorkoutsManager({
       : null;
 
   return (
-    <div className="mx-auto w-full max-w-[1160px] space-y-6 pb-20 md:pb-10">
-      {/* 头部标题与页签切换 */}
-      <section className="rounded-3xl border bg-card p-5 shadow-[0_6px_28px_-20px_#233e2e33] sm:p-6">
+    <div className="space-y-5 pb-20 md:pb-6">
+      {/* 顶部摘要与视图切换条（与补剂页一致的 Warm Bento Editorial 格局） */}
+      <section className="rounded-2xl border bg-card p-5 shadow-[0_2px_12px_-8px_#233e2e26]">
         <div className="flex flex-wrap items-start justify-between gap-4">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              <span className="inline-flex items-center gap-1 font-medium text-primary">
-                <Dumbbell className="size-3.5" aria-hidden />
-                力量训练
-              </span>
-              <span>·</span>
-              <span className="font-mono">
-                {data.date}（{formatDateCn(data.date)}）
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/15 bg-secondary px-2.5 py-0.5 text-xs font-medium text-secondary-foreground">
+                <Dumbbell className="size-3.5 text-primary" aria-hidden />
+                {formatDateCn(data.date)}
               </span>
               {!isToday && (
-                <span className="rounded-full border border-chart-3/30 bg-chart-3/12 px-2 py-0.5 text-[11px] font-medium text-foreground">
-                  历史补录
+                <>
+                  <span className="rounded-full border bg-background px-2.5 py-0.5 text-xs text-muted-foreground">
+                    历史补录
+                  </span>
+                  <Link
+                    href="/workouts"
+                    className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                  >
+                    <RotateCcw className="size-3" aria-hidden />
+                    回到今天
+                  </Link>
+                </>
+              )}
+              {daySummary.prCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-primary/25 bg-secondary px-2.5 py-0.5 text-xs font-semibold text-primary">
+                  <Trophy className="size-3" aria-hidden />
+                  当日 {daySummary.prCount} 项新高
                 </span>
               )}
             </div>
-            <h1 className="text-2xl font-bold tracking-tight text-foreground sm:text-3xl">
-              动作打卡与对比
-            </h1>
-            <p className="text-xs leading-relaxed text-muted-foreground sm:text-sm">
-              先定好自己的常练动作，练完回家展开动作记每组重量和次数；按周复盘每次的单次总容量与历史新高。
-            </p>
+
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              <h1 className="text-xl font-bold tracking-tight sm:text-2xl">力量训练</h1>
+              <p className="font-mono text-xs text-muted-foreground tabular-nums">
+                {daySummary.exerciseCount > 0 ? (
+                  <>
+                    已练 <strong className="text-foreground">{daySummary.exerciseCount}</strong> 项
+                    {" · "}
+                    <strong className="text-foreground">{daySummary.totalSets}</strong> 组
+                    {" · "}总容量{" "}
+                    <strong className="text-foreground">
+                      <NumberFlow value={daySummary.totalVolumeKg} /> kg
+                    </strong>
+                  </>
+                ) : (
+                  "点击下方动作展开录入重量与组数"
+                )}
+              </p>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <Button
               type="button"
+              size="sm"
+              className="min-h-10 rounded-xl px-4"
               onClick={() => {
                 setEditingExercise(null);
                 setDialogOpen(true);
               }}
-              className="rounded-xl"
             >
               <Plus className="size-4" aria-hidden />
               新建动作
@@ -446,10 +567,10 @@ export function WorkoutsManager({
           </div>
         </div>
 
-        {/* 打卡 / 周复盘页签 */}
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t pt-4">
+        {/* 三个清爽页签：打卡 / 周复盘 / 管理动作 */}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t pt-3.5">
           <div
-            className="inline-flex rounded-xl border bg-background p-1 text-xs"
+            className="inline-flex items-center gap-1 rounded-xl border bg-background p-1 text-xs"
             role="tablist"
             aria-label="训练视图切换"
           >
@@ -457,25 +578,26 @@ export function WorkoutsManager({
               [
                 { id: "checkin", label: isToday ? "今日打卡" : "当日打卡" },
                 { id: "weekly", label: "周复盘" },
+                { id: "manage", label: `管理动作 (${data.exercises.length})` },
               ] as const
             ).map((tab) => {
-              const selected = activeTab === tab.id;
+              const active = activeTab === tab.id;
               return (
                 <button
                   key={tab.id}
                   type="button"
                   role="tab"
-                  aria-selected={selected}
+                  aria-selected={active}
                   onClick={() => switchTab(tab.id)}
-                  className={`relative rounded-lg px-4 py-1.5 font-semibold transition-colors ${
-                    selected
-                      ? "text-primary-foreground"
+                  className={`relative min-h-9 rounded-lg px-3.5 py-1.5 font-medium transition-colors ${
+                    active
+                      ? "font-semibold text-primary-foreground"
                       : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
-                  {selected && (
+                  {active && (
                     <motion.span
-                      layoutId="workout-tab-pill"
+                      layoutId="workout-view-tab"
                       transition={TAB_SPRING}
                       className="absolute inset-0 rounded-lg bg-primary shadow-xs"
                       aria-hidden
@@ -487,301 +609,957 @@ export function WorkoutsManager({
             })}
           </div>
 
-          {activeTab === "checkin" && (
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-xs tabular-nums text-muted-foreground">
-              <span>
-                已练 <strong className="text-foreground">{daySummary.exerciseCount}</strong> 项
-              </span>
-              <span>
-                有效组数 <strong className="text-foreground">{daySummary.totalSets}</strong> 组
-              </span>
-              <span>
-                当日总容量{" "}
-                <strong className="text-foreground">
-                  {formatVolumeKg(daySummary.totalVolumeKg)} kg
-                </strong>
-              </span>
-              {daySummary.prCount > 0 && (
-                <span className="inline-flex items-center gap-1 font-sans font-semibold text-primary">
-                  <Trophy className="size-3.5" aria-hidden />
-                  {daySummary.prCount} 项新高
-                </span>
-              )}
-            </div>
-          )}
+          <p className="hidden text-xs text-muted-foreground sm:block">
+            {activeTab === "checkin"
+              ? "点任意动作卡片直接展开填组数；点动作名或折线图标查看单动作走势。"
+              : activeTab === "weekly"
+                ? "按自然周（周一～周日）自动汇总容量并与上一次同动作对比。"
+                : "在这里改名、调整清单顺序、归档或从常见模板补充动作。"}
+          </p>
         </div>
       </section>
 
-      {/* ────────────────────── 页签一：回家按动作打卡 ────────────────────── */}
+      {templateNotice && (
+        <p role="alert" className="text-sm text-destructive">{templateNotice.message}</p>
+      )}
+
+      {/* ==================== 视图 1：打卡（12 列双栏 Bento） ==================== */}
       {activeTab === "checkin" && (
-        <section className="space-y-4">
-          {data.exercises.length === 0 ? (
-            <WorkoutExerciseTemplates />
+        <>
+          {data.exercises.length === 0 && extraDayLogs.length === 0 ? (
+            <section className="rounded-2xl border bg-card p-6 shadow-[0_2px_12px_-8px_#233e2e26]">
+              <div className="mx-auto max-w-3xl space-y-5">
+                <div className="space-y-1.5">
+                  <p className="inline-flex items-center gap-1.5 text-xs font-medium text-primary">
+                    <Sparkles className="size-3.5" aria-hidden />
+                    30 秒建好你的常练动作清单
+                  </p>
+                  <h2 className="text-lg font-bold">
+                    先选几个常练动作，练完回家就像打卡一样改重量和组数
+                  </h2>
+                  <p className="text-xs leading-6 text-muted-foreground">
+                    动作不强制分组，按你自己的习惯维护；同一动作跨次自动计算单次总容量、较上次变化与历史新高。
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {WORKOUT_EXERCISE_TEMPLATES.map((tpl) => {
+                    const loading = busyId === `tpl:${tpl.name}`;
+                    return (
+                      <button
+                        key={tpl.name}
+                        type="button"
+                        disabled={busyId !== null || navPending}
+                        onClick={() => void addFromTemplate(tpl)}
+                        className="flex items-center justify-between gap-3 rounded-xl border bg-background px-3.5 py-3 text-left transition-colors hover:border-primary/50 hover:bg-secondary/45 disabled:opacity-55"
+                      >
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-foreground">
+                            {tpl.name}
+                          </p>
+                          {tpl.note && (
+                            <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                              {tpl.note}
+                            </p>
+                          )}
+                        </div>
+                        <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-secondary text-primary">
+                          {loading ? (
+                            <LoaderCircle className="size-3.5 animate-spin" aria-hidden />
+                          ) : (
+                            <Plus className="size-4" aria-hidden />
+                          )}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 border-t pt-4">
+                  <Button
+                    type="button"
+                    onClick={() => {
+                      setEditingExercise(null);
+                      setDialogOpen(true);
+                    }}
+                  >
+                    <Plus className="size-4" aria-hidden />
+                    自定义新建动作
+                  </Button>
+                </div>
+              </div>
+            </section>
           ) : (
-            <>
-              {/* 轻量搜索 / 排序 / 归档工具条 */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="relative min-w-0 flex-1 sm:max-w-xs">
-                  <Search
-                    className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
-                    aria-hidden
-                  />
-                  <Input
-                    value={search}
-                    onChange={(e) => setSearch(e.target.value)}
-                    placeholder="筛选动作名称或备注…"
-                    aria-label="筛选动作"
-                    className="h-9 rounded-xl bg-card pl-8 text-xs"
+            <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
+              {/* 左 8 列：清爽的动作打卡流 */}
+              <div className="min-w-0 space-y-3.5 lg:col-span-7 xl:col-span-8">
+                {activeExercises.length >= 6 && (
+                  <div className="relative">
+                    <Search
+                      className="pointer-events-none absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+                      aria-hidden
+                    />
+                    <Input
+                      value={search}
+                      onChange={(e) => setSearch(e.target.value)}
+                      placeholder="按动作名称或备注快速筛选…"
+                      aria-label="筛选动作"
+                      className="h-10 rounded-xl bg-card pl-10 text-xs shadow-[0_2px_12px_-8px_#233e2e26]"
+                    />
+                  </div>
+                )}
+
+                {filteredActiveExercises.length === 0 ? (
+                  <div className="rounded-2xl border border-dashed bg-card px-5 py-10 text-center">
+                    <p className="text-sm font-medium">
+                      {search.trim() ? "没有找到匹配的动作" : "当前在练动作清单为空"}
+                    </p>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      {search.trim()
+                        ? "换个关键词，或者直接新建这个动作。"
+                        : "点击右上角「新建动作」，或切到「管理动作」从常见模板快速添加。"}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="overflow-hidden rounded-2xl border bg-card shadow-[0_2px_12px_-8px_#233e2e26]">
+                    <div className="divide-y">
+                      {filteredActiveExercises.map((exercise) => {
+                        const log = dayLogByExercise.get(exercise.id) ?? null;
+                        const previousHint = data.previousByExercise[exercise.id] ?? null;
+                        const expanded = expandedKey === exercise.id;
+
+                        return (
+                          <div
+                            key={exercise.id}
+                            className={`p-4 transition-colors sm:px-5 ${
+                              expanded
+                                ? "bg-secondary/20"
+                                : log
+                                  ? "bg-card"
+                                  : "hover:bg-background/70"
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-3">
+                              {/* 左侧主体：点击整块区域即可展开/收起编辑器 */}
+                              <div className="flex min-w-0 flex-1 items-start gap-3">
+                                <motion.button
+                                  type="button"
+                                  whileTap={{ scale: 0.9 }}
+                                  transition={TAP_SPRING}
+                                  onClick={() => setExpandedKey(expanded ? null : exercise.id)}
+                                  aria-label={
+                                    log
+                                      ? `展开编辑「${exercise.name}」当天打卡`
+                                      : `展开「${exercise.name}」打卡`
+                                  }
+                                  aria-expanded={expanded}
+                                  className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-xl border transition-colors ${
+                                    log
+                                      ? "border-primary bg-primary text-primary-foreground shadow-xs"
+                                      : "border-input bg-background text-muted-foreground hover:border-primary hover:text-primary"
+                                  }`}
+                                >
+                                  {log ? (
+                                    <Check className="size-4" aria-hidden />
+                                  ) : (
+                                    <Plus className="size-4" aria-hidden />
+                                  )}
+                                </motion.button>
+
+                                <div className="min-w-0 flex-1 space-y-1.5">
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                    <Link
+                                      href={exerciseDetailHref(exercise.id)}
+                                      className="text-base font-bold text-foreground transition-colors hover:text-primary"
+                                    >
+                                      {exercise.name}
+                                    </Link>
+                                    {exercise.note && (
+                                      <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                                        {exercise.note}
+                                      </span>
+                                    )}
+                                    {log && (
+                                      <WorkoutPrBadges
+                                        comparison={log.comparison}
+                                        showFirstBadge
+                                      />
+                                    )}
+                                  </div>
+
+                                  {log ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => setExpandedKey(expanded ? null : exercise.id)}
+                                      className="block w-full space-y-1.5 text-left"
+                                    >
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        {log.sets.map((s, idx) => (
+                                          <span
+                                            key={idx}
+                                            className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums text-foreground"
+                                          >
+                                            {formatKg(s.weightKg)}×{s.reps}
+                                          </span>
+                                        ))}
+                                      </div>
+                                      <WorkoutComparisonSummary
+                                        comparison={log.comparison}
+                                        compact
+                                      />
+                                      {log.note && (
+                                        <p className="text-[11px] text-muted-foreground">
+                                          备注：{log.note}
+                                        </p>
+                                      )}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setExpandedKey(expanded ? null : exercise.id)}
+                                      className="block w-full text-left"
+                                    >
+                                      {previousHint ? (
+                                        <p className="text-xs text-muted-foreground tabular-nums">
+                                          上次（{previousHint.date.slice(5)}）：
+                                          <span className="font-mono text-foreground/85">
+                                            {previousHint.setCount} 组 ·{" "}
+                                            {formatVolumeKg(previousHint.totalVolumeKg)} kg
+                                          </span>
+                                          {" · "}最大 {formatKg(previousHint.maxWeightKg)} kg
+                                        </p>
+                                      ) : (
+                                        <p className="text-xs text-muted-foreground">
+                                          截至当天暂无记录 · 点开填写重量和组数
+                                        </p>
+                                      )}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* 右侧精简操作区：仅保留数据读数 / 打卡展开 + 单动作走势 */}
+                              <div className="flex shrink-0 items-center gap-2">
+                                {log ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setExpandedKey(expanded ? null : exercise.id)}
+                                    className="group flex flex-col items-end rounded-xl px-2 py-1 text-right transition-colors hover:bg-secondary/60"
+                                    title="点击编辑当天组数"
+                                  >
+                                    <span className="font-mono text-base font-bold tabular-nums text-foreground">
+                                      {formatVolumeKg(log.totalVolumeKg)}
+                                      <span className="ml-0.5 text-[11px] font-normal text-muted-foreground">
+                                        kg
+                                      </span>
+                                    </span>
+                                    <span className="inline-flex items-center gap-0.5 font-mono text-[11px] text-muted-foreground tabular-nums group-hover:text-primary">
+                                      {log.setCount}组 · 最大{formatKg(log.maxWeightKg)}
+                                      <ChevronDown
+                                        className={`size-3 transition-transform ${
+                                          expanded ? "rotate-180" : ""
+                                        }`}
+                                        aria-hidden
+                                      />
+                                    </span>
+                                  </button>
+                                ) : (
+                                  <Button
+                                    type="button"
+                                    variant={expanded ? "secondary" : "outline"}
+                                    size="sm"
+                                    onClick={() => setExpandedKey(expanded ? null : exercise.id)}
+                                    className="h-8 rounded-xl px-3 text-xs font-semibold"
+                                  >
+                                    {expanded ? "收起" : "打卡"}
+                                  </Button>
+                                )}
+
+                                <Link
+                                  href={exerciseDetailHref(exercise.id)}
+                                  aria-label={`查看「${exercise.name}」单动作走势与详情`}
+                                  title="单动作详情与走势"
+                                  className="flex size-8 items-center justify-center rounded-xl border bg-background text-muted-foreground transition-colors hover:border-primary/40 hover:bg-secondary/60 hover:text-primary"
+                                >
+                                  <LineChart className="size-4" aria-hidden />
+                                </Link>
+                              </div>
+                            </div>
+
+                            {/* 平滑展开的逐组编辑器 */}
+                            <AnimatePresence initial={false}>
+                              {expanded && (
+                                <motion.div
+                                  initial={{ opacity: 0, height: 0 }}
+                                  animate={{ opacity: 1, height: "auto" }}
+                                  exit={{ opacity: 0, height: 0 }}
+                                  transition={SOFT_SPRING}
+                                  className="overflow-hidden"
+                                >
+                                  <WorkoutSetEditor
+                                    key={`${exercise.id}-${data.date}-${log?.version ?? 0}`}
+                                    exerciseId={exercise.id}
+                                    exerciseName={exercise.name}
+                                    date={data.date}
+                                    today={data.today}
+                                    existingLog={log}
+                                    previousHint={previousHint}
+                                    onSaved={() => {
+                                      setExpandedKey(null);
+                                      router.refresh();
+                                    }}
+                                    onCancel={() => setExpandedKey(null)}
+                                    onRefreshSync={() => router.refresh()}
+                                  />
+                                </motion.div>
+                              )}
+                            </AnimatePresence>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* 当天关联到已归档或已删除动作的历史记录 */}
+                {extraDayLogs.length > 0 && (
+                  <div className="space-y-2 pt-1">
+                    <p className="px-1 text-xs font-semibold text-muted-foreground">
+                      当日其他记录（对应动作已归档或已删除）
+                    </p>
+                    <div className="overflow-hidden rounded-2xl border bg-card shadow-[0_2px_12px_-8px_#233e2e26]">
+                      <div className="divide-y">
+                        {extraDayLogs.map((log) => {
+                          const key = `log:${log.id}`;
+                          const expanded = expandedKey === key;
+                          return (
+                            <div key={log.id} className="p-4 sm:px-5">
+                              <div className="flex flex-wrap items-start justify-between gap-3">
+                                <div className="min-w-0 space-y-1.5">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    {log.exerciseId ? (
+                                      <Link
+                                        href={exerciseDetailHref(log.exerciseId)}
+                                        className="text-sm font-bold text-foreground hover:text-primary"
+                                      >
+                                        {log.exerciseName}
+                                      </Link>
+                                    ) : (
+                                      <span className="text-sm font-bold text-foreground">
+                                        {log.exerciseName}
+                                      </span>
+                                    )}
+                                    <span className="rounded-full border bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
+                                      {log.exerciseId ? "已归档" : "动作已删（保留快照）"}
+                                    </span>
+                                    <WorkoutPrBadges comparison={log.comparison} showFirstBadge />
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {log.sets.map((s, idx) => (
+                                      <span
+                                        key={idx}
+                                        className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums"
+                                      >
+                                        {formatKg(s.weightKg)}×{s.reps}
+                                      </span>
+                                    ))}
+                                    <span className="font-mono text-xs font-semibold tabular-nums">
+                                      {formatVolumeKg(log.totalVolumeKg)} kg
+                                    </span>
+                                  </div>
+                                  <WorkoutComparisonSummary comparison={log.comparison} compact />
+                                </div>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => setExpandedKey(expanded ? null : key)}
+                                  className="h-8 rounded-xl text-xs"
+                                >
+                                  {expanded ? "收起" : "编辑记录"}
+                                </Button>
+                              </div>
+
+                              <AnimatePresence initial={false}>
+                                {expanded && (
+                                  <motion.div
+                                    initial={{ opacity: 0, height: 0 }}
+                                    animate={{ opacity: 1, height: "auto" }}
+                                    exit={{ opacity: 0, height: 0 }}
+                                    transition={SOFT_SPRING}
+                                    className="overflow-hidden"
+                                  >
+                                    <WorkoutSetEditor
+                                      key={`${log.id}-${log.version}`}
+                                      exerciseId={log.exerciseId}
+                                      exerciseName={log.exerciseName}
+                                      date={log.date}
+                                      today={data.today}
+                                      existingLog={log}
+                                      previousHint={
+                                        log.exerciseId
+                                          ? (data.previousByExercise[log.exerciseId] ?? null)
+                                          : null
+                                      }
+                                      onSaved={() => {
+                                        setExpandedKey(null);
+                                        router.refresh();
+                                      }}
+                                      onCancel={() => setExpandedKey(null)}
+                                      onRefreshSync={() => router.refresh()}
+                                    />
+                                  </motion.div>
+                                )}
+                              </AnimatePresence>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* 右 4 列（sticky 常驻）：本周节奏与亮点 Bento 面板 */}
+              <aside className="space-y-4 lg:sticky lg:top-24 lg:col-span-5 xl:col-span-4">
+                {/* 森林松绿反白主卡：本周训练节奏与总量 */}
+                <div className="space-y-4 rounded-2xl bg-[var(--brand-deep)] p-5 text-white shadow-[0_10px_28px_-16px_#1d3b2980]">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-white/85">
+                      <CalendarRange className="size-3.5 text-[var(--brand-light)]" aria-hidden />
+                      <span>
+                        {isCurrentWeek ? "本周节奏" : "所选周节奏"} ·{" "}
+                        {formatWeekRangeCn(data.weekReview.weekStart, data.weekReview.weekEnd)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => switchTab("weekly")}
+                      className="inline-flex items-center gap-0.5 text-xs font-medium text-[var(--brand-light)] transition-opacity hover:opacity-85"
+                    >
+                      完整周复盘
+                      <ArrowRight className="size-3" aria-hidden />
+                    </button>
+                  </div>
+
+                  <div>
+                    <p className="text-[11px] text-white/70">{weekLabel}累计训练容量</p>
+                    <div className="mt-0.5 flex flex-wrap items-baseline gap-2">
+                      <span className="font-mono text-3xl font-bold tracking-tight tabular-nums">
+                        <NumberFlow value={weekCurrent.totalVolumeKg} />
+                      </span>
+                      <span className="text-xs text-white/70">kg</span>
+                      <DeltaPill
+                        inverted
+                        text={
+                          weekPrev.totalVolumeKg === 0 && weekCurrent.totalVolumeKg === 0
+                            ? "上周无记录"
+                            : `较上周 ${formatSignedKg(weekVolDelta)}${
+                                weekVolPct !== null && weekVolDelta !== 0
+                                  ? ` (${weekVolPct > 0 ? "+" : ""}${weekVolPct}%)`
+                                  : ""
+                              }`
+                        }
+                        positive={weekVolDelta > 0}
+                        negative={weekVolDelta < 0}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 rounded-xl bg-white/8 p-3 text-center">
+                    <div>
+                      <p className="font-mono text-lg font-bold tabular-nums">
+                        {weekCurrent.trainingDays}
+                        <span className="ml-0.5 text-[11px] font-normal text-white/70">天</span>
+                      </p>
+                      <p className="text-[11px] text-white/65">已练天数</p>
+                    </div>
+                    <div className="border-x border-white/10">
+                      <p className="font-mono text-lg font-bold tabular-nums">
+                        {weekCurrent.totalSets}
+                        <span className="ml-0.5 text-[11px] font-normal text-white/70">组</span>
+                      </p>
+                      <p className="text-[11px] text-white/65">有效组数</p>
+                    </div>
+                    <div>
+                      <p className="font-mono text-lg font-bold tabular-nums text-[var(--brand-light)]">
+                        {weekCurrent.prCount}
+                        <span className="ml-0.5 text-[11px] font-normal text-white/70">项</span>
+                      </p>
+                      <p className="text-[11px] text-white/65">刷新新高</p>
+                    </div>
+                  </div>
+
+                  <WeekDaysStrip
+                    weekStart={data.weekReview.weekStart}
+                    today={data.today}
+                    selectedDate={data.date}
+                    entries={data.weekReview.entries}
+                    inverted
                   />
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
+                {/* 本周动作对比速览卡 */}
+                <div className="rounded-2xl border bg-card p-5 shadow-[0_2px_12px_-8px_#233e2e26]">
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-sm font-bold text-foreground">{weekLabel}动作对比速览</h2>
+                    <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                      共 {weekCurrent.exerciseCheckins} 次打卡
+                    </span>
+                  </div>
+
+                  {weekHighlights.length === 0 ? (
+                    <p className="mt-3 rounded-xl border border-dashed bg-background/60 px-3.5 py-6 text-center text-xs text-muted-foreground">
+                      这一周还没有打卡记录，完成第一个动作后这里会自动亮出对比结果。
+                    </p>
+                  ) : (
+                    <div className="mt-3 divide-y">
+                      {weekHighlights.map((entry) => {
+                        const volDelta = entry.comparison.volumeDeltaKg;
+                        const rowInner = (
+                          <div className="flex items-center justify-between gap-3 py-2.5">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="truncate text-xs font-semibold text-foreground">
+                                  {entry.exerciseName}
+                                </span>
+                                {(entry.comparison.isVolumePr || entry.comparison.isMaxWeightPr) && (
+                                  <span className="inline-flex items-center gap-0.5 rounded-full bg-secondary px-1.5 py-0.2 text-[10px] font-semibold text-primary">
+                                    <Trophy className="size-2.5" aria-hidden />
+                                    新高
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                                {entry.date.slice(5)} · {entry.setCount} 组 · 最大{" "}
+                                {formatKg(entry.maxWeightKg)} kg
+                              </p>
+                            </div>
+                            <div className="shrink-0 text-right font-mono tabular-nums">
+                              <p className="text-xs font-bold text-foreground">
+                                {formatVolumeKg(entry.totalVolumeKg)} kg
+                              </p>
+                              {entry.comparison.isFirstRecord ? (
+                                <p className="text-[10px] text-muted-foreground">首次基准</p>
+                              ) : (
+                                <p
+                                  className={`text-[10px] ${
+                                    (volDelta ?? 0) > 0
+                                      ? "font-semibold text-primary"
+                                      : (volDelta ?? 0) < 0
+                                        ? "text-destructive"
+                                        : "text-muted-foreground"
+                                  }`}
+                                >
+                                  {formatSignedKg(volDelta ?? 0)}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        );
+
+                        return entry.exerciseId ? (
+                          <Link
+                            key={entry.id}
+                            href={exerciseDetailHref(entry.exerciseId)}
+                            className="block transition-colors hover:bg-background/60"
+                          >
+                            {rowInner}
+                          </Link>
+                        ) : (
+                          <div key={entry.id}>{rowInner}</div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </aside>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* ==================== 视图 2：自然周复盘 ==================== */}
+      {activeTab === "weekly" && (
+        <section className={`space-y-5 transition-opacity ${navPending ? "opacity-75" : ""}`}>
+          {/* 自然周切换器 + 7 天点亮条 */}
+          <div className="space-y-4 rounded-2xl border bg-card p-4 shadow-[0_2px_12px_-8px_#233e2e26] sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={navPending}
+                onClick={() => navigateWeek(shiftDate(data.weekReview.weekStart, -7))}
+                className="rounded-xl text-xs"
+              >
+                <ChevronLeft className="size-4" aria-hidden />
+                上一周
+              </Button>
+
+              <div className="flex items-center gap-2 text-center">
+                <CalendarRange className="size-4 text-primary" aria-hidden />
+                <span className="font-mono text-sm font-bold text-foreground">
+                  {formatWeekRangeCn(data.weekReview.weekStart, data.weekReview.weekEnd)}
+                </span>
+                {isCurrentWeek && (
+                  <span className="rounded-full border border-primary/20 bg-secondary px-2 py-0.5 text-[11px] font-semibold text-primary">
+                    本周
+                  </span>
+                )}
+              </div>
+
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={navPending || isCurrentWeek}
+                onClick={() => navigateWeek(shiftDate(data.weekReview.weekStart, 7))}
+                className="rounded-xl text-xs"
+              >
+                下一周
+                <ChevronRight className="size-4" aria-hidden />
+              </Button>
+            </div>
+
+            <WeekDaysStrip
+              weekStart={data.weekReview.weekStart}
+              today={data.today}
+              selectedDate={data.date}
+              entries={data.weekReview.entries}
+            />
+          </div>
+
+          {/* 4 张主次分明的周统计卡 */}
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-2xl bg-[var(--brand-deep)] p-5 text-white shadow-[0_10px_28px_-16px_#1d3b2980]">
+              <p className="text-xs text-white/75">{weekLabel}总容量</p>
+              <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums">
+                <NumberFlow value={weekCurrent.totalVolumeKg} />{" "}
+                <span className="text-xs font-normal text-white/70">kg</span>
+              </p>
+              <div className="mt-2">
+                <DeltaPill
+                  inverted
+                  text={
+                    weekPrev.totalVolumeKg === 0 && weekCurrent.totalVolumeKg === 0
+                      ? "上周无记录"
+                      : `较上周 ${formatSignedKg(weekVolDelta)}${
+                          weekVolPct !== null && weekVolDelta !== 0
+                            ? ` (${weekVolPct > 0 ? "+" : ""}${weekVolPct}%)`
+                            : ""
+                        }`
+                  }
+                  positive={weekVolDelta > 0}
+                  negative={weekVolDelta < 0}
+                />
+              </div>
+            </div>
+
+            <div className="rounded-2xl border bg-card p-5 shadow-[0_2px_12px_-8px_#233e2e26]">
+              <p className="text-xs text-muted-foreground">{weekLabel}训练天数</p>
+              <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-foreground">
+                {weekCurrent.trainingDays} 天
+              </p>
+              <div className="mt-2">
+                <DeltaPill
+                  text={
+                    weekPrev.trainingDays === 0 && weekCurrent.trainingDays === 0
+                      ? "上周无记录"
+                      : `较上周 ${formatSignedInt(weekDaysDelta, "天")}`
+                  }
+                  positive={weekDaysDelta > 0}
+                  negative={weekDaysDelta < 0}
+                />
+              </div>
+            </div>
+
+            <div className="rounded-2xl border bg-card p-5 shadow-[0_2px_12px_-8px_#233e2e26]">
+              <p className="text-xs text-muted-foreground">有效组数 / 动作打卡</p>
+              <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-foreground">
+                {weekCurrent.totalSets} 组
+              </p>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <DeltaPill
+                  text={`较上周 ${formatSignedInt(weekSetsDelta, "组")}`}
+                  positive={weekSetsDelta > 0}
+                  negative={weekSetsDelta < 0}
+                />
+                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                  {weekCurrent.exerciseCheckins} 次打卡
+                </span>
+              </div>
+            </div>
+
+            <div className="rounded-2xl border bg-card p-5 shadow-[0_2px_12px_-8px_#233e2e26]">
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span>{weekLabel}刷新新高</span>
+                <Trophy className="size-4 text-primary" aria-hidden />
+              </div>
+              <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-foreground">
+                {weekCurrent.prCount} 项
+              </p>
+              <p className="mt-2 text-[11px] text-muted-foreground">
+                {weekCurrent.prCount > 0
+                  ? "单次容量或最大重量突破历史纪录"
+                  : "首次记录作为基准，后续突破计入新高"}
+              </p>
+            </div>
+          </div>
+
+          {/* 本周动作对比明细 */}
+          {weekEntriesByDate.length === 0 ? (
+            <div className="flex flex-col items-center rounded-2xl border border-dashed bg-card px-6 py-12 text-center">
+              <span className="mb-3 flex size-11 items-center justify-center rounded-full bg-secondary text-primary">
+                <Sparkles className="size-5" aria-hidden />
+              </span>
+              <p className="text-sm font-semibold text-foreground">这一周还没有训练打卡</p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                练完回家切回「打卡」记下重量和组数，周末来这里一眼对比每个动作的进步。
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => switchTab("checkin")}
+                className="mt-4 rounded-xl"
+              >
+                去打卡记录
+              </Button>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {weekEntriesByDate.map((group) => (
+                <section
+                  key={group.date}
+                  className="overflow-hidden rounded-2xl border bg-card shadow-[0_2px_12px_-8px_#233e2e26]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-background/60 px-4 py-3 sm:px-5">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-sm font-bold text-foreground">
+                        {group.date}
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        {formatDateCn(group.date)}
+                      </span>
+                      <span className="rounded-full border bg-card px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {group.entries.length} 项
+                      </span>
+                    </div>
+                    <Link
+                      href={`/workouts?date=${group.date}`}
+                      className="text-xs font-medium text-primary hover:underline"
+                    >
+                      去当天补录 / 编辑 →
+                    </Link>
+                  </div>
+
+                  <div className="divide-y">
+                    {group.entries.map((entry) => (
+                      <div
+                        key={entry.id}
+                        className="flex flex-col gap-3 p-4 sm:flex-row sm:items-start sm:justify-between sm:px-5"
+                      >
+                        <div className="min-w-0 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {entry.exerciseId ? (
+                              <Link
+                                href={exerciseDetailHref(entry.exerciseId)}
+                                className="text-base font-bold text-foreground transition-colors hover:text-primary"
+                              >
+                                {entry.exerciseName}
+                              </Link>
+                            ) : (
+                              <span className="text-base font-bold text-foreground">
+                                {entry.exerciseName}
+                              </span>
+                            )}
+                            {entry.exerciseArchived && (
+                              <span className="rounded-full border bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
+                                已归档
+                              </span>
+                            )}
+                            <WorkoutPrBadges
+                              comparison={entry.comparison}
+                              showFirstBadge
+                            />
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {entry.sets.map((s, idx) => (
+                              <span
+                                key={idx}
+                                className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums text-foreground"
+                              >
+                                {formatKg(s.weightKg)}×{s.reps}
+                              </span>
+                            ))}
+                          </div>
+
+                          <WorkoutComparisonSummary comparison={entry.comparison} />
+
+                          {entry.note && (
+                            <p className="text-xs text-muted-foreground">
+                              备注：{entry.note}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex shrink-0 items-center justify-between gap-3 sm:flex-col sm:items-end sm:gap-1.5">
+                          <div className="sm:text-right">
+                            <p className="font-mono text-lg font-bold tabular-nums text-foreground">
+                              {formatVolumeKg(entry.totalVolumeKg)}
+                              <span className="ml-0.5 text-xs font-normal text-muted-foreground">
+                                kg
+                              </span>
+                            </p>
+                            <p className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                              最大 {formatKg(entry.maxWeightKg)} kg · {entry.setCount} 组
+                            </p>
+                          </div>
+                          {entry.exerciseId && (
+                            <Link
+                              href={exerciseDetailHref(entry.exerciseId)}
+                              className="inline-flex items-center gap-1 rounded-xl border bg-background px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                            >
+                              <LineChart className="size-3.5 text-primary" aria-hidden />
+                              单动作走势
+                            </Link>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* ==================== 视图 3：管理动作（网格卡片 + 模板补充） ==================== */}
+      {activeTab === "manage" && (
+        <div className="space-y-6">
+          {data.exercises.length === 0 ? (
+            <div className="rounded-2xl border border-dashed bg-card px-6 py-12 text-center">
+              <Dumbbell className="mx-auto mb-3 size-7 text-primary/50" aria-hidden />
+              <p className="text-sm font-medium">动作清单还是空的</p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                从下方常见模板快选，或点击右上角新建你常练的动作。
+              </p>
+            </div>
+          ) : (
+            <>
+              {/* 在练动作网格 */}
+              <section className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-bold">
+                      在练动作清单{" "}
+                      <span className="font-mono text-xs font-normal text-muted-foreground">
+                        ({activeExercises.length})
+                      </span>
+                    </h2>
+                    <p className="text-xs text-muted-foreground">
+                      按这里的顺序出现在每日打卡页；改名不会切断历史曲线，删除会保留历史快照。
+                    </p>
+                  </div>
                   {activeExercises.length > 1 && (
                     <Button
                       type="button"
                       variant={reordering ? "default" : "outline"}
                       size="sm"
-                      onClick={() => {
-                        setReordering((prev) => !prev);
-                        setExpandedKey(null);
-                      }}
-                      className="h-9 rounded-xl text-xs"
+                      onClick={() => setReordering((prev) => !prev)}
+                      className="rounded-xl text-xs"
                     >
                       <ArrowUpDown className="size-3.5" aria-hidden />
                       {reordering ? "完成排序" : "调整顺序"}
                     </Button>
                   )}
-
-                  {archivedExercises.length > 0 && (
-                    <Button
-                      type="button"
-                      variant={showArchived ? "secondary" : "outline"}
-                      size="sm"
-                      onClick={() => setShowArchived((prev) => !prev)}
-                      className="h-9 rounded-xl text-xs"
-                    >
-                      <Archive className="size-3.5" aria-hidden />
-                      已归档（{archivedExercises.length}）
-                    </Button>
-                  )}
                 </div>
-              </div>
 
-              {/* 活跃动作扁平打卡列表 */}
-              {filteredActiveExercises.length === 0 ? (
-                <Card className="rounded-3xl">
-                  <CardContent className="px-5 py-10 text-center">
-                    <p className="text-sm font-medium">
-                      {search.trim() ? "没有匹配的动作" : "当前在练动作清单为空"}
-                    </p>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      {search.trim()
-                        ? "换个关键词试试，或直接新建这个动作。"
-                        : "可以新建动作，或从已归档列表中恢复动作。"}
-                    </p>
-                  </CardContent>
-                </Card>
-              ) : (
-                <div className="space-y-3">
-                  {filteredActiveExercises.map((exercise, index) => {
-                    const log = dayLogByExercise.get(exercise.id) ?? null;
-                    const previousHint = data.previousByExercise[exercise.id] ?? null;
-                    const expanded = expandedKey === exercise.id;
-                    const isBusy = busyId === exercise.id;
+                {activeExercises.length === 0 ? (
+                  <p className="rounded-2xl border border-dashed bg-card p-6 text-center text-xs text-muted-foreground">
+                    暂无在练动作，可从下方已归档列表中恢复或新增动作。
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3">
+                    {activeExercises.map((exercise, index) => {
+                      const isBusy = busyId === exercise.id;
+                      const latestHint = dayLogByExercise.get(exercise.id) ?? data.previousByExercise[exercise.id];
 
-                    return (
-                      <div
-                        key={exercise.id}
-                        className={`rounded-2xl border bg-card p-4 transition-colors ${
-                          log
-                            ? "border-primary/30 shadow-[0_4px_18px_-14px_#315b4340]"
-                            : "hover:border-primary/25"
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="flex min-w-0 flex-1 items-start gap-3">
-                            {/* 左侧打卡状态圆钮 */}
-                            <motion.button
-                              type="button"
-                              whileTap={{ scale: 0.92 }}
-                              transition={TAP_SPRING}
-                              disabled={reordering || isBusy}
-                              onClick={() => setExpandedKey(expanded ? null : exercise.id)}
-                              aria-label={
-                                log
-                                  ? `编辑「${exercise.name}」当天打卡`
-                                  : `展开「${exercise.name}」进行打卡`
-                              }
-                              aria-expanded={expanded}
-                              className={`mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-full border transition-colors ${
-                                log
-                                  ? "border-primary bg-primary text-primary-foreground"
-                                  : "border-input bg-background text-muted-foreground hover:border-primary hover:text-primary"
-                              }`}
-                            >
-                              {log ? (
-                                <Check className="size-4" aria-hidden />
-                              ) : (
-                                <Plus className="size-3.5" aria-hidden />
-                              )}
-                            </motion.button>
-
-                            <div className="min-w-0 flex-1 space-y-1.5">
-                              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                      return (
+                        <div
+                          key={exercise.id}
+                          className="flex flex-col justify-between gap-3 rounded-2xl border bg-card p-4 shadow-[0_2px_12px_-8px_#233e2e26]"
+                        >
+                          <div className="space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
                                 <Link
                                   href={exerciseDetailHref(exercise.id)}
-                                  className="text-base font-bold text-foreground transition-colors hover:text-primary"
+                                  className="block truncate text-sm font-bold text-foreground hover:text-primary"
                                 >
                                   {exercise.name}
                                 </Link>
-                                {exercise.note && (
-                                  <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                                {exercise.note ? (
+                                  <p className="mt-0.5 truncate text-xs text-muted-foreground">
                                     {exercise.note}
-                                  </span>
-                                )}
-                                {log && (
-                                  <WorkoutPrBadges
-                                    comparison={log.comparison}
-                                    showFirstBadge
-                                  />
+                                  </p>
+                                ) : (
+                                  <p className="mt-0.5 text-xs text-muted-foreground/70">
+                                    未填写备注
+                                  </p>
                                 )}
                               </div>
 
-                              {log ? (
-                                <div className="space-y-1.5">
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    {log.sets.map((s, idx) => (
-                                      <span
-                                        key={idx}
-                                        className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums text-foreground"
-                                      >
-                                        {formatKg(s.weightKg)}×{s.reps}
-                                      </span>
-                                    ))}
-                                    <span className="ml-1 font-mono text-xs font-semibold tabular-nums text-foreground">
-                                      容量 {formatVolumeKg(log.totalVolumeKg)} kg
-                                    </span>
-                                    <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                                      （最大 {formatKg(log.maxWeightKg)} kg · {log.setCount} 组）
-                                    </span>
-                                  </div>
-                                  <WorkoutComparisonSummary
-                                    comparison={log.comparison}
-                                    compact
-                                  />
-                                  {log.note && (
-                                    <p className="text-[11px] text-muted-foreground">
-                                      备注：{log.note}
-                                    </p>
-                                  )}
+                              {reordering ? (
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="icon"
+                                    disabled={index === 0 || busyId !== null}
+                                    onClick={() => void moveExercise(index, -1)}
+                                    aria-label={`上移「${exercise.name}」`}
+                                    className="size-7 rounded-lg"
+                                  >
+                                    <ArrowUp className="size-3.5" aria-hidden />
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="icon"
+                                    disabled={
+                                      index === activeExercises.length - 1 || busyId !== null
+                                    }
+                                    onClick={() => void moveExercise(index, 1)}
+                                    aria-label={`下移「${exercise.name}」`}
+                                    className="size-7 rounded-lg"
+                                  >
+                                    <ArrowDown className="size-3.5" aria-hidden />
+                                  </Button>
                                 </div>
-                              ) : previousHint ? (
-                                <p className="text-xs text-muted-foreground tabular-nums">
-                                  上次（{previousHint.date.slice(5)}）：
-                                  <span className="font-mono">
-                                    {previousHint.setCount} 组 · 容量{" "}
-                                    {formatVolumeKg(previousHint.totalVolumeKg)} kg · 最大{" "}
-                                    {formatKg(previousHint.maxWeightKg)} kg
-                                  </span>
-                                </p>
                               ) : (
-                                <p className="text-xs text-muted-foreground">
-                                  尚未记录过该动作，点「打卡」建立首次基准
-                                </p>
-                              )}
-                            </div>
-                          </div>
-
-                          {/* 右侧操作区 */}
-                          <div className="flex shrink-0 items-center gap-1">
-                            {reordering && !search.trim() ? (
-                              <>
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  size="icon"
-                                  disabled={index === 0 || busyId !== null}
-                                  onClick={() => void moveExercise(index, -1)}
-                                  aria-label={`上移「${exercise.name}」`}
-                                  className="size-8 rounded-lg"
-                                >
-                                  <ArrowUp className="size-3.5" aria-hidden />
-                                </Button>
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  size="icon"
-                                  disabled={
-                                    index === activeExercises.length - 1 || busyId !== null
-                                  }
-                                  onClick={() => void moveExercise(index, 1)}
-                                  aria-label={`下移「${exercise.name}」`}
-                                  className="size-8 rounded-lg"
-                                >
-                                  <ArrowDown className="size-3.5" aria-hidden />
-                                </Button>
-                              </>
-                            ) : (
-                              <>
-                                <Button
-                                  type="button"
-                                  variant={log ? "outline" : "default"}
-                                  size="sm"
-                                  disabled={isBusy}
-                                  onClick={() =>
-                                    setExpandedKey(expanded ? null : exercise.id)
-                                  }
-                                  className="h-8 rounded-xl px-3 text-xs"
-                                >
-                                  {expanded ? "收起" : log ? "编辑组数" : "打卡"}
-                                </Button>
                                 <Link
                                   href={exerciseDetailHref(exercise.id)}
-                                  aria-label={`查看「${exercise.name}」单动作走势与详情`}
-                                  title="单动作走势"
-                                  className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary/70 hover:text-primary"
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border bg-background px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
                                 >
-                                  <LineChart className="size-4" aria-hidden />
+                                  <LineChart className="size-3" aria-hidden />
+                                  走势
                                 </Link>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => {
-                                    setEditingExercise(exercise);
-                                    setDialogOpen(true);
-                                  }}
-                                  aria-label={`修改动作「${exercise.name}」`}
-                                  title="修改动作名称或备注"
-                                  className="hidden size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary/70 hover:text-foreground sm:flex"
-                                >
-                                  <Pencil className="size-3.5" aria-hidden />
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void toggleArchive(exercise)}
-                                  aria-label={`归档动作「${exercise.name}」`}
-                                  title="归档动作（保留历史记录）"
-                                  className="hidden size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-secondary/70 hover:text-foreground sm:flex"
-                                >
-                                  <Archive className="size-3.5" aria-hidden />
-                                </button>
-                                <InlineConfirmButton
-                                  disabled={isBusy}
-                                  onConfirm={() => removeExercise(exercise)}
-                                  ariaLabel={`删除动作「${exercise.name}」`}
-                                  confirmText="删动作"
-                                  title="删除动作（历史打卡快照保留）"
-                                  className="hidden size-8 items-center justify-center rounded-lg sm:flex"
-                                />
-                              </>
-                            )}
-                          </div>
-                        </div>
+                              )}
+                            </div>
 
-                        {/* 窄屏动作管理微操作条（仅在展开时露出，保持列表清爽） */}
-                        {expanded && (
-                          <div className="mt-3 flex flex-wrap items-center justify-end gap-2 border-t pt-2.5 sm:hidden">
+                            <p className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                              {latestHint
+                                ? `${isToday ? "最近" : "截至所选日最近一次"} ${latestHint.date} · ${latestHint.setCount} 组 · 容量 ${formatVolumeKg(
+                                    latestHint.totalVolumeKg,
+                                  )} kg`
+                                : `截至 ${data.date} 暂无打卡记录`}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center justify-end gap-1.5 border-t pt-3 text-xs">
                             <button
                               type="button"
                               disabled={isBusy}
@@ -789,16 +1567,16 @@ export function WorkoutsManager({
                                 setEditingExercise(exercise);
                                 setDialogOpen(true);
                               }}
-                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-muted-foreground hover:bg-secondary/60"
+                              className="inline-flex min-h-8 items-center gap-1 rounded-lg border bg-background px-2.5 py-1 font-medium text-muted-foreground transition-colors hover:border-primary hover:text-foreground"
                             >
                               <Pencil className="size-3" aria-hidden />
-                              编辑动作
+                              编辑
                             </button>
                             <button
                               type="button"
                               disabled={isBusy}
                               onClick={() => void toggleArchive(exercise)}
-                              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-muted-foreground hover:bg-secondary/60"
+                              className="inline-flex min-h-8 items-center gap-1 rounded-lg border bg-background px-2.5 py-1 font-medium text-muted-foreground transition-colors hover:border-primary hover:text-foreground"
                             >
                               <Archive className="size-3" aria-hidden />
                               归档
@@ -806,469 +1584,125 @@ export function WorkoutsManager({
                             <InlineConfirmButton
                               disabled={isBusy}
                               onConfirm={() => removeExercise(exercise)}
-                              ariaLabel={`删除动作「${exercise.name}」`}
-                              confirmText="确认删除动作"
+                              ariaLabel={`删除动作 ${exercise.name}`}
+                              confirmText="确认删除"
+                              className="min-h-8 rounded-lg border bg-background px-2 py-1 hover:border-destructive"
                             />
                           </div>
-                        )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
 
-                        {expanded && (
-                          <WorkoutSetEditor
-                            key={`${exercise.id}-${data.date}-${log?.version ?? 0}`}
-                            exerciseId={exercise.id}
-                            exerciseName={exercise.name}
-                            date={data.date}
-                            today={data.today}
-                            existingLog={log}
-                            previousHint={previousHint}
-                            onSaved={() => {
-                              setExpandedKey(null);
-                              router.refresh();
-                            }}
-                            onCancel={() => setExpandedKey(null)}
-                            onRefreshSync={() => router.refresh()}
-                          />
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* 已归档动作区 */}
-              {showArchived && archivedExercises.length > 0 && (
-                <div className="space-y-2.5 pt-2">
-                  <p className="text-xs font-semibold text-muted-foreground">
-                    已归档动作（可查看历史走势或随时恢复）
-                  </p>
-                  {archivedExercises.map((exercise) => {
-                    const log = dayLogByExercise.get(exercise.id) ?? null;
-                    const previousHint = data.previousByExercise[exercise.id] ?? null;
-                    const expanded = expandedKey === exercise.id;
-                    const isBusy = busyId === exercise.id;
-
-                    return (
-                      <div
-                        key={exercise.id}
-                        className="rounded-2xl border border-dashed bg-muted/25 p-4"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                          <div className="min-w-0 space-y-1">
-                            <div className="flex flex-wrap items-center gap-2">
+              {/* 已归档动作 */}
+              {archivedExercises.length > 0 && (
+                <section className="space-y-3">
+                  <div>
+                    <h2 className="text-sm font-bold">
+                      已归档{" "}
+                      <span className="font-mono text-xs font-normal text-muted-foreground">
+                        ({archivedExercises.length})
+                      </span>
+                    </h2>
+                    <p className="text-xs text-muted-foreground">
+                      暂时不出现在打卡清单，历史曲线完好保留，随时可恢复。
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 xl:grid-cols-3">
+                    {archivedExercises.map((exercise) => {
+                      const isBusy = busyId === exercise.id;
+                      return (
+                        <div
+                          key={exercise.id}
+                          className="flex flex-col justify-between gap-3 rounded-2xl border border-dashed bg-card/75 p-4 opacity-85"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
                               <Link
                                 href={exerciseDetailHref(exercise.id)}
-                                className="text-sm font-semibold text-foreground hover:text-primary"
+                                className="block truncate text-sm font-bold text-foreground hover:text-primary"
                               >
                                 {exercise.name}
                               </Link>
-                              <span className="rounded-full border bg-background px-2 py-0.5 text-[10px] text-muted-foreground">
-                                已归档
-                              </span>
+                              {exercise.note && (
+                                <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                                  {exercise.note}
+                                </p>
+                              )}
                             </div>
-                            {log && (
-                              <p className="font-mono text-xs text-muted-foreground tabular-nums">
-                                当天已记：容量 {formatVolumeKg(log.totalVolumeKg)} kg ·{" "}
-                                {log.setCount} 组
-                              </p>
-                            )}
-                          </div>
-
-                          <div className="flex items-center gap-1.5">
-                            {log && (
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                onClick={() => setExpandedKey(expanded ? null : exercise.id)}
-                                className="h-8 rounded-lg text-xs"
-                              >
-                                {expanded ? "收起" : "编辑当天"}
-                              </Button>
-                            )}
                             <Link
                               href={exerciseDetailHref(exercise.id)}
-                              className="inline-flex h-8 items-center gap-1 rounded-lg border bg-card px-2.5 text-xs text-muted-foreground hover:text-primary"
+                              className="inline-flex shrink-0 items-center gap-1 rounded-lg border bg-background px-2 py-1 text-[11px] font-medium text-muted-foreground hover:text-primary"
                             >
-                              <LineChart className="size-3.5" aria-hidden />
+                              <LineChart className="size-3" aria-hidden />
                               走势
                             </Link>
-                            <Button
+                          </div>
+
+                          <div className="flex items-center justify-end gap-1.5 border-t pt-3 text-xs">
+                            <button
                               type="button"
-                              variant="outline"
-                              size="sm"
                               disabled={isBusy}
                               onClick={() => void toggleArchive(exercise)}
-                              className="h-8 rounded-lg bg-card text-xs"
+                              className="inline-flex min-h-8 items-center gap-1 rounded-lg border bg-background px-2.5 py-1 font-medium text-primary transition-colors hover:border-primary"
                             >
-                              <ArchiveRestore className="size-3.5" aria-hidden />
+                              <ArchiveRestore className="size-3" aria-hidden />
                               恢复
-                            </Button>
+                            </button>
                             <InlineConfirmButton
                               disabled={isBusy}
                               onConfirm={() => removeExercise(exercise)}
-                              ariaLabel={`删除已归档动作「${exercise.name}」`}
-                              confirmText="删动作"
+                              ariaLabel={`删除已归档动作 ${exercise.name}`}
+                              confirmText="确认删除"
+                              className="min-h-8 rounded-lg border bg-background px-2 py-1 hover:border-destructive"
                             />
                           </div>
                         </div>
-
-                        {expanded && log && (
-                          <WorkoutSetEditor
-                            key={`${exercise.id}-${data.date}-${log.version}`}
-                            exerciseId={exercise.id}
-                            exerciseName={exercise.name}
-                            date={data.date}
-                            today={data.today}
-                            existingLog={log}
-                            previousHint={previousHint}
-                            onSaved={() => {
-                              setExpandedKey(null);
-                              router.refresh();
-                            }}
-                            onCancel={() => setExpandedKey(null)}
-                            onRefreshSync={() => router.refresh()}
-                          />
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                      );
+                    })}
+                  </div>
+                </section>
               )}
-
             </>
           )}
 
-          {/* 当天关联到已删除或未展开归档动作的历史快照记录 */}
-          {extraDayLogs.length > 0 && (
-            <div className="space-y-2.5 pt-2">
-              <p className="text-xs font-semibold text-muted-foreground">
-                当日其他历史记录（对应动作已归档或已删除）
-              </p>
-              {extraDayLogs.map((log) => {
-                const key = `log:${log.id}`;
-                const expanded = expandedKey === key;
+          {/* 常驻常见健身房模板补充条 */}
+          <section className="space-y-2.5 rounded-2xl border bg-card p-5 shadow-[0_2px_12px_-8px_#233e2e26]">
+            <p className="text-xs font-medium text-muted-foreground">
+              从常见健身房动作快速补充（点击即加入清单）
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {WORKOUT_EXERCISE_TEMPLATES.map((tpl) => {
+                const exists = existingNames.has(tpl.name.toLowerCase());
+                const loading = busyId === `tpl:${tpl.name}`;
                 return (
-                  <div key={log.id} className="rounded-2xl border bg-card p-4">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          {log.exerciseId ? (
-                            <Link
-                              href={exerciseDetailHref(log.exerciseId)}
-                              className="text-sm font-bold text-foreground hover:text-primary"
-                            >
-                              {log.exerciseName}
-                            </Link>
-                          ) : (
-                            <span className="text-sm font-bold text-foreground">
-                              {log.exerciseName}
-                            </span>
-                          )}
-                          <span className="rounded-full border bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
-                            {log.exerciseId ? "已归档" : "动作已删除（保留快照）"}
-                          </span>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {log.sets.map((s, idx) => (
-                            <span
-                              key={idx}
-                              className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums"
-                            >
-                              {formatKg(s.weightKg)}×{s.reps}
-                            </span>
-                          ))}
-                          <span className="font-mono text-xs font-semibold tabular-nums">
-                            容量 {formatVolumeKg(log.totalVolumeKg)} kg
-                          </span>
-                        </div>
-                      </div>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => setExpandedKey(expanded ? null : key)}
-                        className="h-8 rounded-lg text-xs"
-                      >
-                        {expanded ? "收起" : "编辑记录"}
-                      </Button>
-                    </div>
-
-                    {expanded && (
-                      <WorkoutSetEditor
-                        key={`${log.id}-${log.version}`}
-                        exerciseId={log.exerciseId}
-                        exerciseName={log.exerciseName}
-                        date={log.date}
-                        today={data.today}
-                        existingLog={log}
-                        previousHint={
-                          log.exerciseId
-                            ? (data.previousByExercise[log.exerciseId] ?? null)
-                            : null
-                        }
-                        onSaved={() => {
-                          setExpandedKey(null);
-                          router.refresh();
-                        }}
-                        onCancel={() => setExpandedKey(null)}
-                        onRefreshSync={() => router.refresh()}
-                      />
+                  <button
+                    key={tpl.name}
+                    type="button"
+                    disabled={busyId !== null || navPending || exists}
+                    onClick={() => void addFromTemplate(tpl)}
+                    className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors ${
+                      exists
+                        ? "border-transparent bg-muted text-muted-foreground opacity-65"
+                        : "bg-background text-foreground hover:border-primary/50 hover:bg-secondary/50"
+                    }`}
+                  >
+                    {loading ? (
+                      <LoaderCircle className="size-3 animate-spin text-primary" aria-hidden />
+                    ) : exists ? (
+                      <Check className="size-3 text-primary" aria-hidden />
+                    ) : (
+                      <Plus className="size-3 text-primary" aria-hidden />
                     )}
-                  </div>
+                    <span>{tpl.name}</span>
+                  </button>
                 );
               })}
             </div>
-          )}
-        </section>
-      )}
-
-      {/* ────────────────────── 页签二：自然周复盘 ────────────────────── */}
-      {activeTab === "weekly" && (
-        <section className={`space-y-5 transition-opacity ${navPending ? "opacity-75" : ""}`}>
-          {/* 自然周切换器 */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border bg-card px-4 py-3">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={navPending}
-              onClick={() => navigateWeek(shiftDate(data.weekReview.weekStart, -7))}
-              className="rounded-xl text-xs"
-            >
-              <ChevronLeft className="size-4" aria-hidden />
-              上一周
-            </Button>
-
-            <div className="flex items-center gap-2 text-center">
-              <CalendarRange className="size-4 text-primary" aria-hidden />
-              <span className="font-mono text-sm font-bold text-foreground">
-                {formatWeekRangeCn(data.weekReview.weekStart, data.weekReview.weekEnd)}
-              </span>
-              {isCurrentWeek && (
-                <span className="rounded-full border border-primary/20 bg-secondary px-2 py-0.5 text-[11px] font-semibold text-primary">
-                  本周
-                </span>
-              )}
-            </div>
-
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={navPending || isCurrentWeek}
-              onClick={() => navigateWeek(shiftDate(data.weekReview.weekStart, 7))}
-              className="rounded-xl text-xs"
-            >
-              下一周
-              <ChevronRight className="size-4" aria-hidden />
-            </Button>
-          </div>
-
-          {/* 周汇总 4 卡（均带较上周对比） */}
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <Card className="rounded-2xl">
-              <CardContent className="p-4">
-                <p className="text-xs text-muted-foreground">本周训练天数</p>
-                <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-foreground">
-                  {weekCurrent.trainingDays} 天
-                </p>
-                <div className="mt-1">
-                  <DeltaPill
-                    text={
-                      weekPrev.trainingDays === 0 && weekCurrent.trainingDays === 0
-                        ? "上周无记录"
-                        : `较上周 ${formatSignedInt(weekDaysDelta, "天")}`
-                    }
-                    positive={weekDaysDelta > 0}
-                    negative={weekDaysDelta < 0}
-                  />
-                </div>
-              </CardContent>
-            </Card>
-
-            <Card className="rounded-2xl">
-              <CardContent className="p-4">
-                <p className="text-xs text-muted-foreground">有效组数 / 动作打卡</p>
-                <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-foreground">
-                  {weekCurrent.totalSets} 组
-                </p>
-                <div className="mt-1 flex items-center justify-between gap-2">
-                  <DeltaPill
-                    text={`较上周 ${formatSignedInt(weekSetsDelta, "组")}`}
-                    positive={weekSetsDelta > 0}
-                    negative={weekSetsDelta < 0}
-                  />
-                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                    {weekCurrent.exerciseCheckins} 次打卡
-                  </span>
-                </div>
-              </CardContent>
-            </Card>
-
-            <Card className="rounded-2xl">
-              <CardContent className="p-4">
-                <p className="text-xs text-muted-foreground">本周总容量</p>
-                <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-foreground">
-                  {formatVolumeKg(weekCurrent.totalVolumeKg)} kg
-                </p>
-                <div className="mt-1">
-                  <DeltaPill
-                    text={
-                      weekPrev.totalVolumeKg === 0 && weekCurrent.totalVolumeKg === 0
-                        ? "上周无记录"
-                        : `较上周 ${formatSignedKg(weekVolDelta)}${
-                            weekVolPct !== null && weekVolDelta !== 0
-                              ? ` (${weekVolPct > 0 ? "+" : ""}${weekVolPct}%)`
-                              : ""
-                          }`
-                    }
-                    positive={weekVolDelta > 0}
-                    negative={weekVolDelta < 0}
-                  />
-                </div>
-              </CardContent>
-            </Card>
-
-            <Card className="rounded-2xl">
-              <CardContent className="p-4">
-                <div className="flex items-center justify-between text-xs text-muted-foreground">
-                  <span>本周刷新新高</span>
-                  <Trophy className="size-4 text-primary" aria-hidden />
-                </div>
-                <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-foreground">
-                  {weekCurrent.prCount} 项
-                </p>
-                <p className="mt-1 text-[11px] text-muted-foreground">
-                  {weekCurrent.prCount > 0
-                    ? "容量或最大重量突破该动作历史纪录"
-                    : "首次记录作为基准，后续突破计入新高"}
-                </p>
-              </CardContent>
-            </Card>
-          </div>
-
-          {/* 本周动作对比明细 */}
-          {weekEntriesByDate.length === 0 ? (
-            <Card className="rounded-3xl">
-              <CardContent className="flex flex-col items-center px-6 py-12 text-center">
-                <span className="mb-3 flex size-11 items-center justify-center rounded-full bg-secondary text-primary">
-                  <Sparkles className="size-5" aria-hidden />
-                </span>
-                <p className="text-sm font-semibold text-foreground">这一周还没有训练打卡</p>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  练完回家切回「打卡」记下重量和组数，周末来这里一眼对比每个动作的进步。
-                </p>
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={() => switchTab("checkin")}
-                  className="mt-4 rounded-xl"
-                >
-                  去打卡记录
-                </Button>
-              </CardContent>
-            </Card>
-          ) : (
-            <div className="space-y-4">
-              {weekEntriesByDate.map((group) => (
-                <Card key={group.date} className="rounded-3xl">
-                  <CardContent className="p-5">
-                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b pb-3">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-sm font-bold text-foreground">
-                          {group.date}
-                        </span>
-                        <span className="text-xs text-muted-foreground">
-                          {formatDateCn(group.date)}
-                        </span>
-                      </div>
-                      <Link
-                        href={`/workouts?date=${group.date}`}
-                        className="text-xs font-medium text-primary hover:underline"
-                      >
-                        去当天补录 / 编辑 →
-                      </Link>
-                    </div>
-
-                    <div className="divide-y">
-                      {group.entries.map((entry) => (
-                        <div
-                          key={entry.id}
-                          className="flex flex-col gap-2 py-3.5 first:pt-0 last:pb-0 sm:flex-row sm:items-start sm:justify-between"
-                        >
-                          <div className="min-w-0 space-y-1.5">
-                            <div className="flex flex-wrap items-center gap-2">
-                              {entry.exerciseId ? (
-                                <Link
-                                  href={exerciseDetailHref(entry.exerciseId)}
-                                  className="text-base font-bold text-foreground transition-colors hover:text-primary"
-                                >
-                                  {entry.exerciseName}
-                                </Link>
-                              ) : (
-                                <span className="text-base font-bold text-foreground">
-                                  {entry.exerciseName}
-                                </span>
-                              )}
-                              {entry.exerciseArchived && (
-                                <span className="rounded-full border bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
-                                  已归档
-                                </span>
-                              )}
-                              <WorkoutPrBadges
-                                comparison={entry.comparison}
-                                showFirstBadge
-                              />
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              {entry.sets.map((s, idx) => (
-                                <span
-                                  key={idx}
-                                  className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums text-foreground"
-                                >
-                                  {formatKg(s.weightKg)}×{s.reps}
-                                </span>
-                              ))}
-                            </div>
-
-                            <WorkoutComparisonSummary comparison={entry.comparison} />
-
-                            {entry.note && (
-                              <p className="text-xs text-muted-foreground">
-                                备注：{entry.note}
-                              </p>
-                            )}
-                          </div>
-
-                          <div className="flex shrink-0 items-center justify-between gap-3 sm:flex-col sm:items-end sm:gap-1.5">
-                            <div className="sm:text-right">
-                              <p className="font-mono text-base font-bold tabular-nums text-foreground">
-                                {formatVolumeKg(entry.totalVolumeKg)} kg
-                              </p>
-                              <p className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                                最大 {formatKg(entry.maxWeightKg)} kg · {entry.setCount} 组
-                              </p>
-                            </div>
-                            {entry.exerciseId && (
-                              <Link
-                                href={exerciseDetailHref(entry.exerciseId)}
-                                className="inline-flex items-center gap-1 rounded-lg border bg-background px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-primary/40 hover:text-primary"
-                              >
-                                <LineChart className="size-3.5 text-primary" aria-hidden />
-                                单动作详情
-                              </Link>
-                            )}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </CardContent>
-                </Card>
-              ))}
-            </div>
-          )}
-        </section>
+          </section>
+        </div>
       )}
 
       <WorkoutExerciseDialog

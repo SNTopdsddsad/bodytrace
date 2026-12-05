@@ -23,7 +23,8 @@ export default async function WorkoutsPage({
   const date = rawDate && isValidDateStr(rawDate) && rawDate <= today ? rawDate : today;
 
   const rawTab = typeof params.tab === "string" ? params.tab : null;
-  const initialTab = rawTab === "weekly" ? "weekly" : "checkin";
+  const initialTab =
+    rawTab === "weekly" ? "weekly" : rawTab === "manage" ? "manage" : "checkin";
 
   const rawWeek = typeof params.week === "string" ? params.week : null;
   const currentWeekStart = getWeekRange(today).weekStart;

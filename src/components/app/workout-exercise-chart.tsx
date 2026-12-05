@@ -1,15 +1,17 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import {
+  Area,
+  AreaChart,
   CartesianGrid,
-  Line,
-  LineChart,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from "recharts";
+import { Trophy } from "lucide-react";
 import { shiftDate } from "@/lib/date";
 import {
   formatKg,
@@ -20,6 +22,17 @@ import {
 
 type MetricMode = "volume" | "maxWeight";
 type RangeMode = "recent10" | "days90" | "all";
+
+type ChartPoint = {
+  date: string;
+  label: string;
+  totalVolumeKg: number;
+  maxWeightKg: number;
+  setCount: number;
+  setsText: string;
+  isFirstRecord: boolean;
+  isPr: boolean;
+};
 
 export function WorkoutExerciseChart({
   exerciseName,
@@ -32,8 +45,9 @@ export function WorkoutExerciseChart({
 }) {
   const [metric, setMetric] = useState<MetricMode>("volume");
   const [range, setRange] = useState<RangeMode>("recent10");
+  const gradientId = useId().replace(/:/g, "");
 
-  const points = useMemo(() => {
+  const points: ChartPoint[] = useMemo(() => {
     const asc = [...historyDesc].reverse();
     let sliced = asc;
     if (range === "recent10") {
@@ -44,17 +58,29 @@ export function WorkoutExerciseChart({
     }
     return sliced.map((item) => ({
       date: item.date,
-      label: item.date.slice(5),
+      label: item.date.slice(5).replace("-", "/"),
       totalVolumeKg: item.totalVolumeKg,
       maxWeightKg: item.maxWeightKg,
       setCount: item.setCount,
       setsText: formatSetsCompact(item.sets),
+      isFirstRecord: item.comparison.isFirstRecord,
       isPr: metric === "volume" ? item.comparison.isVolumePr : item.comparison.isMaxWeightPr,
     }));
   }, [historyDesc, range, today, metric]);
 
+  const peakValue = useMemo(() => {
+    if (points.length < 2) return null;
+    let best = 0;
+    for (const p of points) {
+      const v = metric === "volume" ? p.totalVolumeKg : p.maxWeightKg;
+      if (v > best) best = v;
+    }
+    return best > 0 ? best : null;
+  }, [points, metric]);
+
   const metricLabel = metric === "volume" ? "单次总容量" : "最大重量";
   const dataKey = metric === "volume" ? "totalVolumeKg" : "maxWeightKg";
+  const strokeColor = metric === "volume" ? "var(--chart-1)" : "var(--chart-2)";
 
   return (
     <div className="space-y-4">
@@ -70,7 +96,7 @@ export function WorkoutExerciseChart({
             onClick={() => setMetric("volume")}
             className={`rounded-lg px-3 py-1.5 font-medium transition-colors ${
               metric === "volume"
-                ? "bg-primary text-primary-foreground shadow-xs"
+                ? "bg-primary font-semibold text-primary-foreground shadow-xs"
                 : "text-muted-foreground hover:text-foreground"
             }`}
           >
@@ -82,7 +108,7 @@ export function WorkoutExerciseChart({
             onClick={() => setMetric("maxWeight")}
             className={`rounded-lg px-3 py-1.5 font-medium transition-colors ${
               metric === "maxWeight"
-                ? "bg-primary text-primary-foreground shadow-xs"
+                ? "bg-primary font-semibold text-primary-foreground shadow-xs"
                 : "text-muted-foreground hover:text-foreground"
             }`}
           >
@@ -109,7 +135,7 @@ export function WorkoutExerciseChart({
               onClick={() => setRange(item.id)}
               className={`rounded-lg px-2.5 py-1.5 font-medium transition-colors ${
                 range === item.id
-                  ? "bg-secondary text-secondary-foreground"
+                  ? "bg-secondary font-semibold text-secondary-foreground"
                   : "text-muted-foreground hover:text-foreground"
               }`}
             >
@@ -120,91 +146,161 @@ export function WorkoutExerciseChart({
       </div>
 
       {points.length === 0 ? (
-        <div className="flex h-56 flex-col items-center justify-center rounded-2xl border border-dashed bg-muted/25 px-4 text-center">
+        <div className="flex h-60 flex-col items-center justify-center rounded-2xl border border-dashed bg-muted/25 px-4 text-center">
           <p className="text-sm font-medium">当前范围内还没有打卡记录</p>
           <p className="mt-1 text-xs text-muted-foreground">
             可以切换「全部」查看历史，或回到训练打卡页记录一次「{exerciseName}」。
           </p>
         </div>
       ) : points.length === 1 ? (
-        <div className="flex h-56 flex-col items-center justify-center rounded-2xl border border-dashed bg-muted/25 px-4 text-center">
-          <p className="font-mono text-2xl font-bold tabular-nums text-foreground">
+        <div className="flex h-60 flex-col items-center justify-center rounded-2xl border border-dashed bg-muted/25 px-4 text-center">
+          <p className="font-mono text-3xl font-bold tabular-nums text-primary">
             {metric === "volume"
               ? `${formatVolumeKg(points[0].totalVolumeKg)} kg`
               : `${formatKg(points[0].maxWeightKg)} kg`}
           </p>
-          <p className="mt-1 text-xs text-muted-foreground">
-            基准日期 {points[0].date} · {points[0].setsText}
+          <p className="mt-1.5 font-mono text-xs text-muted-foreground">
+            {points[0].isFirstRecord ? "首次基准" : "所选范围内唯一一次打卡"} {points[0].date} · {points[0].setsText}
           </p>
           <p className="mt-2 text-xs text-muted-foreground">
             再完成 1 次「{exerciseName}」打卡，这里就会连成{metricLabel}走势曲线。
           </p>
         </div>
       ) : (
-        <div
-          className="h-64 min-w-0 sm:h-72"
-          role="img"
-          aria-label={`${exerciseName}的${metricLabel}走势图，单位 kg。完整数据见下方历史记录。`}
-        >
-          <ResponsiveContainer width="100%" height="100%" minWidth={0}>
-            <LineChart
-              data={points}
-              margin={{ top: 12, right: 16, bottom: 8, left: 0 }}
-              accessibilityLayer
-            >
-              <CartesianGrid stroke="var(--border)" strokeDasharray="3 3" vertical={false} />
-              <XAxis
-                dataKey="label"
-                tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
-                axisLine={false}
-                tickLine={false}
-                minTickGap={24}
-              />
-              <YAxis
-                width={56}
-                domain={["auto", "auto"]}
-                tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
-                axisLine={false}
-                tickLine={false}
-                tickFormatter={(value) => formatKg(Number(value))}
-              />
-              <Tooltip
-                content={({ active, payload }) => {
-                  if (!active || !payload || payload.length === 0) return null;
-                  const item = payload[0]?.payload as (typeof points)[number] | undefined;
-                  if (!item) return null;
-                  return (
-                    <div className="rounded-xl border bg-card px-3 py-2.5 text-xs shadow-sm">
-                      <p className="font-mono font-semibold text-foreground">{item.date}</p>
-                      <p className="mt-1 tabular-nums">
-                        单次总容量：
-                        <strong className="font-mono text-primary">
-                          {formatVolumeKg(item.totalVolumeKg)} kg
-                        </strong>
-                      </p>
-                      <p className="mt-0.5 tabular-nums">
-                        最大重量：
-                        <strong className="font-mono">{formatKg(item.maxWeightKg)} kg</strong>
-                      </p>
-                      <p className="mt-1 max-w-56 font-mono text-[11px] text-muted-foreground">
-                        {item.setsText}
-                      </p>
-                    </div>
-                  );
-                }}
-              />
-              <Line
-                type="linear"
-                dataKey={dataKey}
-                name={metricLabel}
-                stroke={metric === "volume" ? "var(--chart-1)" : "var(--chart-2)"}
-                strokeWidth={2.2}
-                dot={{ r: 3.5 }}
-                activeDot={{ r: 5 }}
-                isAnimationActive={false}
-              />
-            </LineChart>
-          </ResponsiveContainer>
+        <div className="space-y-2">
+          <div
+            className="h-64 min-w-0 sm:h-72"
+            role="img"
+            aria-label={`${exerciseName}的${metricLabel}走势图，单位 kg。完整数据见下方历史记录。`}
+          >
+            <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+              <AreaChart
+                data={points}
+                margin={{ top: 18, right: 16, bottom: 8, left: 0 }}
+                accessibilityLayer
+              >
+                <defs>
+                  <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor={strokeColor} stopOpacity={0.26} />
+                    <stop offset="100%" stopColor={strokeColor} stopOpacity={0.02} />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid stroke="var(--border)" strokeDasharray="3 4" vertical={false} />
+                <XAxis
+                  dataKey="label"
+                  tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
+                  axisLine={false}
+                  tickLine={false}
+                  tickMargin={10}
+                  minTickGap={24}
+                />
+                <YAxis
+                  width={56}
+                  domain={["auto", "auto"]}
+                  tick={{ fontSize: 11, fill: "var(--muted-foreground)" }}
+                  axisLine={false}
+                  tickLine={false}
+                  tickFormatter={(value) => formatKg(Number(value))}
+                />
+                {peakValue !== null && (
+                  <ReferenceLine
+                    y={peakValue}
+                    stroke="var(--chart-3)"
+                    strokeDasharray="4 4"
+                    strokeOpacity={0.75}
+                    label={{
+                      value: `区间最高 ${formatKg(peakValue)} kg`,
+                      position: "insideTopRight",
+                      fill: "var(--muted-foreground)",
+                      fontSize: 11,
+                    }}
+                  />
+                )}
+                <Tooltip
+                  content={({ active, payload }) => {
+                    if (!active || !payload || payload.length === 0) return null;
+                    const item = payload[0]?.payload as ChartPoint | undefined;
+                    if (!item) return null;
+                    return (
+                      <div className="rounded-xl border bg-card px-3.5 py-2.5 text-xs shadow-sm">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-semibold text-foreground">
+                            {item.date}
+                          </span>
+                          {item.isPr && (
+                            <span className="inline-flex items-center gap-0.5 rounded-full bg-secondary px-1.5 py-0.2 text-[10px] font-semibold text-primary">
+                              <Trophy className="size-2.5" aria-hidden />
+                              新高
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1.5 tabular-nums">
+                          单次总容量：
+                          <strong className="font-mono text-primary">
+                            {formatVolumeKg(item.totalVolumeKg)} kg
+                          </strong>
+                        </p>
+                        <p className="mt-0.5 tabular-nums">
+                          最大重量：
+                          <strong className="font-mono">{formatKg(item.maxWeightKg)} kg</strong>
+                        </p>
+                        <p className="mt-1 max-w-56 font-mono text-[11px] text-muted-foreground">
+                          {item.setsText}
+                        </p>
+                      </div>
+                    );
+                  }}
+                />
+                <Area
+                  type="monotone"
+                  dataKey={dataKey}
+                  name={metricLabel}
+                  stroke={strokeColor}
+                  strokeWidth={2.4}
+                  fill={`url(#${gradientId})`}
+                  isAnimationActive={false}
+                  dot={(props) => {
+                    const { cx, cy, payload } = props as {
+                      cx?: number;
+                      cy?: number;
+                      payload?: ChartPoint;
+                    };
+                    if (typeof cx !== "number" || typeof cy !== "number" || !payload) {
+                      return <g key="empty" />;
+                    }
+                    if (payload.isPr) {
+                      return (
+                        <circle
+                          key={payload.date}
+                          cx={cx}
+                          cy={cy}
+                          r={5}
+                          fill={strokeColor}
+                          stroke="var(--card)"
+                          strokeWidth={2}
+                        />
+                      );
+                    }
+                    return (
+                      <circle
+                        key={payload.date}
+                        cx={cx}
+                        cy={cy}
+                        r={3.5}
+                        fill="var(--card)"
+                        stroke={strokeColor}
+                        strokeWidth={2}
+                      />
+                    );
+                  }}
+                  activeDot={{ r: 6, stroke: "var(--card)", strokeWidth: 2 }}
+                />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            实心圆点代表该次刷新历史新高；虚线标注当前时间范围峰值。
+          </p>
         </div>
       )}
     </div>

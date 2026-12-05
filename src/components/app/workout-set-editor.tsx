@@ -1,12 +1,16 @@
 "use client";
 
 import { useMemo, useRef, useState } from "react";
+import NumberFlow from "@number-flow/react";
 import {
   CopyPlus,
+  Equal,
   History,
   LoaderCircle,
+  Minus,
   Plus,
   RefreshCw,
+  RotateCcw,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -17,11 +21,14 @@ import { api, ApiError } from "@/lib/api-client";
 import { withRequestTimeout } from "@/lib/request-timeout";
 import {
   WORKOUT_MAX_SETS,
+  WORKOUT_MAX_WEIGHT_KG,
+  WORKOUT_MIN_WEIGHT_KG,
   computeWorkoutMetrics,
   formatKg,
   formatSetsCompact,
   formatSignedKg,
   formatVolumeKg,
+  round1,
   round2,
   workoutLogSchemas,
   type WorkoutLogEntry,
@@ -66,6 +73,7 @@ export function WorkoutSetEditor({
   onCancel: () => void;
   onRefreshSync: () => void;
 }) {
+  const prefilledFromPrevious = !existingLog && Boolean(previousHint);
   const [rows, setRows] = useState<DraftSetRow[]>(() => {
     if (existingLog) return rowsFromSets(existingLog.sets);
     if (previousHint) return rowsFromSets(previousHint.sets);
@@ -119,6 +127,42 @@ export function WorkoutSetEditor({
     toast.success(`已带入上次（${previousHint.date.slice(5)}）的 ${previousHint.setCount} 组`);
   }
 
+  function shiftAllWeights(delta: number) {
+    const hasAnyWeight = rows.some((r) => {
+      const num = Number(r.weight);
+      return Number.isFinite(num) && num > 0;
+    });
+    if (!hasAnyWeight) return;
+    markDirty();
+    setRows((prev) =>
+      prev.map((row) => {
+        const num = Number(row.weight);
+        if (!Number.isFinite(num) || num <= 0) return row;
+        const next = Math.max(WORKOUT_MIN_WEIGHT_KG, Math.min(WORKOUT_MAX_WEIGHT_KG, round2(num + delta)));
+        return { ...row, weight: String(next) };
+      }),
+    );
+  }
+
+  function syncFirstWeightToAll() {
+    const first = rows[0]?.weight.trim();
+    const num = Number(first);
+    if (!first || !Number.isFinite(num) || num <= 0) return;
+    markDirty();
+    setRows((prev) => prev.map((row) => ({ ...row, weight: first })));
+  }
+
+  const firstWeightValid = useMemo(() => {
+    const num = Number(rows[0]?.weight);
+    return Number.isFinite(num) && num > 0;
+  }, [rows]);
+
+  const hasMixedOrEmptyWeights = useMemo(() => {
+    if (rows.length <= 1 || !firstWeightValid) return false;
+    const first = rows[0].weight.trim();
+    return rows.some((r) => r.weight.trim() !== first);
+  }, [rows, firstWeightValid]);
+
   const livePreview = useMemo(() => {
     const validSets: WorkoutSet[] = [];
     for (const row of rows) {
@@ -131,6 +175,16 @@ export function WorkoutSetEditor({
     if (validSets.length === 0) return null;
     return computeWorkoutMetrics(validSets);
   }, [rows]);
+
+  const previewDelta = useMemo(() => {
+    if (!livePreview || !previousHint) return null;
+    const diff = round2(livePreview.totalVolumeKg - previousHint.totalVolumeKg);
+    const pct =
+      previousHint.totalVolumeKg > 0
+        ? round1((diff / previousHint.totalVolumeKg) * 100)
+        : null;
+    return { diff, pct };
+  }, [livePreview, previousHint]);
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
@@ -282,43 +336,89 @@ export function WorkoutSetEditor({
   return (
     <form
       onSubmit={handleSubmit}
-      className="mt-3 space-y-3 rounded-2xl border bg-background/85 p-3.5 sm:p-4"
+      className="mt-3.5 space-y-3.5 rounded-2xl border bg-background/90 p-3.5 sm:p-4"
     >
-      {/* 上次参考条 + 一键带入 */}
+      {/* 上次参考提示与一键重置 */}
       {previousHint && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card px-3 py-2 text-xs">
           <div className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
             <History className="size-3.5 shrink-0 text-primary" aria-hidden />
             <span className="truncate">
-              上次（{previousHint.date.slice(5)}）：
+              {prefilledFromPrevious ? "已预填上次" : "上次参考"}（{previousHint.date.slice(5)}）：
               <span className="font-mono text-foreground">
                 {formatSetsCompact(previousHint.sets)}
               </span>
-              {" · "}容量 {formatVolumeKg(previousHint.totalVolumeKg)} kg
+              {" · "}
+              <span className="font-mono">{formatVolumeKg(previousHint.totalVolumeKg)} kg</span>
             </span>
           </div>
           <Button
             type="button"
-            variant="secondary"
+            variant="ghost"
             size="sm"
             disabled={busy}
             onClick={applyPrevious}
-            className="h-7 shrink-0 rounded-lg px-2.5 text-[11px]"
+            className="h-7 shrink-0 rounded-lg px-2 text-[11px] text-primary hover:bg-secondary/70"
           >
-            带入上次
+            <RotateCcw className="size-3" aria-hidden />
+            {prefilledFromPrevious ? "重置为上次" : "带入上次"}
           </Button>
         </div>
       )}
 
-      {/* 逐组编辑区 */}
+      {/* 快捷加减片与同步重量栏 */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            disabled={busy || !livePreview}
+            onClick={() => shiftAllWeights(-2.5)}
+            className="inline-flex h-7 items-center gap-1 rounded-lg border bg-card px-2 font-mono text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground disabled:opacity-40"
+            title="全部组减轻 2.5 kg"
+            aria-label="全部组减轻 2.5 kg"
+          >
+            <Minus className="size-3" aria-hidden />
+            全组 2.5kg
+          </button>
+          <button
+            type="button"
+            disabled={busy || !livePreview}
+            onClick={() => shiftAllWeights(2.5)}
+            className="inline-flex h-7 items-center gap-1 rounded-lg border border-primary/25 bg-secondary/70 px-2 font-mono text-[11px] font-semibold text-primary transition-colors hover:bg-secondary disabled:opacity-40"
+            title="全部组加重 2.5 kg"
+            aria-label="全部组加重 2.5 kg"
+          >
+            <Plus className="size-3" aria-hidden />
+            全组 2.5kg
+          </button>
+          {hasMixedOrEmptyWeights && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={syncFirstWeightToAll}
+              className="inline-flex h-7 items-center gap-1 rounded-lg border bg-card px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground disabled:opacity-40"
+              title="将第 1 组重量应用到所有组"
+            >
+              <Equal className="size-3 text-primary" aria-hidden />
+              全组同第 1 组重
+            </button>
+          )}
+        </div>
+
+        <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+          {rows.length}/{WORKOUT_MAX_SETS} 组
+        </span>
+      </div>
+
+      {/* 逐组录入表 */}
       <div className="space-y-2">
-        <div className="grid grid-cols-[2.25rem_1fr_auto_1fr_auto_auto] items-center gap-2 px-1 text-[11px] font-medium text-muted-foreground">
-          <span>组次</span>
+        <div className="grid grid-cols-[2rem_1fr_auto_1fr_auto_auto] items-center gap-2 px-1 text-[11px] font-medium text-muted-foreground">
+          <span className="text-center">组</span>
           <span>重量 (kg)</span>
           <span aria-hidden />
           <span>次数</span>
-          <span className="hidden text-right sm:inline">单组容量</span>
-          <span className="sr-only">操作</span>
+          <span className="hidden min-w-16 text-right sm:inline">单组容量</span>
+          <span className="sr-only">删除组</span>
         </div>
 
         {rows.map((row, index) => {
@@ -332,23 +432,23 @@ export function WorkoutSetEditor({
           return (
             <div
               key={row.key}
-              className="grid grid-cols-[2.25rem_1fr_auto_1fr_auto_auto] items-center gap-2"
+              className="grid grid-cols-[2rem_1fr_auto_1fr_auto_auto] items-center gap-2"
             >
-              <span className="flex size-8 items-center justify-center rounded-lg bg-secondary/75 font-mono text-xs font-semibold text-secondary-foreground tabular-nums">
+              <span className="flex size-8 items-center justify-center rounded-lg bg-secondary/80 font-mono text-xs font-semibold text-secondary-foreground tabular-nums">
                 {index + 1}
               </span>
               <Input
                 type="number"
                 inputMode="decimal"
                 step="any"
-                min="0.01"
-                max="1000"
+                min={WORKOUT_MIN_WEIGHT_KG}
+                max={WORKOUT_MAX_WEIGHT_KG}
                 placeholder="kg"
                 aria-label={`第 ${index + 1} 组重量（kg）`}
                 disabled={busy}
                 value={row.weight}
                 onChange={(e) => updateRow(row.key, "weight", e.target.value)}
-                className="h-9 bg-card font-mono tabular-nums"
+                className="h-9 rounded-xl bg-card font-mono text-sm tabular-nums"
               />
               <span className="text-xs font-medium text-muted-foreground" aria-hidden>
                 ×
@@ -364,10 +464,10 @@ export function WorkoutSetEditor({
                 disabled={busy}
                 value={row.reps}
                 onChange={(e) => updateRow(row.key, "reps", e.target.value)}
-                className="h-9 bg-card font-mono tabular-nums"
+                className="h-9 rounded-xl bg-card font-mono text-sm tabular-nums"
               />
-              <span className="hidden min-w-16 text-right font-mono text-[11px] text-muted-foreground tabular-nums sm:inline">
-                {setVol !== null ? `${formatVolumeKg(setVol)} kg` : "—"}
+              <span className="hidden min-w-16 text-right font-mono text-xs text-muted-foreground tabular-nums sm:inline">
+                {setVol !== null ? `${formatVolumeKg(setVol)}` : "—"}
               </span>
               <button
                 type="button"
@@ -375,7 +475,7 @@ export function WorkoutSetEditor({
                 onClick={() => removeRow(row.key)}
                 aria-label={`删除第 ${index + 1} 组`}
                 title="删除这一组"
-                className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-card hover:text-destructive disabled:opacity-30"
+                className="flex size-8 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-card hover:text-destructive disabled:opacity-25"
               >
                 <Trash2 className="size-3.5" aria-hidden />
               </button>
@@ -390,9 +490,9 @@ export function WorkoutSetEditor({
             size="sm"
             disabled={busy || rows.length >= WORKOUT_MAX_SETS}
             onClick={duplicateLastRow}
-            className="h-8 rounded-lg bg-card text-xs"
+            className="h-8 rounded-xl bg-card text-xs"
           >
-            <CopyPlus className="size-3.5" aria-hidden />
+            <CopyPlus className="size-3.5 text-primary" aria-hidden />
             复制上一组
           </Button>
           <Button
@@ -401,25 +501,25 @@ export function WorkoutSetEditor({
             size="sm"
             disabled={busy || rows.length >= WORKOUT_MAX_SETS}
             onClick={addBlankRow}
-            className="h-8 rounded-lg text-xs"
+            className="h-8 rounded-xl text-xs text-muted-foreground hover:text-foreground"
           >
             <Plus className="size-3.5" aria-hidden />
             添加空白组
           </Button>
-          <span className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums">
-            {rows.length}/{WORKOUT_MAX_SETS} 组
-          </span>
         </div>
       </div>
 
       {/* 可选备注 */}
       <div className="space-y-1">
-        <Label htmlFor={`log-note-${exerciseId ?? existingLog?.id}`} className="text-[11px] text-muted-foreground">
+        <Label
+          htmlFor={`log-note-${exerciseId ?? existingLog?.id}`}
+          className="text-[11px] text-muted-foreground"
+        >
           本次备注（可选）
         </Label>
         <Input
           id={`log-note-${exerciseId ?? existingLog?.id}`}
-          placeholder="例如：最后一组力竭 / 换了窄距握把"
+          placeholder="例如：最后一组力竭 / 放慢离心"
           maxLength={300}
           disabled={busy}
           value={note}
@@ -427,36 +527,40 @@ export function WorkoutSetEditor({
             markDirty();
             setNote(e.target.value);
           }}
-          className="h-9 bg-card text-xs"
+          className="h-9 rounded-xl bg-card text-xs"
         />
       </div>
 
-      {/* 实时单次总容量预览 */}
+      {/* 实时单次总容量预览条 */}
       {livePreview && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/15 bg-secondary/45 px-3 py-2 text-xs tabular-nums">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span>
-              <span className="text-muted-foreground">本次总容量 </span>
-              <strong className="font-mono text-sm text-foreground">
-                {formatVolumeKg(livePreview.totalVolumeKg)} kg
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/15 bg-secondary/50 px-3.5 py-2.5 text-xs tabular-nums">
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <span className="inline-flex items-baseline gap-1">
+              <span className="text-muted-foreground">单次总容量</span>
+              <strong className="font-mono text-base font-bold text-primary">
+                <NumberFlow value={livePreview.totalVolumeKg} />
               </strong>
+              <span className="text-[11px] text-muted-foreground">kg</span>
             </span>
-            <span className="text-muted-foreground">
+            <span className="font-mono text-[11px] text-muted-foreground">
               最大 {formatKg(livePreview.maxWeightKg)} kg · {livePreview.setCount} 组共{" "}
               {livePreview.totalReps} 次
             </span>
           </div>
-          {previousHint && (
+          {previewDelta && (
             <span
-              className={`font-mono text-[11px] font-medium ${
-                livePreview.totalVolumeKg > previousHint.totalVolumeKg
-                  ? "text-primary"
-                  : livePreview.totalVolumeKg < previousHint.totalVolumeKg
-                    ? "text-destructive"
-                    : "text-muted-foreground"
+              className={`rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                previewDelta.diff > 0
+                  ? "bg-primary/12 text-primary"
+                  : previewDelta.diff < 0
+                    ? "bg-destructive/10 text-destructive"
+                    : "bg-card text-muted-foreground"
               }`}
             >
-              预计较上次 {formatSignedKg(livePreview.totalVolumeKg - previousHint.totalVolumeKg)}
+              较上次 {formatSignedKg(previewDelta.diff)}
+              {previewDelta.pct !== null && previewDelta.diff !== 0
+                ? ` (${previewDelta.pct > 0 ? "+" : ""}${previewDelta.pct}%)`
+                : ""}
             </span>
           )}
         </div>
@@ -484,7 +588,7 @@ export function WorkoutSetEditor({
         </div>
       )}
 
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
         <div>
           {existingLog && (
             <InlineConfirmButton
@@ -505,10 +609,17 @@ export function WorkoutSetEditor({
         </div>
 
         <div className="flex items-center gap-2">
-          <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onCancel}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={onCancel}
+            className="h-9 rounded-xl px-3.5"
+          >
             收起
           </Button>
-          <Button type="submit" size="sm" disabled={busy}>
+          <Button type="submit" size="sm" disabled={busy} className="h-9 rounded-xl px-4">
             {busy && <LoaderCircle className="size-3.5 animate-spin" aria-hidden />}
             {existingLog ? "保存修改" : "完成打卡"}
           </Button>

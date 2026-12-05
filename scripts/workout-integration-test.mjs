@@ -382,6 +382,10 @@ try {
   // 8. 页面 SSR 渲染验证
   check("训练主页 /workouts 正常渲染 200", (await api(a, "/workouts")).status === 200);
   check("训练周复盘 /workouts?tab=weekly 正常渲染 200", (await api(a, "/workouts?tab=weekly")).status === 200);
+  const beforeLogs = shift(twoWeeksAgoDay, -1);
+  const managePage = await api(a, `/workouts?tab=manage&date=${beforeLogs}`);
+  check("直达历史日期的管理页时，打卡提示注明截至日期", managePage.status === 200 &&
+    managePage.text.includes("在练动作清单") && managePage.text.includes(`截至 ${beforeLogs} 暂无打卡记录`));
   check(
     "单动作详情页 /workouts/exercises/:id 正常渲染 200",
     (await api(a, `/workouts/exercises/${bench.id}`)).status === 200,
