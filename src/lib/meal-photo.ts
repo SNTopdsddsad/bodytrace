@@ -8,8 +8,8 @@ export type MealSlot = { date: string; mealType: MealType };
 
 export type MealPhotoDto = MealSlot & {
   id: string;
-  url: string;
-  thumbUrl: string;
+  url: string | null;
+  thumbUrl: string | null;
   width: number;
   height: number;
   position: number;

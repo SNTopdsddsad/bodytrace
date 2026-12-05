@@ -21,7 +21,7 @@ import { z } from "zod";
 import { todayStr } from "@/lib/date";
 import { RECENT_MEALS_DEFAULT_DAYS, RECENT_MEALS_MAX_DAYS } from "@/lib/meal-reuse";
 import { MEAL_ORDER } from "@/lib/nutrition";
-import { mealCopySchema, mealCreateSchema, mealPatchSchema } from "@/services/meals";
+import { mealClearSchema, mealCopySchema, mealCreateSchema, mealPatchSchema } from "@/services/meals";
 import { mealSlotSchema } from "@/services/meal-slot";
 import { foodInputSchema, foodPatchSchema } from "@/services/foods";
 import { goalsSchema } from "@/services/goals";
@@ -176,8 +176,8 @@ const MealPhoto = registry.register(
     id: uuid,
     date: z.string(),
     mealType: z.enum(MEAL_ORDER),
-    url: z.string().describe("WebP 主图；签名地址不能长期缓存"),
-    thumbUrl: z.string().describe("WebP 缩略图"),
+    url: z.string().nullable().describe("WebP 主图，生成地址失败时为 null，签名地址不能长期缓存"),
+    thumbUrl: z.string().nullable().describe("WebP 缩略图，生成地址失败时为 null"),
     width: z.number().int(),
     height: z.number().int(),
     position: z.number().int().describe("餐内排序值从 0 递增；删除后不重排"),
@@ -194,6 +194,7 @@ const DaySummary = registry.register(
         label: z.string(),
         entries: z.array(MealEntry),
         photos: z.array(MealPhoto),
+        version: mealClearSchema.shape.version.describe("清空本餐时原样提交"),
       }),
     ),
     totals: Macro,
@@ -731,6 +732,24 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "delete",
+  path: "/api/v1/meals",
+  operationId: "clearMeal",
+  tags: ["饮食记录"],
+  summary: "清空指定日期的一餐",
+  description: "version 取自当日 summary.byMeal 的对应餐次。同一事务内删除食物记录并标记餐照，提交后清理照片文件。",
+  request: { body: { required: true, content: { "application/json": { schema: mealClearSchema } } } },
+  responses: {
+    "200": { description: "本次删除的可见记录数", content: { "application/json": {
+      schema: z.object({ cleared: z.object({ mealEntries: z.number().int(), mealPhotos: z.number().int() }) }),
+    } } },
+    "400": { description: "日期、餐次或版本无效", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录或 Origin 校验失败", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "餐次版本已变化，需重新确认", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
   method: "patch",
   path: "/api/v1/meals/{id}",
   operationId: "updateMealEntry",
@@ -829,7 +848,7 @@ registry.registerPath({
     "400": { description: "编号缺失或非法", content: { "application/json": { schema: ApiError } } },
     "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
     "409": { description: "对应照片已删除", content: { "application/json": { schema: ApiError } } },
-    "502": { description: "数据库或地址生成暂不可用", content: { "application/json": { schema: ApiError } } },
+    "502": { description: "数据库暂时无法核对", content: { "application/json": { schema: ApiError } } },
   },
 });
 

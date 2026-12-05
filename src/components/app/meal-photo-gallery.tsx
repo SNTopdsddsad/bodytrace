@@ -22,6 +22,7 @@ import { api } from "@/lib/api-client";
 import { MEAL_PHOTO_ACCEPT, MEAL_PHOTO_MAX } from "@/lib/meal-photo";
 import type { MealPhotoDto, MealSlot } from "@/lib/meal-photo";
 import { prepareMealPhoto, uploadMealPhoto } from "@/lib/meal-photo-client";
+import { MealPhotoPreview } from "./meal-photo-preview";
 
 type PendingPhoto = { requestId: string; original: File; prepared?: File };
 
@@ -31,12 +32,14 @@ export function MealPhotoGallery({
   mealLabel,
   photos,
   disabled = false,
+  onPendingChange,
 }: {
   date: string;
   mealType: MealSlot["mealType"];
   mealLabel: string;
   photos: MealPhotoDto[];
   disabled?: boolean;
+  onPendingChange?: (pending: boolean) => void;
 }) {
   const router = useRouter();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -47,6 +50,8 @@ export function MealPhotoGallery({
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [failed, setFailed] = useState<PendingPhoto[]>([]);
+  const pending = uploading || deletingId !== null || failed.length > 0;
+  useEffect(() => { onPendingChange?.(pending); }, [onPendingChange, pending]);
   const active = useRef(true);
   const uploadController = useRef<AbortController | null>(null);
   useEffect(() => {
@@ -129,26 +134,14 @@ export function MealPhotoGallery({
 
   return (
     <div className="mt-2">
-      <p className="mb-2 text-xs text-muted-foreground">照片（可选） · 已添加 {photos.length} 张 · 每餐最多 {MEAL_PHOTO_MAX} 张</p>
+      <p className="mb-2 text-xs text-muted-foreground">照片（可选） · {photos.length ? (
+        <button type="button" className="underline underline-offset-2" onClick={() => setViewerOpen(true)}
+          aria-label={`查看${mealLabel}全部 ${photos.length} 张照片`}>已添加 {photos.length} 张</button>
+      ) : "已添加 0 张"} · 每餐最多 {MEAL_PHOTO_MAX} 张</p>
       <div className="flex flex-wrap items-center gap-1.5">
         {photos.slice(0, 3).map((photo, index) => (
-          <button
-            key={photo.id}
-            type="button"
-            onClick={() => setViewerOpen(true)}
-            className="size-14 shrink-0 overflow-hidden rounded-lg border bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            aria-label={`查看${mealLabel}的第 ${index + 1} 张照片`}
-          >
-            {/* 公开桶地址，直接用 img，避免 next/image 远程域名与签名缓存问题 */}
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={photo.thumbUrl}
-              alt=""
-              loading="lazy"
-              referrerPolicy="no-referrer"
-              className="size-full object-cover"
-            />
-          </button>
+          <MealPhotoPreview key={photo.id} src={photo.thumbUrl} label={`${mealLabel}的第 ${index + 1} 张照片`}
+            onView={() => setViewerOpen(true)} className="size-14 shrink-0 overflow-hidden rounded-lg border bg-muted" />
         ))}
         {photos.length > 3 && (
           <button
@@ -249,14 +242,7 @@ export function MealPhotoGallery({
             <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               {photos.map((photo, index) => (
                 <li key={photo.id} className="overflow-hidden rounded-xl border bg-muted/30">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={photo.url}
-                    alt={`${mealLabel}的第 ${index + 1} 张照片`}
-                    loading="lazy"
-                    referrerPolicy="no-referrer"
-                    className="max-h-[55svh] w-full object-contain"
-                  />
+                  <MealPhotoPreview src={photo.url} label={`${mealLabel}的第 ${index + 1} 张照片`} />
                   <div className="flex items-center justify-between gap-2 border-t bg-card px-3 py-2">
                     <span className="text-xs tabular-nums text-muted-foreground">
                       第 {index + 1} 张 · {photo.width}×{photo.height}

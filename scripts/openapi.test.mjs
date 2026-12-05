@@ -14,6 +14,7 @@ const requiredBodies = [
   ["post", "/api/v1/foods"],
   ["patch", "/api/v1/foods/{id}"],
   ["post", "/api/v1/meals"],
+  ["delete", "/api/v1/meals"],
   ["post", "/api/v1/meals/copy"],
   ["patch", "/api/v1/meals/{id}"],
   ["post", "/api/v1/meal-photos"],

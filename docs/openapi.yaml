@@ -391,11 +391,15 @@ components:
             - dinner
             - snack
         url:
-          type: string
-          description: WebP 主图；签名地址不能长期缓存
+          type:
+            - string
+            - "null"
+          description: WebP 主图，生成地址失败时为 null，签名地址不能长期缓存
         thumbUrl:
-          type: string
-          description: WebP 缩略图
+          type:
+            - string
+            - "null"
+          description: WebP 缩略图，生成地址失败时为 null
         width:
           type: integer
         height:
@@ -439,11 +443,16 @@ components:
                 type: array
                 items:
                   $ref: "#/components/schemas/MealPhoto"
+              version:
+                type: string
+                pattern: ^[0-9a-f]{64}$
+                description: 清空本餐时原样提交
             required:
               - mealType
               - label
               - entries
               - photos
+              - version
         totals:
           $ref: "#/components/schemas/Macro"
         goals:
@@ -1863,6 +1872,74 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiError"
+    delete:
+      operationId: clearMeal
+      tags:
+        - 饮食记录
+      summary: 清空指定日期的一餐
+      description: version 取自当日 summary.byMeal 的对应餐次。同一事务内删除食物记录并标记餐照，提交后清理照片文件。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                date:
+                  type: string
+                mealType:
+                  type: string
+                  enum:
+                    - breakfast
+                    - lunch
+                    - dinner
+                    - snack
+                version:
+                  type: string
+                  pattern: ^[0-9a-f]{64}$
+              required:
+                - date
+                - mealType
+                - version
+              additionalProperties: false
+      responses:
+        "200":
+          description: 本次删除的可见记录数
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  cleared:
+                    type: object
+                    properties:
+                      mealEntries:
+                        type: integer
+                      mealPhotos:
+                        type: integer
+                    required:
+                      - mealEntries
+                      - mealPhotos
+                required:
+                  - cleared
+        "400":
+          description: 日期、餐次或版本无效
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录或 Origin 校验失败
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "409":
+          description: 餐次版本已变化，需重新确认
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
   /api/v1/meals/recent:
     get:
       operationId: listRecentMeals
@@ -2259,7 +2336,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ApiError"
         "502":
-          description: 数据库或地址生成暂不可用
+          description: 数据库暂时无法核对
           content:
             application/json:
               schema:

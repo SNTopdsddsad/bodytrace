@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readdir } from "node:fs/promises";
+import { readdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import sharp from "sharp";
 import { checkMealPhotoMigration } from "./lib/meal-photo-migration-check.mjs";
 import { startLocalTestApp } from "./lib/local-test-app.mjs";
@@ -45,6 +46,87 @@ function upload(owner, mealType, requestId, content = bytes, day = date) {
 }
 const lookup = (owner, requestId) => request(owner, `/api/v1/meal-photos?requestId=${requestId}`);
 const objectCount = async () => (await readdir(photoStorageDirectory).catch(error => { if (error.code === "ENOENT") return []; throw error; })).length;
+
+async function checkClearMeal(a, b) {
+  const day = "2001-02-03";
+  const slot = { date: day, mealType: "lunch" };
+  const summary = async (owner) => (await request(owner, `/api/v1/summary?date=${day}`)).json;
+  const lunchOf = async (owner) => (await summary(owner)).byMeal.find(meal => meal.mealType === "lunch");
+  const clear = (owner, version) => request(owner, "/api/v1/meals", "DELETE", { ...slot, version });
+  const add = async (owner, overrides = {}) => {
+    const result = await request(owner, "/api/v1/meals", "POST", {
+      ...slot, name: "合成食物", grams: 100, calories: 120, ...overrides,
+    });
+    assert.equal(result.status, 201);
+    return result.json.entry.id;
+  };
+  const entryId = await add(a);
+  const otherMeal = await add(a, { mealType: "dinner" });
+  const otherDate = await add(a, { date: "2001-02-04" });
+  const otherUser = await add(b);
+  const beforePhoto = await lunchOf(a);
+  const photoId = randomUUID();
+  assert.equal((await upload(a, "lunch", photoId, bytes, day)).status, 201);
+  assert.equal((await clear(a, beforePhoto.version)).status, 409);
+  const beforeEdit = await lunchOf(a);
+  assert.equal((await clear(null, beforeEdit.version)).status, 401);
+  const crossOrigin = await fetch(base + "/api/v1/meals", {
+    method: "DELETE", headers: { Cookie: a.cookie, Origin: "https://example.invalid", "Content-Type": "application/json" },
+    body: JSON.stringify({ ...slot, version: beforeEdit.version }),
+  });
+  assert.equal(crossOrigin.status, 401);
+  for (const body of [slot, { ...slot, version: "" }, ...[
+    { date: "9999-01-01" }, { date: "2001-02-30" }, { mealType: "body" }, { userId: b.id },
+  ].map(extra => ({ ...slot, version: beforeEdit.version, ...extra }))]) {
+    assert.equal((await request(a, "/api/v1/meals", "DELETE", body)).status, 400);
+  }
+  assert.equal((await clear(b, beforeEdit.version)).status, 409);
+  assert.equal((await request(a, `/api/v1/meals/${entryId}`, "PATCH", { grams: 50 })).status, 200);
+  assert.equal((await clear(a, beforeEdit.version)).status, 409);
+  const updated = await lunchOf(a);
+  assert.equal(updated.entries[0].grams, 50);
+  assert.equal(updated.photos.length, 1);
+  const objects = await objectCount();
+  const concurrent = await Promise.all([clear(a, updated.version), clear(a, updated.version)]);
+  assert.deepEqual(concurrent.map(r => r.status).sort(), [200, 409]);
+  assert.deepEqual(concurrent.find(r => r.status === 200).json.cleared, { mealEntries: 1, mealPhotos: 1 });
+  assert.equal(await objectCount(), objects - 2);
+  assert.equal((await upload(a, "lunch", photoId, bytes, day)).status, 409);
+  const after = await summary(a);
+  assert.equal(after.totals.calories, 120);
+  assert.deepEqual(after.byMeal.flatMap(meal => meal.entries.map(e => e.id)), [otherMeal]);
+  assert.equal((await request(a, "/api/v1/meals?date=2001-02-04")).json.entries[0].id, otherDate);
+  assert.equal((await lunchOf(b)).entries[0].id, otherUser);
+  const empty = await lunchOf(a);
+  assert.deepEqual((await clear(a, empty.version)).json.cleared, { mealEntries: 0, mealPhotos: 0 });
+  const photoOnlyRequest = randomUUID();
+  const photoOnly = await upload(a, "lunch", photoOnlyRequest, bytes, day);
+  assert.equal(photoOnly.status, 201);
+  assert.equal((await clear(a, empty.version)).status, 409);
+  const available = await lunchOf(a);
+  const failedLinks = join(photoStorageDirectory, ".fail-links");
+  await writeFile(failedLinks, "");
+  try {
+    const unavailable = await lunchOf(a);
+    assert.equal(unavailable.version, available.version);
+    assert.deepEqual(unavailable.photos, [{ ...photoOnly.json.photo, url: null, thumbUrl: null }]);
+    assert.deepEqual((await request(a, `/api/v1/meals?date=${day}`)).json.photos, unavailable.photos);
+    assert.deepEqual((await lookup(a, photoOnlyRequest)).json.photo, unavailable.photos[0]);
+    assert.equal((await upload(a, "lunch", photoOnlyRequest, bytes, day)).status, 200);
+
+    await rm(failedLinks);
+    const recovered = await lunchOf(a);
+    assert.equal(recovered.version, unavailable.version);
+    assert.deepEqual(recovered.photos, available.photos);
+    assert.ok(recovered.photos[0].url && recovered.photos[0].thumbUrl);
+
+    await writeFile(failedLinks, "");
+    assert.deepEqual((await clear(a, unavailable.version)).json.cleared, { mealEntries: 0, mealPhotos: 1 });
+    assert.equal((await lookup(a, photoOnlyRequest)).status, 409);
+  } finally {
+    await rm(failedLinks, { force: true });
+  }
+}
 try {
   await checkMealPhotoMigration(pool);
   const a = await signup(), b = await signup();
@@ -140,6 +222,8 @@ try {
   assert.equal(await objectCount(), live.length * 2);
   await request(a, "/api/v1/records", "DELETE");
   assert.equal(await objectCount(), 2);
+  await checkClearMeal(a, b);
+  console.log("整餐删除集成检查通过：确认版本、并发、校验、归属、只有照片的餐次、汇总及对象清理。");
   console.log("照片集成检查通过：迁移、空餐、校验、并发幂等与配额、归属、删除独立性、硬清空及旧请求边界。");
 } finally {
   try { await stop(); } finally {

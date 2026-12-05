@@ -37,11 +37,20 @@ export type AddMealPhotoResult =
 
 type PhotoRow = typeof mealPhoto.$inferSelect;
 
+async function resolvePhotoUrl(key: string): Promise<string | null> {
+  try {
+    return await getMealPhotoUrl(key);
+  } catch (error) {
+    console.error("[BodyTrace] 无法生成饮食照片地址", error);
+    return null;
+  }
+}
+
 async function toPhotoDto(row: PhotoRow): Promise<MealPhotoDto> {
   if (row.mealType === "body") throw new Error("历史身材照无法作为餐次照片读取");
   const [url, thumbUrl] = await Promise.all([
-    getMealPhotoUrl(row.objectKey),
-    getMealPhotoUrl(row.thumbKey),
+    resolvePhotoUrl(row.objectKey),
+    resolvePhotoUrl(row.thumbKey),
   ]);
   return {
     id: row.id,
@@ -56,8 +65,7 @@ async function toPhotoDto(row: PhotoRow): Promise<MealPhotoDto> {
 }
 
 /**
- * 读取一天的分餐图片。地址生成失败（例如 COS 配置被移除）时降级为无图，
- * 不能让整页日记因为照片存储不可用而 500。
+ * 每条有效照片都进入餐次列表，数量、顺序及整餐版本只取决于已保存的记录。
  */
 export async function getPhotosForDay(
   userId: string,
@@ -72,14 +80,10 @@ export async function getPhotosForDay(
     .orderBy(asc(mealPhoto.mealType), asc(mealPhoto.position));
 
   for (const row of rows) {
-    try {
-      const dto = await toPhotoDto(row);
-      const list = result.get(dto.mealType) ?? [];
-      list.push(dto);
-      result.set(dto.mealType, list);
-    } catch (error) {
-      console.error("[BodyTrace] 无法生成饮食照片地址", error);
-    }
+    const dto = await toPhotoDto(row);
+    const list = result.get(dto.mealType) ?? [];
+    list.push(dto);
+    result.set(dto.mealType, list);
   }
   return result;
 }

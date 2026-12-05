@@ -21,6 +21,7 @@ import { api } from "@/lib/api-client";
 import type { MealType } from "@/lib/nutrition";
 import { FoodPicker } from "./food-picker";
 import { MealPhotoGallery } from "./meal-photo-gallery";
+import { ClearMealMenu } from "./clear-meal-menu";
 import {
   MealHistoryReuseDialog,
   MealQuickReuseCard,
@@ -35,6 +36,7 @@ export function MealSection({
   today,
   mealType,
   label,
+  version,
   entries,
   photos,
   recentMeals,
@@ -44,6 +46,7 @@ export function MealSection({
   today: string;
   mealType: MealType;
   label: string;
+  version: string;
   entries: MealEntry[];
   photos: MealPhotoDto[];
   recentMeals: RecentMealGroup[];
@@ -55,6 +58,7 @@ export function MealSection({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editGrams, setEditGrams] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [photoPending, setPhotoPending] = useState(false);
 
   const reuse = useMealReuse({ date, today, mealType, mealLabel: label });
   const latestSameMeal = findLatestSameMeal(recentMeals, date, mealType);
@@ -100,7 +104,7 @@ export function MealSection({
   return (
     <section id={`meal-${mealType}`} className="scroll-mt-6 overflow-hidden rounded-2xl border bg-card shadow-[0_2px_12px_-8px_#233e2e26]">
       {/* 区块标题栏：彩色图标 + 餐名 + 小计 */}
-      <div className="flex items-center justify-between gap-3 border-b px-4 py-4 sm:px-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-4 sm:px-5">
         <div className="flex items-center gap-2.5">
           <span className={`flex size-10 shrink-0 items-center justify-center rounded-xl ${style.chip}`}>
             <MealIcon className="size-5" strokeWidth={1.7} aria-hidden />
@@ -127,11 +131,15 @@ export function MealSection({
             <Plus className="size-4" aria-hidden />
             添加
           </Button>
+          <ClearMealMenu date={date} mealType={mealType} label={label} version={version}
+            entryCount={entries.length} photoCount={photos.length}
+            disabled={!canRecord || busy || photoPending || reuse.busy || !!reuse.uncertainAttempt} />
         </div>
       </div>
 
       <div className="px-4 pb-4 sm:px-5">
-        <MealPhotoGallery date={date} mealType={mealType} mealLabel={label} photos={photos} disabled={!canRecord} />
+        <MealPhotoGallery date={date} mealType={mealType} mealLabel={label} photos={photos}
+          disabled={!canRecord} onPendingChange={setPhotoPending} />
         {!canRecord && <p className="mt-2 text-xs text-muted-foreground">不能记录未来日期</p>}
         {reuse.uncertainAttempt && (
           <div className="mt-3">

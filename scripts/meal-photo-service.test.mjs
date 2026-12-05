@@ -118,14 +118,20 @@ test("非法餐次和未来日期在读取数据库、处理图片前被拒绝",
   }
 });
 
-test("单张地址失败不影响当天其他照片，核对失败不能当作未上传", async () => {
+test("餐照链接独立降级，保留排序、记录和已经成功的上传", async () => {
   const app = service([row, { ...row, id: "broken", objectKey: "broken" }], async key => {
     if (key === "broken") throw new Error("模拟地址失败");
     return `https://photos.invalid/${key}`;
   });
-  assert.deepEqual(Array.from((await app.getPhotosForDay("user-a", row.date)).get("breakfast"), p => p.id), ["photo-a"]);
+  const photos = (await app.getPhotosForDay("user-a", row.date)).get("breakfast");
+  assert.deepEqual(Array.from(photos, p => p.id), ["photo-a", "broken"]);
+  assert.equal(photos[1].url, null);
+  assert.equal(photos[1].thumbUrl, "https://photos.invalid/thumb.webp");
   const broken = service([row], async () => { throw new Error("模拟地址失败"); });
-  await assert.rejects(broken.getMealPhotoRequest("user-a", row.requestId), /模拟地址失败/);
+  const { photo } = await broken.getMealPhotoRequest("user-a", row.requestId);
+  assert.equal(photo.id, row.id);
+  assert.equal(photo.url, null);
+  assert.equal(photo.thumbUrl, null);
 });
 
 function uncertainService(reads) {

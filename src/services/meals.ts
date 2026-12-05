@@ -5,10 +5,10 @@
  * 这里的函数，保证两边行为完全一致，规则只写一遍。
  */
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, getTableColumns, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { food, mealCopyRequest, mealEntry, user } from "@/db/schema";
+import { food, mealCopyRequest, mealEntry, mealPhoto, user } from "@/db/schema";
 import { shiftDate } from "@/lib/date";
 import {
   RECENT_MEALS_DEFAULT_DAYS,
@@ -22,7 +22,7 @@ import type { MacroLike, MealType } from "@/lib/nutrition";
 import { getGoals } from "./goals";
 import type { MealEntry } from "@/db/schema";
 import type { MealPhotoDto } from "@/lib/meal-photo";
-import { getPhotosForDay } from "./meal-photos";
+import { deletePhotoObjectsBestEffort, getPhotosForDay } from "./meal-photos";
 import { mealSlotSchema } from "./meal-slot";
 
 const { nutritionBasis, ...entryColumns } = getTableColumns(mealEntry);
@@ -56,6 +56,10 @@ export const mealCreateSchema = z.union([
 export const mealPatchSchema = z.object({
   grams: z.number().min(1).max(5000),
 });
+
+export const mealClearSchema = mealSlotSchema.extend({
+  version: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict();
 
 export { mealCopySchema };
 
@@ -106,6 +110,8 @@ export async function addEntry(
 
   const macro = scaleMacro(basis, input.grams);
   const row = await db.transaction(async (tx) => {
+    // 与整餐清空、复用及照片写入按相同顺序获取用户锁。
+    await tx.select({ id: user.id }).from(user).where(eq(user.id, userId)).for("update");
     const [{ id }] = await tx
       .insert(mealEntry)
       .values({
@@ -163,6 +169,40 @@ export async function deleteEntry(userId: string, id: string) {
   const [result] = await db.delete(mealEntry)
     .where(and(eq(mealEntry.id, id), eq(mealEntry.userId, userId)));
   return result.affectedRows > 0;
+}
+
+/** 仅使用已保存的内容生成版本，签名图片地址刷新或查询顺序变化均不影响确认。 */
+function mealVersion(
+  userId: string, date: string, mealType: MealType,
+  entries: Pick<MealEntry, "id" | "grams">[], photos: { id: string }[],
+) {
+  const portions = entries.map(({ id, grams }) => [id, grams] as const)
+    .sort(([a], [b]) => a.localeCompare(b));
+  const photoIds = photos.map(({ id }) => id).sort();
+  return createHash("sha256").update(JSON.stringify([userId, date, mealType, portions, photoIds])).digest("hex");
+}
+
+export async function clearMeal(userId: string, { date, mealType, version }: z.infer<typeof mealClearSchema>) {
+  const result = await db.transaction(async (tx) => {
+    await tx.select({ id: user.id }).from(user).where(eq(user.id, userId)).for("update");
+    const entryFilter = and(eq(mealEntry.userId, userId), eq(mealEntry.date, date), eq(mealEntry.mealType, mealType));
+    const photoFilter = and(eq(mealPhoto.userId, userId), eq(mealPhoto.date, date), eq(mealPhoto.mealType, mealType), isNull(mealPhoto.deletedAt));
+    const entries = await tx.select({ id: mealEntry.id, grams: mealEntry.grams }).from(mealEntry)
+      .where(entryFilter).for("update");
+    const photos = await tx.select({ id: mealPhoto.id, objectKey: mealPhoto.objectKey, thumbKey: mealPhoto.thumbKey })
+      .from(mealPhoto).where(photoFilter).for("update");
+    if (mealVersion(userId, date, mealType, entries, photos) !== version) return null;
+
+    if (entries.length) await tx.delete(mealEntry).where(entryFilter);
+    if (photos.length) await tx.update(mealPhoto).set({ deletedAt: new Date() }).where(photoFilter);
+    return {
+      cleared: { mealEntries: entries.length, mealPhotos: photos.length },
+      keys: photos.flatMap(({ objectKey, thumbKey }) => [objectKey, thumbKey]),
+    };
+  });
+  if (!result) return null;
+  if (result.keys.length) await deletePhotoObjectsBestEffort(result.keys);
+  return result.cleared;
 }
 
 /** 某一天的全部记录，按创建顺序排列。 */
@@ -356,7 +396,7 @@ export async function copyMealEntries(
 export type DaySummary = {
   date: string;
   /** 按餐次分组的记录 */
-  byMeal: { mealType: MealType; label: string; entries: MealEntry[]; photos: MealPhotoDto[] }[];
+  byMeal: { mealType: MealType; label: string; version: string; entries: MealEntry[]; photos: MealPhotoDto[] }[];
   /** 全天合计 */
   totals: MacroLike;
   goals: { calories: number; protein: number; carbs: number; fat: number };
@@ -374,12 +414,14 @@ export async function getDaySummary(userId: string, date: string): Promise<DaySu
 
   const totals = entries.reduce((acc, e) => addMacro(acc, e), ZERO_MACRO);
 
-  const byMeal = MEAL_ORDER.map((mealType) => ({
-    mealType,
-    label: MEAL_LABELS[mealType],
-    entries: entries.filter((e) => e.mealType === mealType),
-    photos: photos.get(mealType) ?? [],
-  }));
+  const byMeal = MEAL_ORDER.map((mealType) => {
+    const mealEntries = entries.filter((e) => e.mealType === mealType);
+    const mealPhotos = photos.get(mealType) ?? [];
+    return {
+      mealType, label: MEAL_LABELS[mealType], entries: mealEntries, photos: mealPhotos,
+      version: mealVersion(userId, date, mealType, mealEntries, mealPhotos),
+    };
+  });
 
   return {
     date,

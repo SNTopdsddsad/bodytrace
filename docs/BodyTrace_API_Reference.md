@@ -277,6 +277,18 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
 
 删除一条记录，返回 `{ "ok": true }`；不存在（含重复删除）返回 404。该餐的照片及删除标记不受影响，即使删除最后一条食物记录也保留照片。
 
+### DELETE /api/v1/meals
+
+清空当前用户指定日期的一餐。先从 `GET /api/v1/summary?date=YYYY-MM-DD` 取该餐的 `byMeal[].version`，在用户确认食物和照片数量后提交当时的版本。
+
+```json
+{ "date": "2026-10-18", "mealType": "lunch", "version": "81ad31f4d90fdc882fa93d9661998908badb53667a3f56e68d558babeadbe450" }
+```
+
+成功返回 `200 { "cleared": { "mealEntries": 3, "mealPhotos": 2 } }`。同一事务内删除食物记录并为有效餐照设置删除标记，提交后清理主图和缩略图。支持只有照片的餐次。确认的餐次本来就为空时，两项计数都为 0。
+
+餐内食物、克数或照片发生变化时返回 409，保留当前记录。成功删除后用原版本重试也返回 409。客户端应重新读取汇总，仍需删除时请用户再次确认。日期无效或在未来、餐次非法、版本缺失或格式错误及多余字段均返回 400。未登录或 Origin 校验失败返回 401。
+
 ### GET /api/v1/meals/recent
 
 查询某基准日期往前近 N 天（含当天）可复用的历史餐次摘要，按日期倒序、同日早/午/晚/加餐顺序排列，每餐内保留原条目顺序。
@@ -354,11 +366,11 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
 | `id` | UUID string | 照片 ID，与上传的请求编号不同 |
 | `date` | string | 业务日期 `YYYY-MM-DD` |
 | `mealType` | enum | breakfast / lunch / dinner / snack |
-| `url` / `thumbUrl` | string | WebP 主图 / 缩略图地址 |
+| `url` / `thumbUrl` | string 或 null | WebP 主图 / 缩略图地址，各自生成失败时返回 null |
 | `width` / `height` | number | 主图宽高，单位 px |
 | `position` | number | 餐内排序值，从 0 递增；删除后不重排，可能不连续或大于 5 |
 
-响应不包含凭证、对象 key、文件摘要或 `requestId`。列表只包含四个餐次的未删除照片；地址生成失败时仅隐藏该张，不使整页失败。签名地址不能长期缓存，刷新时重新获取。
+列表包含四个餐次的全部未删除照片。地址生成失败时保留照片的 ID、顺序和尺寸，已入库的上传仍可按编号核对成功。照片数量和餐次 `version` 取决于实际记录，链接失败、恢复或续签均不改变版本。客户端可重新读取餐次以获取地址。签名地址不能长期缓存。响应不包含凭证、对象 key、文件摘要或 `requestId`。
 
 #### POST /api/v1/meal-photos
 
@@ -397,14 +409,14 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 | 404 | 上传提交前用户已被删除 |
 | 409 | 编号用于其他日期/餐次/文件，或对应照片已删除 |
 | 413 | 文件超过 8 MiB，或 Content-Length 超过 8 MiB + 512 KiB multipart 开销 |
-| 502 | COS、读取地址或数据库结果无法确认；不能据此认定未保存 |
+| 502 | 对象上传失败或数据库写入结果待核对 |
 | 503 | 新上传所需 COS 配置不完整 |
 
 预期错误均为 `{ "error": "说明" }`。
 
 #### GET /api/v1/meal-photos?requestId=UUID
 
-只按当前用户和编号核对，不需要传日期、餐次或文件，不比较文件摘要。已保存且未删除返回 `200 { photo }`；尚未查到（含只有其他用户使用过该编号）返回 `200 { "photo": null }`。缺少或非法编号为 400，未登录为 401，照片已删除为 409，数据库或地址生成暂不可用为 502。
+只按当前用户和编号核对，不需要传日期、餐次或文件，不比较文件摘要。已保存且未删除返回 `200 { photo }`，地址暂不可用时对应字段为 `null`。尚未查到（含只有其他用户使用过该编号）返回 `200 { "photo": null }`。缺少或非法编号为 400，未登录为 401，照片已删除为 409，数据库暂时无法核对为 502。
 
 `null` 不代表旧请求已取消，它可能仍在执行。查询错误、超时、非 JSON 响应不能当成 `null`。
 
@@ -426,10 +438,10 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 {
   "date": "2026-10-18",
   "byMeal": [
-    { "mealType": "breakfast", "label": "早餐", "entries": [ /* MealEntry */ ], "photos": [ /* MealPhotoDto */ ] },
-    { "mealType": "lunch", "label": "午餐", "entries": [], "photos": [] },
-    { "mealType": "dinner", "label": "晚餐", "entries": [], "photos": [] },
-    { "mealType": "snack", "label": "加餐", "entries": [], "photos": [] }
+    { "mealType": "breakfast", "label": "早餐", "version": "…", "entries": [ /* MealEntry */ ], "photos": [ /* MealPhotoDto */ ] },
+    { "mealType": "lunch", "label": "午餐", "version": "…", "entries": [], "photos": [] },
+    { "mealType": "dinner", "label": "晚餐", "version": "…", "entries": [], "photos": [] },
+    { "mealType": "snack", "label": "加餐", "version": "…", "entries": [], "photos": [] }
   ],
   "totals": { "calories": 236, "protein": 49.2, "carbs": 1.2, "fat": 3.8 },
   "goals": { "calories": 2200, "protein": 140, "carbs": 230, "fat": 70 },

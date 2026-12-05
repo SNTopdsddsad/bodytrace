@@ -25,6 +25,8 @@ import {
 } from "@/lib/meal-reuse";
 import { round1, type MealType } from "@/lib/nutrition";
 import { InlineConfirmButton } from "./inline-confirm-button";
+import { ClearMealMenu } from "./clear-meal-menu";
+import { MealPhotoPreview } from "./meal-photo-preview";
 import {
   MealHistoryReuseDialog,
   MealQuickReuseCard,
@@ -37,6 +39,7 @@ import { SOFT_SPRING, TAB_SPRING, TAP_SPRING } from "./motion-provider";
 
 type MealGroup = {
   mealType: MealType;
+  version: string;
   label: string;
   entries: MealEntry[];
   photos: MealPhotoDto[];
@@ -276,7 +279,7 @@ function MealCard({
       />
 
       {/* 餐次标题栏 */}
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2.5">
           <span className={`flex size-8 shrink-0 items-center justify-center rounded-xl ${style.chip}`}>
             <MealIcon className="size-4" strokeWidth={1.8} aria-hidden />
@@ -285,7 +288,9 @@ function MealCard({
             <h3 className="text-sm font-bold">{meal.label}</h3>
             <p className="text-[11px] text-muted-foreground">
               {meal.entries.length > 0 ? `${meal.entries.length} 项食物` : "暂无食物"}
-              {meal.photos.length > 0 ? ` · ${meal.photos.length} 张餐照` : ""}
+              {meal.photos.length > 0 && <> · <button type="button" className="underline underline-offset-2"
+                onClick={() => setViewerOpen(true)} aria-label={`查看${meal.label}全部 ${meal.photos.length} 张照片`}>
+                {meal.photos.length} 张餐照</button></>}
             </p>
           </div>
         </div>
@@ -344,6 +349,9 @@ function MealCard({
             <Plus className="size-3.5" aria-hidden />
             记食物
           </motion.button>
+          <ClearMealMenu date={date} mealType={meal.mealType} label={meal.label} version={meal.version}
+            entryCount={meal.entries.length} photoCount={meal.photos.length}
+            disabled={!canRecord || uploading || failedPhotos.length > 0 || !!deletingPhotoId || !!busyEntryId || reuse.busy || !!reuse.uncertainAttempt} />
         </div>
       </div>
 
@@ -377,21 +385,8 @@ function MealCard({
                         transition={SOFT_SPRING}
                         className="group relative h-16 w-24 shrink-0 overflow-hidden rounded-xl border bg-background"
                       >
-                        <button
-                          type="button"
-                          onClick={() => setViewerOpen(true)}
-                          className="size-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                          aria-label={`查看${meal.label}第 ${idx + 1} 张照片`}
-                        >
-                          {/* eslint-disable-next-line @next/next/no-img-element */}
-                          <img
-                            src={photo.thumbUrl}
-                            alt={`${meal.label}照片 ${idx + 1}`}
-                            loading="lazy"
-                            referrerPolicy="no-referrer"
-                            className="size-full object-cover transition-transform duration-300 group-hover:scale-105"
-                          />
-                        </button>
+                        <MealPhotoPreview src={photo.thumbUrl} label={`${meal.label}第 ${idx + 1} 张照片`}
+                          onView={() => setViewerOpen(true)} className="size-full [&_img]:transition-transform [&_img]:duration-300 group-hover:[&_img]:scale-105" />
                         <div className="absolute right-1 top-1">
                           <InlineConfirmButton
                             disabled={deletingPhotoId !== null}
@@ -691,14 +686,7 @@ function MealCard({
             <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               {meal.photos.map((photo, idx) => (
                 <li key={photo.id} className="overflow-hidden rounded-xl border bg-muted/30">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={photo.url}
-                    alt={`${meal.label}第 ${idx + 1} 张照片`}
-                    loading="lazy"
-                    referrerPolicy="no-referrer"
-                    className="max-h-[55svh] w-full object-contain"
-                  />
+                  <MealPhotoPreview src={photo.url} label={`${meal.label}第 ${idx + 1} 张照片`} />
                   <div className="flex items-center justify-between gap-2 border-t bg-card px-3 py-2">
                     <span className="font-mono text-xs tabular-nums text-muted-foreground">
                       #{idx + 1} · {photo.width}×{photo.height}

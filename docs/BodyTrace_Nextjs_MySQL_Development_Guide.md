@@ -222,6 +222,7 @@ Server Actions 可用于网页特定交互；核心业务仍有稳定 HTTP API�
 | GET 与 POST /api/v1/measurements | 查询与新增指标 | `range=7/30/90/all`，JSON 请求体 `requestId` 幂等 |
 | GET、PATCH 与 DELETE /api/v1/measurements/{id} | 指标详情、修改与软删除 | 归属校验、`version` 冲突与幂等重试 |
 | PATCH 与 DELETE /api/v1/meals/{id} | 改克数或删除记录 | 删除食物时保留餐次照片 |
+| DELETE /api/v1/meals | 清空某天某餐的食物与照片 | 提交 summary.byMeal 对应版本，事务内核对并删除食物、标记照片，版本冲突返回 409 |
 | GET、POST /api/v1/meal-photos | 核对上传结果、添加照片 | POST 为 multipart `date`、`mealType`、`file` + 可选 UUID `requestId`；同编号同文件返回原照片；最多 6 张、8 MB、服务端转 WebP 去 EXIF |
 | DELETE /api/v1/meal-photos/{photoId} | 删除餐次照片 | 校验照片归属，保留删除标记 |
 | DELETE /api/v1/records | 清空本人饮食、餐次照片和身体指标 | 包含这些记录的删除标记，提交后清理餐次照片对象 |

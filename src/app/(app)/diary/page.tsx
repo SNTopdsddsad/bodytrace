@@ -45,6 +45,7 @@ export default async function DiaryPage({ searchParams }: { searchParams: Promis
               today={today}
               mealType={meal.mealType}
               label={meal.label}
+              version={meal.version}
               entries={meal.entries}
               photos={meal.photos}
               recentMeals={recentMeals}
