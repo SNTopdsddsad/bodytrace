@@ -5,7 +5,7 @@
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { userProfile } from "@/db/schema";
+import { user, userProfile } from "@/db/schema";
 import type { BodyProfile } from "@/lib/profile";
 import type { Measurement } from "@/lib/measurements";
 import { getLatestMeasurement } from "./measurements";
@@ -18,23 +18,26 @@ export const profileSchema = z.object({
   targetWeightKg: z.number().min(20).max(500).nullable(),
 });
 
-export type Profile = BodyProfile;
+export type Profile = BodyProfile & { deletionRestoredAt: string | null };
 export class ProfileWeightConflict extends Error {}
 
 /** 资料连同最新测量体重一次读出，页面可直接区分体重来源，不必再查一次。 */
 export type ProfileContext = { profile: Profile; latestWeight: Measurement | null };
 
 export async function getProfileContext(userId: string): Promise<ProfileContext | null> {
-  const [[row], latest] = await Promise.all([
+  const [[row], latest, [userRow]] = await Promise.all([
     db.select().from(userProfile).where(eq(userProfile.userId, userId)),
     getLatestMeasurement(userId, "weight"),
+    db.select({ deletionRestoredAt: user.deletionRestoredAt }).from(user).where(eq(user.id, userId)),
   ]);
-  if (!row && !latest) return null;
+  const deletionRestoredAt = userRow?.deletionRestoredAt ? userRow.deletionRestoredAt.toISOString() : null;
+  if (!row && !latest && !deletionRestoredAt) return null;
   const profile: Profile = {
     gender: row?.gender ?? null,
     heightCm: row?.heightCm ?? null,
     weightKg: latest?.value != null ? Number(latest.value) : row?.weightKg ?? null,
     targetWeightKg: row?.targetWeightKg ?? null,
+    deletionRestoredAt,
   };
   return { profile, latestWeight: latest };
 }

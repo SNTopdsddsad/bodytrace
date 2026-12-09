@@ -10,8 +10,16 @@ export async function GET() {
   if (!session) return unauthorized();
 
   const profile = await getProfile(session.user.id);
+  const resolved = profile ?? {
+    gender: null,
+    heightCm: null,
+    weightKg: null,
+    targetWeightKg: null,
+    deletionRestoredAt: null,
+  };
   return Response.json({
-    profile: profile ?? { gender: null, heightCm: null, weightKg: null, targetWeightKg: null },
+    profile: resolved,
+    deletionRestoredAt: resolved.deletionRestoredAt,
   });
 }
 
@@ -23,7 +31,18 @@ export async function PUT(request: Request) {
   if (!parsed.success) return invalidBody(parsed.error);
 
   try {
-    return Response.json({ profile: await upsertProfile(session.user.id, parsed.data) });
+    const profile = await upsertProfile(session.user.id, parsed.data);
+    const resolved = profile ?? {
+      gender: null,
+      heightCm: null,
+      weightKg: null,
+      targetWeightKg: null,
+      deletionRestoredAt: null,
+    };
+    return Response.json({
+      profile: resolved,
+      deletionRestoredAt: resolved.deletionRestoredAt,
+    });
   } catch (error) {
     if (error instanceof ProfileWeightConflict) return Response.json({ error: error.message }, { status: 409 });
     throw error;

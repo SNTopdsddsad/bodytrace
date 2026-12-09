@@ -15,7 +15,8 @@
 - [身体指标（measurements）](#身体指标measurements)
 - [力量训练（workouts）](#力量训练workouts)
 - [个人资料（profile）](#个人资料profile)
-- [数据管理（records）](#数据管理records)
+- [数据管理与账号注销（records / account）](#数据管理与账号注销records--account)
+- [合规与协议（legal）](#合规与协议legal)
 
 ## 通用约定
 
@@ -23,7 +24,7 @@
 | --- | --- |
 | Base URL | 应用部署地址，业务接口统一前缀 `/api/v1`，认证接口前缀 `/api/auth` |
 | 认证 | 所有业务接口需登录。网页走 cookie 会话；App 登录后可携带 `Authorization: Bearer <token>`（better-auth bearer 插件已启用） |
-| 业务接口 CSRF | `/api/v1` 写方法（POST/PATCH/PUT/DELETE）携带非空 `Origin` 头时，URL 的 host（主机及端口）必须与应用地址相同，否则 401；当前守卫在没有 Origin 时仍继续会话校验，不代表请求可以免登录 |
+| 业务接口 CSRF | `/api/v1` 写方法（POST/PATCH/PUT/DELETE）拒绝 `Sec-Fetch-Site: cross-site`；携带非空 `Origin` 头时，完整 `origin`（协议 + 主机 + 端口）必须与应用地址一致，否则 401；依赖浏览器 Cookie 会话（无 `Authorization: Bearer`）的写请求必须携带同源 `Origin`，原生 App 纯 Bearer 请求无需携带 `Origin` |
 | 认证接口 CSRF | `/api/auth` 使用 Better Auth 自身的可信源与 CSRF 校验，包含协议、Origin/Referer 与 Fetch Metadata 规则；来源校验失败返回 403，不能套用业务接口的 host 比较和 401 约定 |
 | 命名 | 请求与响应 JSON 均为 camelCase |
 | 成功响应 | 业务数据通常包在语义键里，如 `{ foods }`、`{ entry }`、`{ goals }`；summary、trends 和 measurements 面板按各自示例返回对象 |
@@ -598,10 +599,19 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 ### GET /api/v1/profile
 
 ```json
-{ "profile": { "gender": "male", "heightCm": 175, "weightKg": 79.5, "targetWeightKg": 70 } }
+{
+  "profile": {
+    "gender": "male",
+    "heightCm": 175,
+    "weightKg": 79.5,
+    "targetWeightKg": 70,
+    "deletionRestoredAt": null
+  },
+  "deletionRestoredAt": null
+}
 ```
 
-从未填写时返回全 `null` 字段。已有测量记录时 `weightKg` 为最新测量体重；无测量时为旧资料值。
+从未填写时返回全 `null` 字段。已有测量记录时 `weightKg` 为最新测量体重；无测量时为旧资料值。`deletionRestoredAt`（ISO-8601 UTC 字符串或 `null`，同时存在于 `profile.deletionRestoredAt` 与顶层 `deletionRestoredAt`）记录最近一次在 7 天注销冷静期内重新登录自动撤销注销的时间，供客户端弹出一次恢复提示；`PUT /api/v1/profile` 无需回传该字段。
 
 ### PUT /api/v1/profile
 
@@ -744,7 +754,7 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 软删除单条打卡记录，请求体 `{ "version": 1 }`。保留删除标记阻止旧 `requestId` 重放，并释放该动作当天可重新打卡；同 `version` 重试幂等返回 `200`，版本冲突返回 `409`。
 
-## 数据管理（records）
+## 数据管理与账号注销（records / account）
 
 ### DELETE /api/v1/records
 
@@ -754,4 +764,53 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 ```json
 { "ok": true, "cleared": { "mealEntries": 42, "measurements": 17, "mealPhotos": 8, "supplementIntakes": 35, "workoutLogs": 24 } }
+```
+
+### DELETE /api/v1/account
+
+申请注销当前账号并进入 **7 天（168 小时）冷静期**。无需请求体；网页端携带 Cookie 与同源 `Origin`，移动端携带 `Authorization: Bearer <token>`（不携带 `Origin` 同样放行）。
+
+```json
+{
+  "ok": true,
+  "graceDays": 7,
+  "deletionRequestedAt": "2026-12-09T14:00:00.000Z",
+  "effectiveAt": "2026-12-16T14:00:00.000Z"
+}
+```
+
+服务端与认证联动规则：
+
+- **立即登出与令牌吊销**：在 `bodytrace_user` 行锁事务内写入 `deletionRequestedAt = deletionRequestedAt ?? now`、清空 `deletionRestoredAt = null`，并硬删除该用户的全部 `bodytrace_session` 行，使所有设备上的 Bearer token 与 Cookie 立即返回 `401`；期间**不删除**饮食记录、餐次照片及 COS 对象、个人食物库、身体指标、补剂或力量训练历史记录。
+- **7 天内重新登录自动恢复**：在 `now - deletionRequestedAt < 7 天` 且 `deletedAt == null` 期间，用户通过原手机号验证码或原邮箱密码成功创建新会话时，自动清除 `deletionRequestedAt = null` 并写入 `deletionRestoredAt = now`，历史业务数据完整恢复。
+- **满 7 天惰性封存与号码/邮箱释放**：若 `now - deletionRequestedAt >= 7 天` 且 `deletedAt == null`，`requireSession` / `getSession` 直接拒绝访问（`401`），并在手机号发送/校验验证码、邮箱登录/注册/密码找回前先原子执行封存事务（`deletedAt = now`、将 `phoneNumber` 改写为脱敏封存标识并置 `phoneNumberVerified = false`、将 `email` 改写为 `deleted+<userId>@deleted.bodytrace.invalid`、清除 `session` 与 `account` 认证凭据、调用 `unbindUserSocialRelations` 解除关联绑定）。此后以同一手机号或邮箱再次登录时，将注册为全新的独立 `userId`，与已封存账号数据完全隔离。
+
+## 合规与协议（legal）
+
+### GET /api/v1/legal
+
+公开免登录接口（`HTTP 200`），返回最新《BodyTrace 隐私政策》与《BodyTrace 用户协议》结构化正文，与公开网页 `/privacy`、`/terms` 同源，供移动客户端云端动态覆盖本机离线回退副本。
+
+```json
+{
+  "updatedAt": "2026-12-09",
+  "operatorName": "BodyTrace（aigcwe.com）",
+  "contactEmail": "xuwudi404@outlook.com",
+  "privacy": {
+    "title": "BodyTrace 隐私政策",
+    "effectiveDate": "2026-12-09",
+    "updatedAt": "2026-12-09",
+    "sections": [
+      { "heading": "一、引言与适用范围", "paragraphs": ["..."] }
+    ]
+  },
+  "terms": {
+    "title": "BodyTrace 用户协议",
+    "effectiveDate": "2026-12-09",
+    "updatedAt": "2026-12-09",
+    "sections": [
+      { "heading": "一、协议确认与服务说明", "paragraphs": ["..."] }
+    ]
+  }
+}
 ```

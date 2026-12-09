@@ -33,17 +33,24 @@ import {
  * better-auth 要求的四张认证表。
  * 字段名与 better-auth 默认 schema 对齐，适配器无需额外映射。
  */
-export const user = mysqlTable("bodytrace_user", {
-  id: varchar("id", { length: 255 }).primaryKey().notNull(),
-  name: varchar("name", { length: 255 }).notNull(),
-  email: varchar("email", { length: 255 }).notNull().unique(),
-  emailVerified: boolean("email_verified").notNull().default(false),
-  phoneNumber: varchar("phone_number", { length: 16 }).unique(),
-  phoneNumberVerified: boolean("phone_number_verified").notNull().default(false),
-  image: text("image"),
-  createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
-  updatedAt: datetime("updated_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
-});
+export const user = mysqlTable(
+  "bodytrace_user",
+  {
+    id: varchar("id", { length: 255 }).primaryKey().notNull(),
+    name: varchar("name", { length: 255 }).notNull(),
+    email: varchar("email", { length: 255 }).notNull().unique(),
+    emailVerified: boolean("email_verified").notNull().default(false),
+    phoneNumber: varchar("phone_number", { length: 64 }).unique(),
+    phoneNumberVerified: boolean("phone_number_verified").notNull().default(false),
+    image: text("image"),
+    deletionRequestedAt: datetime("deletion_requested_at", { mode: "date", fsp: 3 }),
+    deletedAt: datetime("deleted_at", { mode: "date", fsp: 3 }),
+    deletionRestoredAt: datetime("deletion_restored_at", { mode: "date", fsp: 3 }),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+    updatedAt: datetime("updated_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [index("user_deletion_lifecycle_idx").on(t.deletedAt, t.deletionRequestedAt)],
+);
 
 export const session = mysqlTable("bodytrace_session", {
   id: varchar("id", { length: 255 }).primaryKey().notNull(),
@@ -76,14 +83,18 @@ export const account = mysqlTable("bodytrace_account", {
   updatedAt: datetime("updated_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
 });
 
-export const verification = mysqlTable("bodytrace_verification", {
-  id: varchar("id", { length: 255 }).primaryKey().notNull(),
-  identifier: varchar("identifier", { length: 255 }).notNull(),
-  value: text("value").notNull(),
-  expiresAt: datetime("expires_at", { mode: "date", fsp: 3 }).notNull(),
-  createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
-  updatedAt: datetime("updated_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
-});
+export const verification = mysqlTable(
+  "bodytrace_verification",
+  {
+    id: varchar("id", { length: 255 }).primaryKey().notNull(),
+    identifier: varchar("identifier", { length: 255 }).notNull(),
+    value: text("value").notNull(),
+    expiresAt: datetime("expires_at", { mode: "date", fsp: 3 }).notNull(),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+    updatedAt: datetime("updated_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [index("verification_identifier_idx").on(t.identifier)],
+);
 
 /* ---------------- 业务表 ---------------- */
 

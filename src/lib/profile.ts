@@ -9,6 +9,7 @@ export type BodyProfile = {
   heightCm: number | null;
   weightKg: number | null;
   targetWeightKg: number | null;
+  deletionRestoredAt?: string | null;
 };
 
 export const GENDER_LABELS: Record<Gender, string> = {

@@ -1,0 +1,459 @@
+/**
+ * 账号注销（7 天冷静期）、期满惰性封存/释放手机号与邮箱、冷静期内登录自动恢复服务。
+ *
+ * 设计要点：
+ * 1. DELETE /api/v1/account 在用户行锁事务内记录 deletionRequestedAt、清空 deletionRestoredAt，
+ *    清理未消费的密码重置令牌并立即删除该用户全部 session 行，所有旧 Bearer token / cookie 立刻返回 401；
+ *    不物理删除饮食、餐照/COS、食物库、身体指标、补剂或力量训练历史记录。
+ * 2. 7 天内重新登录：创建新会话前自动清除 deletionRequestedAt 并写入 deletionRestoredAt，
+ *    通过 GET /api/v1/profile 返回给客户端提示“已自动撤销注销申请”。
+ *    任何携带非空 deletionRequestedAt 的并发残留会话均被 isSessionUserActive 拒绝并清理，
+ *    杜绝“带注销倒计时继续读写数据”的竞态窗口。
+ * 3. 满 7 天未登录：在手机号发送/校验验证码、邮箱登录/注册/密码找回与重置、受保护认证路由、
+ *    过期会话守卫或维护脚本中，原子封存旧账号（deletedAt = now，释放手机号与邮箱，
+ *    清理 session/account 凭据，解除社交关联），此后同手机号或邮箱再次登录将注册为全新独立 user.id。
+ */
+import { and, eq, isNotNull, isNull, like, lte, or } from "drizzle-orm";
+import { db } from "@/db";
+import { account, session, user, verification } from "@/db/schema";
+import {
+  ACCOUNT_DELETION_GRACE_DAYS,
+  ACCOUNT_DELETION_GRACE_MS,
+  buildArchivedEmail,
+  buildArchivedPhoneNumber,
+  computeAccountDeletionEffectiveAt,
+  isAccountDeletionExpired,
+} from "@/lib/account-deletion";
+import { normalizeMainlandPhoneNumber } from "@/lib/phone-number";
+
+export {
+  ACCOUNT_DELETION_GRACE_DAYS,
+  ACCOUNT_DELETION_GRACE_MS,
+  buildArchivedEmail,
+  buildArchivedPhoneNumber,
+  computeAccountDeletionEffectiveAt,
+  isAccountDeletionExpired,
+};
+
+export type AccountDeletionResponse = {
+  ok: true;
+  graceDays: number;
+  deletionRequestedAt: string;
+  effectiveAt: string;
+};
+
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+type LockedUserForLifecycle = {
+  id: string;
+  phoneNumber: string | null;
+  email: string;
+  deletionRequestedAt: Date | null;
+  deletedAt: Date | null;
+};
+
+/**
+ * 账号正式封存时解除社交搭子、桌面组件或共享绑定关系的统一钩子。
+ * 当前阶段无独立社交绑定表，保留事务上下文与 userId 以便后续搭子/小组件表直接接入。
+ */
+export async function unbindUserSocialRelations(
+  _tx: DbTransaction,
+  _userId: string,
+): Promise<void> {
+  void _tx;
+  void _userId;
+}
+
+export type SocialRelationsUnbinder = (tx: DbTransaction, userId: string) => Promise<void>;
+
+async function archiveLockedUserInTx(
+  tx: DbTransaction,
+  row: LockedUserForLifecycle,
+  now: Date,
+  unbindSocial: SocialRelationsUnbinder = unbindUserSocialRelations,
+): Promise<boolean> {
+  if (row.deletedAt !== null || !isAccountDeletionExpired(row.deletionRequestedAt, now)) {
+    return false;
+  }
+  const archivedPhone = row.phoneNumber
+    ? buildArchivedPhoneNumber(row.phoneNumber, row.id, now)
+    : null;
+  const archivedEmail = buildArchivedEmail(row.id);
+
+  await tx
+    .update(user)
+    .set({
+      deletedAt: now,
+      phoneNumber: archivedPhone,
+      phoneNumberVerified: false,
+      email: archivedEmail,
+      emailVerified: false,
+      updatedAt: now,
+    })
+    .where(eq(user.id, row.id));
+
+  await tx.delete(session).where(eq(session.userId, row.id));
+  await tx.delete(account).where(eq(account.userId, row.id));
+  // identifier 上建有 verification_identifier_idx，前缀范围扫描不会锁住 sms-login:* 验证码行。
+  await tx
+    .delete(verification)
+    .where(and(like(verification.identifier, "reset-password:%"), eq(verification.value, row.id)));
+
+  await unbindSocial(tx, row.id);
+  return true;
+}
+
+/**
+ * 提交账号注销申请（7 天冷静期）。
+ * 若用户不存在、已正式封存或冷静期已届满（顺带完成封存），返回 null 由路由层响应 401。
+ */
+export async function requestAccountDeletion(
+  userId: string,
+  now: Date = new Date(),
+  unbindSocial: SocialRelationsUnbinder = unbindUserSocialRelations,
+): Promise<AccountDeletionResponse | null> {
+  return db.transaction(async (tx) => {
+    const [row] = await tx
+      .select({
+        id: user.id,
+        phoneNumber: user.phoneNumber,
+        email: user.email,
+        deletionRequestedAt: user.deletionRequestedAt,
+        deletedAt: user.deletedAt,
+      })
+      .from(user)
+      .where(eq(user.id, userId))
+      .for("update");
+
+    if (!row || row.deletedAt !== null) {
+      return null;
+    }
+    if (isAccountDeletionExpired(row.deletionRequestedAt, now)) {
+      await archiveLockedUserInTx(tx, row, now, unbindSocial);
+      return null;
+    }
+
+    const deletionRequestedAt = row.deletionRequestedAt ?? now;
+    await tx
+      .update(user)
+      .set({
+        deletionRequestedAt,
+        deletionRestoredAt: null,
+        updatedAt: now,
+      })
+      .where(eq(user.id, userId));
+
+    await tx.delete(session).where(eq(session.userId, userId));
+    await tx
+      .delete(verification)
+      .where(and(like(verification.identifier, "reset-password:%"), eq(verification.value, userId)));
+
+    const effectiveAt = computeAccountDeletionEffectiveAt(deletionRequestedAt);
+    return {
+      ok: true,
+      graceDays: ACCOUNT_DELETION_GRACE_DAYS,
+      deletionRequestedAt: deletionRequestedAt.toISOString(),
+      effectiveAt: effectiveAt.toISOString(),
+    };
+  });
+}
+
+/** 按主键惰性封存冷静期已届满的账号。 */
+export async function archiveExpiredAccountById(
+  userId: string,
+  now: Date = new Date(),
+  unbindSocial: SocialRelationsUnbinder = unbindUserSocialRelations,
+): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const [locked] = await tx
+      .select({
+        id: user.id,
+        phoneNumber: user.phoneNumber,
+        email: user.email,
+        deletionRequestedAt: user.deletionRequestedAt,
+        deletedAt: user.deletedAt,
+      })
+      .from(user)
+      .where(eq(user.id, userId))
+      .for("update");
+
+    if (!locked) return false;
+    return archiveLockedUserInTx(tx, locked, now, unbindSocial);
+  });
+}
+
+/**
+ * 手机号发送/校验验证码前调用：若该手机号关联的旧账号已满 7 天冷静期，
+ * 先原子封存并释放 phone_number，以便 Better Auth 后续按全新手机号注册新账号。
+ */
+export async function archiveExpiredAccountByPhone(
+  phoneNumber: string,
+  now: Date = new Date(),
+  unbindSocial: SocialRelationsUnbinder = unbindUserSocialRelations,
+): Promise<boolean> {
+  const normalized = normalizeMainlandPhoneNumber(phoneNumber);
+  if (!normalized) return false;
+
+  const [candidate] = await db
+    .select({
+      id: user.id,
+      deletionRequestedAt: user.deletionRequestedAt,
+      deletedAt: user.deletedAt,
+    })
+    .from(user)
+    .where(eq(user.phoneNumber, normalized));
+
+  if (!candidate || candidate.deletedAt !== null || !isAccountDeletionExpired(candidate.deletionRequestedAt, now)) {
+    return false;
+  }
+  return archiveExpiredAccountById(candidate.id, now, unbindSocial);
+}
+
+/**
+ * 邮箱登录/注册/密码找回前调用：若该邮箱关联的旧账号已满 7 天冷静期，
+ * 先原子封存并释放 email 及认证凭据。
+ */
+export async function archiveExpiredAccountByEmail(
+  rawEmail: string,
+  now: Date = new Date(),
+  unbindSocial: SocialRelationsUnbinder = unbindUserSocialRelations,
+): Promise<boolean> {
+  const trimmed = rawEmail.trim();
+  if (!trimmed) return false;
+  const lowered = trimmed.toLowerCase();
+
+  const candidates = await db
+    .select({
+      id: user.id,
+      deletionRequestedAt: user.deletionRequestedAt,
+      deletedAt: user.deletedAt,
+    })
+    .from(user)
+    .where(trimmed === lowered ? eq(user.email, trimmed) : or(eq(user.email, trimmed), eq(user.email, lowered)));
+
+  let archivedAny = false;
+  for (const candidate of candidates) {
+    if (candidate.deletedAt === null && isAccountDeletionExpired(candidate.deletionRequestedAt, now)) {
+      if (await archiveExpiredAccountById(candidate.id, now, unbindSocial)) {
+        archivedAny = true;
+      }
+    }
+  }
+  return archivedAny;
+}
+
+/**
+ * 密码重置令牌校验/提交前调用：若令牌关联的账号已满 7 天冷静期或已封存，
+ * 先完成封存并清理重置令牌，阻止对已过期注销账号改写密码。
+ */
+export async function archiveExpiredAccountByResetToken(
+  rawToken: string,
+  now: Date = new Date(),
+  unbindSocial: SocialRelationsUnbinder = unbindUserSocialRelations,
+): Promise<boolean> {
+  const token = rawToken.trim();
+  if (!token || token.length > 256) return false;
+  const identifier = `reset-password:${token}`;
+
+  const [record] = await db
+    .select({ id: verification.id, userId: verification.value })
+    .from(verification)
+    .where(eq(verification.identifier, identifier));
+
+  if (!record?.userId) return false;
+
+  const [target] = await db
+    .select({
+      id: user.id,
+      deletionRequestedAt: user.deletionRequestedAt,
+      deletedAt: user.deletedAt,
+    })
+    .from(user)
+    .where(eq(user.id, record.userId));
+
+  if (!target || target.deletedAt !== null) {
+    await db.delete(verification).where(eq(verification.id, record.id));
+    return false;
+  }
+  if (isAccountDeletionExpired(target.deletionRequestedAt, now)) {
+    return archiveExpiredAccountById(target.id, now, unbindSocial);
+  }
+  return false;
+}
+
+/**
+ * 批量封存所有已过 7 天冷静期但尚未封存的账号（供维护/清理脚本调用）。
+ */
+export async function archiveAllExpiredAccounts(
+  now: Date = new Date(),
+  unbindSocial: SocialRelationsUnbinder = unbindUserSocialRelations,
+): Promise<number> {
+  const cutoff = new Date(now.getTime() - ACCOUNT_DELETION_GRACE_MS);
+  const expiredRows = await db
+    .select({ id: user.id })
+    .from(user)
+    .where(and(isNull(user.deletedAt), isNotNull(user.deletionRequestedAt), lte(user.deletionRequestedAt, cutoff)));
+
+  let count = 0;
+  for (const row of expiredRows) {
+    if (await archiveExpiredAccountById(row.id, now, unbindSocial)) {
+      count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * 登录创建新会话前的状态核对与自动恢复：
+ * - 若账号不存在或已正式封存（deletedAt != null）-> 拒绝创建会话（返回 false）；
+ * - 若冷静期已届满 -> 立即完成封存并拒绝本次旧账号会话（返回 false）；
+ * - 若处于 7 天冷静期内 -> 自动清除 deletionRequestedAt 并记录 deletionRestoredAt = now（返回 true）。
+ */
+export async function handleUserLoginSessionCreation(
+  userId: string,
+  now: Date = new Date(),
+  unbindSocial: SocialRelationsUnbinder = unbindUserSocialRelations,
+): Promise<boolean> {
+  const [quick] = await db
+    .select({
+      id: user.id,
+      deletionRequestedAt: user.deletionRequestedAt,
+      deletedAt: user.deletedAt,
+    })
+    .from(user)
+    .where(eq(user.id, userId));
+
+  if (!quick || quick.deletedAt !== null) return false;
+  if (quick.deletionRequestedAt === null) return true;
+
+  return db.transaction(async (tx) => {
+    const [locked] = await tx
+      .select({
+        id: user.id,
+        phoneNumber: user.phoneNumber,
+        email: user.email,
+        deletionRequestedAt: user.deletionRequestedAt,
+        deletedAt: user.deletedAt,
+      })
+      .from(user)
+      .where(eq(user.id, userId))
+      .for("update");
+
+    if (!locked || locked.deletedAt !== null) return false;
+    if (locked.deletionRequestedAt === null) return true;
+
+    if (isAccountDeletionExpired(locked.deletionRequestedAt, now)) {
+      await archiveLockedUserInTx(tx, locked, now, unbindSocial);
+      return false;
+    }
+
+    await tx
+      .update(user)
+      .set({
+        deletionRequestedAt: null,
+        deletionRestoredAt: now,
+        updatedAt: now,
+      })
+      .where(eq(user.id, userId));
+
+    return true;
+  });
+}
+
+/**
+ * 会话守卫辅助检查：
+ * - 拒绝已封存（deletedAt != null）账号；
+ * - 拒绝任何处于注销状态（deletionRequestedAt != null）的存活会话：
+ *   若已满 7 天则顺带惰性封存，若未满 7 天（如并发登录与注销竞态残留会话）则清理残留 session 行并返回 false，
+ *   确保只有经过重新登录恢复事务（清空 deletionRequestedAt）后的新会话才可访问业务或认证受保护路由。
+ */
+export async function isSessionUserActive(
+  userId: string,
+  now: Date = new Date(),
+  unbindSocial: SocialRelationsUnbinder = unbindUserSocialRelations,
+): Promise<boolean> {
+  const [row] = await db
+    .select({
+      id: user.id,
+      deletionRequestedAt: user.deletionRequestedAt,
+      deletedAt: user.deletedAt,
+    })
+    .from(user)
+    .where(eq(user.id, userId));
+
+  if (!row) return false;
+  if (row.deletedAt !== null) {
+    await db.delete(session).where(eq(session.userId, userId));
+    return false;
+  }
+  if (row.deletionRequestedAt !== null) {
+    if (isAccountDeletionExpired(row.deletionRequestedAt, now)) {
+      await archiveExpiredAccountById(userId, now, unbindSocial);
+    } else {
+      await db.delete(session).where(eq(session.userId, userId));
+    }
+    return false;
+  }
+  return true;
+}
+
+function tryDecodeUriComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/** 从 Authorization: Bearer 或 Better Auth Cookie 中提取底层未签名 session.token。 */
+export function extractRawSessionTokensFromHeaders(headers: Headers | null | undefined): string[] {
+  if (!headers) return [];
+  const tokens = new Set<string>();
+
+  const authHeader = headers.get("authorization");
+  if (authHeader && /^bearer\s+/i.test(authHeader.trim())) {
+    const rawBearer = tryDecodeUriComponent(authHeader.trim().slice(7).trim());
+    const unsigned = rawBearer.split(".")[0]?.trim();
+    if (unsigned) tokens.add(unsigned);
+  }
+
+  const cookieHeader = headers.get("cookie");
+  if (cookieHeader) {
+    for (const part of cookieHeader.split(";")) {
+      const eqIdx = part.indexOf("=");
+      if (eqIdx <= 0) continue;
+      const name = part.slice(0, eqIdx).trim();
+      if (!name.endsWith("better-auth.session_token")) continue;
+      const value = tryDecodeUriComponent(part.slice(eqIdx + 1).trim());
+      const unsigned = value.split(".")[0]?.trim();
+      if (unsigned) tokens.add(unsigned);
+    }
+  }
+
+  return [...tokens];
+}
+
+/**
+ * 校验请求头关联的会话用户是否仍处于正常活跃状态；
+ * 若关联用户处于注销冷静期、冷静期届满或已封存，立即执行封存/清理并返回 false。
+ */
+export async function purgeInactiveSessionsForHeaders(
+  headers: Headers | null | undefined,
+  now: Date = new Date(),
+  unbindSocial: SocialRelationsUnbinder = unbindUserSocialRelations,
+): Promise<boolean> {
+  const tokens = extractRawSessionTokensFromHeaders(headers);
+  if (tokens.length === 0) return true;
+
+  let allActive = true;
+  for (const token of tokens) {
+    const [sess] = await db
+      .select({ userId: session.userId })
+      .from(session)
+      .where(eq(session.token, token));
+    if (sess && !(await isSessionUserActive(sess.userId, now, unbindSocial))) {
+      allActive = false;
+    }
+  }
+  return allActive;
+}

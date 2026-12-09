@@ -30,6 +30,8 @@
     "test:test-isolation": "node --test scripts/local-test-app.test.mjs",
     "test:phone-auth": "node --test scripts/phone-number.test.mjs scripts/aliyun-sms.test.mjs scripts/sms-config.test.mjs scripts/sms-rate-limit.test.mjs scripts/login-form.test.mjs",
     "test:phone-auth-integration": "node scripts/phone-auth-integration-test.mjs",
+    "test:compliance": "node --test scripts/account-compliance.test.mjs",
+    "test:account-integration": "node scripts/account-compliance-integration-test.mjs",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:push": "drizzle-kit push",

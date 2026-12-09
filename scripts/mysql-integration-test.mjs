@@ -191,11 +191,12 @@ try {
   check("最近食物排除已删食物，并从更早记录补足 12 种", true);
 
   const profile = { gender: null, heightCm: 175.5, weightKg: 80.4, targetWeightKg: null };
+  const expectedProfile = { ...profile, deletionRestoredAt: null };
   await api(a, "/api/v1/profile", "PUT", { ...profile, weightKg: 81 });
   await api(a, "/api/v1/profile", "PUT", profile);
-  check("资料 upsert 保留小数和空值", JSON.stringify((await api(a, "/api/v1/profile")).json.profile) === JSON.stringify(profile));
+  check("资料 upsert 保留小数和空值", JSON.stringify((await api(a, "/api/v1/profile")).json.profile) === JSON.stringify(expectedProfile));
   assert.equal((await api(a, "/api/v1/profile", "PUT", { heightCm: 180 })).status, 400);
-  assert.deepEqual((await api(a, "/api/v1/profile")).json.profile, profile);
+  assert.deepEqual((await api(a, "/api/v1/profile")).json.profile, expectedProfile);
   check("资料 PUT 缺少必填字段时拒绝请求并保留旧资料", true);
   const goals = { calories: 2200, protein: 140, carbs: 230, fat: 70 };
   await api(a, "/api/v1/goals", "PUT", { ...goals, calories: 2000 });

@@ -127,6 +127,13 @@
       "when": 1796783893550,
       "tag": "0017_workout_bodyweight_zero",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "5",
+      "when": 1796827599598,
+      "tag": "0018_account_deletion_grace",
+      "breakpoints": true
     }
   ]
 }

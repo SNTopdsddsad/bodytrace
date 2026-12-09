@@ -229,6 +229,7 @@ const Profile = registry.register(
     heightCm: z.number().nullable(),
     weightKg: z.number().nullable().describe("有测量时为最新测量体重"),
     targetWeightKg: z.number().nullable(),
+    deletionRestoredAt: dateTime.nullable().describe("7 天注销冷静期内重新登录自动恢复账号的最近时间戳"),
   }),
 );
 
@@ -1097,11 +1098,16 @@ registry.registerPath({
   operationId: "getProfile",
   tags: ["个人资料"],
   summary: "查询个人资料",
-  description: "null 表示未填写。已有测量记录时 weightKg 为最新测量体重，无测量时为旧资料值。",
+  description:
+    "null 表示未填写。已有测量记录时 weightKg 为最新测量体重，无测量时为旧资料值；deletionRestoredAt 表示最近一次在 7 天注销冷静期内重新登录自动恢复账号的时间戳（未发生恢复为 null）。",
   responses: {
     "200": {
       description: "个人资料",
-      content: { "application/json": { schema: z.object({ profile: Profile }) } },
+      content: {
+        "application/json": {
+          schema: z.object({ profile: Profile, deletionRestoredAt: dateTime.nullable() }),
+        },
+      },
     },
     "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
   },
@@ -1114,12 +1120,16 @@ registry.registerPath({
   tags: ["个人资料"],
   summary: "保存个人资料",
   description:
-    "不是 PATCH 语义：gender/heightCm/targetWeightKg 必须同时提交（未填写的传 null，传 null 会清空旧值）。只有 weightKg 可省略（保留旧值）。已有测量体重时，提交不同的 weightKg 返回 409（体重应通过身体指标接口修改）。",
+    "不是 PATCH 语义：gender/heightCm/targetWeightKg 必须同时提交（未填写的传 null，传 null 会清空旧值）。只有 weightKg 可省略（保留旧值）；无需且不应提交 deletionRestoredAt。已有测量体重时，提交不同的 weightKg 返回 409（体重应通过身体指标接口修改）。",
   request: { body: { required: true, content: { "application/json": { schema: profileSchema } } } },
   responses: {
     "200": {
       description: "保存成功（读取语义同 GET）",
-      content: { "application/json": { schema: z.object({ profile: Profile }) } },
+      content: {
+        "application/json": {
+          schema: z.object({ profile: Profile, deletionRestoredAt: dateTime.nullable() }),
+        },
+      },
     },
     "400": { description: "参数校验失败", content: { "application/json": { schema: ApiError } } },
     "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
@@ -1623,7 +1633,25 @@ registry.registerPath({
   },
 });
 
-/* ───────────────────────────── 数据管理 ───────────────────────────── */
+/* ───────────────────────────── 数据管理与合规 ───────────────────────────── */
+
+const LegalSection = registry.register(
+  "LegalSection",
+  z.object({
+    heading: z.string(),
+    paragraphs: z.array(z.string()),
+  }),
+);
+
+const LegalDocument = registry.register(
+  "LegalDocument",
+  z.object({
+    title: z.string(),
+    effectiveDate: z.string(),
+    updatedAt: z.string(),
+    sections: z.array(LegalSection),
+  }),
+);
 
 registry.registerPath({
   method: "delete",
@@ -1652,6 +1680,59 @@ registry.registerPath({
       },
     },
     "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/v1/account",
+  operationId: "requestAccountDeletion",
+  tags: ["数据管理"],
+  summary: "申请注销当前账号（7 天冷静期）",
+  description:
+    "支持网页 Cookie（需可信 Origin）与移动 App Authorization: Bearer <token>（无需 Origin）。在用户行锁事务内记录 deletionRequestedAt、清除 deletionRestoredAt，并立即删除该用户全部 session 会话，所有旧令牌立刻失效返回 401；不删除饮食记录、餐次照片/COS 对象、食物库、身体指标、补剂或力量训练历史数据。7 天内使用原手机号或邮箱重新登录将自动撤销注销并记录 deletionRestoredAt；满 7 天未登录将正式封存旧账号、释放原手机号与邮箱，后续再用同号码登录将创建全新独立账号。",
+  responses: {
+    "200": {
+      description: "已受理注销申请并进入 7 天冷静期",
+      content: {
+        "application/json": {
+          schema: z.object({
+            ok: z.literal(true),
+            graceDays: z.literal(7),
+            deletionRequestedAt: dateTime,
+            effectiveAt: dateTime,
+          }),
+        },
+      },
+    },
+    "401": { description: "未登录、令牌已作废或 Origin 校验失败", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/v1/legal",
+  operationId: "getLegalDocuments",
+  tags: ["合规与协议"],
+  summary: "获取最新《隐私政策》与《用户协议》（公开免登录）",
+  description:
+    "公开免登录接口，供移动客户端云端动态同步协议正文（离线回退内置副本）及外部核验；内容与 /privacy、/terms 网页同源。",
+  security: [],
+  responses: {
+    "200": {
+      description: "隐私政策与用户协议结构化正文",
+      content: {
+        "application/json": {
+          schema: z.object({
+            updatedAt: z.string(),
+            operatorName: z.string(),
+            contactEmail: z.string(),
+            privacy: LegalDocument,
+            terms: LegalDocument,
+          }),
+        },
+      },
+    },
   },
 });
 
@@ -1712,8 +1793,9 @@ const doc = generator.generateDocument({
     { name: "身体指标", description: "体重 kg / 体脂率 % / 血压 mmHg；乐观并发（version）与 requestId 幂等" },
     { name: "补剂记录", description: "个人补剂库（多时段/按星期/按需）与每日服用快照记录，支持批量全服与 requestId 幂等" },
     { name: "力量训练", description: "个人力量训练动作清单、按日期逐组打卡记录、单次总容量/新高对比、自然周复盘与单动作走势" },
-    { name: "个人资料", description: "性别 / 身高 / 体重 / 目标体重，null 表示未填写" },
-    { name: "数据管理", description: "一键清空本人全部业务记录" },
+    { name: "个人资料", description: "性别 / 身高 / 体重 / 目标体重，null 表示未填写；含冷静期恢复时间戳" },
+    { name: "数据管理", description: "一键清空本人全部业务记录与 7 天冷静期账号注销" },
+    { name: "合规与协议", description: "公开免登录的《隐私政策》与《用户协议》结构化内容接口" },
   ],
   security: [{ cookieAuth: [] }, { bearerAuth: [] }],
   externalDocs: {

@@ -3,6 +3,7 @@ import { and, eq, gt } from "drizzle-orm";
 import { db } from "@/db";
 import { verification } from "@/db/schema";
 import { ResetPasswordForm } from "@/components/app/reset-password-form";
+import { archiveExpiredAccountByResetToken } from "@/services/account";
 
 export const metadata: Metadata = {
   title: "重置密码 · BodyTrace",
@@ -19,6 +20,7 @@ export default async function ResetPasswordPage({
   let token: string | null = null;
 
   if (!params.error && typeof params.token === "string" && params.token.length > 0 && params.token.length <= 256) {
+    await archiveExpiredAccountByResetToken(params.token);
     const [record] = await db
       .select({ id: verification.id })
       .from(verification)

@@ -55,6 +55,8 @@ test("OpenAPI 保留字段必填与可选语义，无请求体的操作仍无需
     if (operations.get) assert.equal(operations.get.requestBody, undefined);
   }
   assert.equal(document.paths["/api/v1/records"].delete.requestBody, undefined);
+  assert.equal(document.paths["/api/v1/account"].delete.requestBody, undefined);
+  assert.deepEqual(document.paths["/api/v1/legal"].get.security, []);
 });
 
 test("移动客户端契约保留号码约束、密码重置响应和可空字段", () => {
@@ -73,5 +75,14 @@ test("移动客户端契约保留号码约束、密码重置响应和可空字�
   assert.deepEqual(
     new Set(mealCopySchema.required),
     new Set(["date", "mealType", "requestId", "sourceDate", "sourceMealType"]),
+  );
+  assert.ok(document.components.schemas.Profile.properties.deletionRestoredAt.type.includes("null"));
+  assert.deepEqual(
+    new Set(responseSchema("/api/v1/account", "delete").required),
+    new Set(["ok", "graceDays", "deletionRequestedAt", "effectiveAt"]),
+  );
+  assert.deepEqual(
+    new Set(responseSchema("/api/v1/legal", "get").required),
+    new Set(["updatedAt", "operatorName", "contactEmail", "privacy", "terms"]),
   );
 });

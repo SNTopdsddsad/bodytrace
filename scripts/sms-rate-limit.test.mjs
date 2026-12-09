@@ -4,10 +4,18 @@ import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import ts from "typescript";
 
-const source = stripTypeScriptTypes(readFileSync(new URL("../src/services/sms-rate-limit.ts", import.meta.url), "utf8"), {
-  mode: "transform",
-}).replace(/^import .+;\r?$/gm, "").replace(/^export /gm, "");
+const rawSource = readFileSync(new URL("../src/services/sms-rate-limit.ts", import.meta.url), "utf8");
+let transpiled;
+try {
+  transpiled = stripTypeScriptTypes(rawSource, { mode: "transform" });
+} catch {
+  transpiled = ts.transpileModule(rawSource, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+}
+const source = transpiled.replace(/^import .+;\r?$/gm, "").replace(/^export /gm, "");
 const phone = "+8613800138000";
 
 /** 运行真实服务函数，仅替换数据库 I/O；虚拟时钟避免靠等待时间造成测试抖动。 */

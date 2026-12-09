@@ -27,6 +27,49 @@ import { normalizeMainlandPhoneNumber } from "@/lib/phone-number";
 import { getSmsCodeSettings } from "@/lib/sms-config";
 import { reserveSmsQuota, SmsRateLimitError } from "@/services/sms-rate-limit";
 import { consumeSmsVerification, saveSmsVerification } from "@/services/sms-verification";
+import {
+  archiveExpiredAccountByEmail,
+  archiveExpiredAccountByPhone,
+  archiveExpiredAccountByResetToken,
+  handleUserLoginSessionCreation,
+  isSessionUserActive,
+  purgeInactiveSessionsForHeaders,
+} from "@/services/account";
+
+export { isSessionUserActive };
+
+const requestTimestampByContext = new WeakMap<object, Date>();
+
+function extractResetPasswordToken(ctx: {
+  path: string;
+  body?: unknown;
+  params?: unknown;
+  query?: unknown;
+}): string | null {
+  if (ctx.body && typeof ctx.body === "object" && "token" in ctx.body) {
+    const bodyToken = (ctx.body as { token?: unknown }).token;
+    if (typeof bodyToken === "string" && bodyToken.trim()) return bodyToken.trim();
+  }
+  if (ctx.params && typeof ctx.params === "object" && "token" in ctx.params) {
+    const paramToken = (ctx.params as { token?: unknown }).token;
+    if (typeof paramToken === "string" && paramToken.trim()) return paramToken.trim();
+  }
+  if (ctx.query && typeof ctx.query === "object" && "token" in ctx.query) {
+    const queryToken = (ctx.query as { token?: unknown }).token;
+    if (typeof queryToken === "string" && queryToken.trim()) return queryToken.trim();
+  }
+  if (ctx.path.startsWith("/reset-password/")) {
+    const suffix = ctx.path.slice("/reset-password/".length).trim();
+    if (suffix) {
+      try {
+        return decodeURIComponent(suffix);
+      } catch {
+        return suffix;
+      }
+    }
+  }
+  return null;
+}
 
 // 只有受控生产代理覆盖的 IP 头才可信；开发模式不读取客户端传来的转发头。
 const trustedIpHeader = process.env.NODE_ENV === "production"
@@ -82,13 +125,49 @@ export const auth = betterAuth({
     "/sign-in/phone-number",
     "/phone-number/request-password-reset",
     "/phone-number/reset-password",
+    "/change-email",
+    "/delete-user",
+    "/sign-in/social",
   ],
   hooks: {
     before: createAuthMiddleware(async ctx => {
+      const requestNow = new Date();
+      if (ctx.context && typeof ctx.context === "object") {
+        requestTimestampByContext.set(ctx.context, requestNow);
+      }
+
+      if (ctx.path === "/reset-password" || ctx.path.startsWith("/reset-password/")) {
+        const resetToken = extractResetPasswordToken(ctx);
+        if (resetToken) {
+          await archiveExpiredAccountByResetToken(resetToken, requestNow);
+        }
+        return;
+      }
+
+      const isPublicCredentialEntry = [
+        "/sign-in/email",
+        "/sign-up/email",
+        "/request-password-reset",
+        "/phone-number/send-otp",
+        "/phone-number/verify",
+      ].includes(ctx.path);
+
+      if (!isPublicCredentialEntry) {
+        const sessionActive = await purgeInactiveSessionsForHeaders(ctx.headers, requestNow);
+        if (!sessionActive && ctx.path !== "/get-session" && ctx.path !== "/sign-out") {
+          throw new APIError("UNAUTHORIZED", { code: "UNAUTHORIZED", message: "未登录" });
+        }
+      }
+
       // 邮箱入口只沿用既有字段，不允许通过注册或资料更新抢占手机号。
       if (["/sign-up/email", "/update-user"].includes(ctx.path)
         && ctx.body && ("phoneNumber" in ctx.body || "phoneNumberVerified" in ctx.body)) {
         throw new APIError("BAD_REQUEST", { code: "PHONE_UPDATE_DISABLED", message: "暂不支持绑定或修改手机号。" });
+      }
+      if (["/sign-in/email", "/sign-up/email", "/request-password-reset"].includes(ctx.path)
+        && ctx.body && typeof ctx.body === "object" && "email" in ctx.body
+        && typeof (ctx.body as { email?: unknown }).email === "string") {
+        await archiveExpiredAccountByEmail((ctx.body as { email: string }).email, requestNow);
       }
       if (!["/phone-number/send-otp", "/phone-number/verify"].includes(ctx.path)) return;
       const parsed = (ctx.path === "/phone-number/send-otp" ? sendSmsInput : verifySmsInput).safeParse(ctx.body);
@@ -98,6 +177,7 @@ export const auth = betterAuth({
       if (!isSmsConfigured()) {
         throw new APIError("SERVICE_UNAVAILABLE", { code: "SMS_UNAVAILABLE", message: "短信登录暂未开放，请稍后再试；原邮箱账号可使用邮箱登录。" });
       }
+      await archiveExpiredAccountByPhone(parsed.data.phoneNumber, requestNow);
       if (ctx.path === "/phone-number/send-otp") {
         try {
           await reserveSmsQuota(parsed.data.phoneNumber, trustedIpHeader ? ctx.headers?.get(trustedIpHeader) ?? null : null);
@@ -109,6 +189,17 @@ export const auth = betterAuth({
         }
       }
       return { context: { body: parsed.data } };
+    }),
+    after: createAuthMiddleware(async ctx => {
+      if (ctx.path !== "/get-session" || !ctx.request) return;
+      const requestNow = (ctx.context && typeof ctx.context === "object"
+        ? requestTimestampByContext.get(ctx.context)
+        : undefined) ?? new Date();
+      const returned = ctx.context.returned as { user?: { id?: unknown } } | null | undefined;
+      const userId = returned?.user?.id;
+      if (typeof userId === "string" && !(await isSessionUserActive(userId, requestNow))) {
+        return ctx.json(null);
+      }
     }),
   },
   advanced: {
@@ -168,6 +259,16 @@ export const auth = betterAuth({
         after: async (newUser) => {
           // 新用户预置常用食物库，注册完即可直接记录
           await seedCommonFoods(newUser.id);
+        },
+      },
+    },
+    session: {
+      create: {
+        before: async (newSession, endpointCtx) => {
+          const sharedContext = (endpointCtx as { context?: object } | null | undefined)?.context;
+          const requestNow = (sharedContext ? requestTimestampByContext.get(sharedContext) : undefined) ?? new Date();
+          const allowed = await handleUserLoginSessionCreation(newSession.userId, requestNow);
+          if (!allowed) return false;
         },
       },
     },

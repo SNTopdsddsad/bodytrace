@@ -1,38 +1,59 @@
 import { cache } from "react";
 import { headers } from "next/headers";
-import { auth } from "@/lib/auth";
+import * as authModule from "@/lib/auth";
 import type { Session } from "@/lib/auth";
 
 /**
  * 会话守卫：返回会话或 null（API 调用方回 401，页面调用方跳登录）。
  * 用 React cache 按请求去重：同一请求里布局和页面多次调用只查一次数据库。
+ * 已封存（deletedAt != null）或注销冷静期届满（>= 7 天）的账号统一拒绝。
  */
 export const getSession = cache(async (): Promise<Session | null> => {
   const h = await headers();
-  const session = await auth.api.getSession({ headers: h });
+  const session = await authModule.auth.api.getSession({ headers: h });
+  if (!session) return null;
+  if (typeof authModule.isSessionUserActive === "function") {
+    const active = await authModule.isSessionUserActive(session.user.id);
+    if (!active) return null;
+  }
   return session;
 });
 
+function hasBearerAuthorization(headers: Headers): boolean {
+  const authHeader = headers.get("authorization");
+  return typeof authHeader === "string" && /^bearer\s+\S+/i.test(authHeader.trim());
+}
+
 /**
- * 带 CSRF 校验的守卫，给会改数据的方法（POST/PATCH/DELETE）用：
- * 浏览器发的跨站请求必带 Origin 头，和应用地址不匹配就直接拒绝；
- * 没有 Origin 的请求（未来 app 的 token 调用、curl 脚本）放行，
- * 它们不携带 cookie，本来就不存在跨站伪造问题。
+ * 带 CSRF 校验的守卫，给会改数据的方法（POST/PATCH/PUT/DELETE）用：
+ * - 显式拒绝 Sec-Fetch-Site: cross-site 的跨站请求；
+ * - 携带 Origin 时比对完整 origin（协议 + 主机 + 端口），防止同主机 http -> https 协议降级 CSRF；
+ * - 依赖 Cookie 会话（携带 Cookie 且未显式提供 Authorization: Bearer <token>）的请求必须提供合法同源 Origin；
+ * - 原生 App 携带 Authorization: Bearer <token> 且无 Origin 时正常放行。
  */
 export async function requireSession(request: Request): Promise<Session | null> {
   const session = await getSession();
   if (!session) return null;
 
+  const secFetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (secFetchSite === "cross-site") return null;
+
   const origin = request.headers.get("origin");
-  if (origin) {
-    try {
-      const allowedHost = new URL(
-        process.env.BETTER_AUTH_URL ?? "http://localhost:3000",
-      ).host;
-      if (new URL(origin).host !== allowedHost) return null;
-    } catch {
-      return null; // Origin 不是合法 URL，按可疑处理
-    }
+  const hasCookie = Boolean(request.headers.get("cookie")?.trim());
+  const hasBearer = hasBearerAuthorization(request.headers);
+
+  if (!origin) {
+    if (hasCookie && !hasBearer) return null;
+    return session;
+  }
+
+  try {
+    const allowedOrigin = new URL(
+      process.env.BETTER_AUTH_URL ?? "http://localhost:3000",
+    ).origin;
+    if (new URL(origin).origin !== allowedOrigin) return null;
+  } catch {
+    return null; // Origin 不是合法 URL，按可疑处理
   }
   return session;
 }
