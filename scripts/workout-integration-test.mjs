@@ -475,6 +475,33 @@ try {
   check("重新创建同名动作从独立基准开始",
     firstOfNewSeries.status === 201 && firstOfNewSeries.json.entry.comparison.isFirstRecord);
 
+  // 0 kg 自重训练：允许新建与更新，总容量 0 不触发 CHECK 约束失败且不除零
+  const pullup = (await api(b, "/api/v1/workouts/exercises", "POST", { name: "引体向上", note: "自重" })).json.exercise;
+  const bw1 = await api(b, "/api/v1/workouts/logs", "POST", {
+    requestId: randomUUID(),
+    log: {
+      exerciseId: pullup.id,
+      date: yesterday,
+      sets: [{ weightKg: 0, reps: 10 }, { weightKg: 0, reps: 10 }],
+    },
+  });
+  check("支持 0 kg 自重训练首次入库",
+    bw1.status === 201 && bw1.json.entry.totalVolumeKg === 0 && bw1.json.entry.maxWeightKg === 0 && bw1.json.entry.totalReps === 20);
+  const bw2 = await api(b, "/api/v1/workouts/logs", "POST", {
+    requestId: randomUUID(),
+    log: {
+      exerciseId: pullup.id,
+      date: today,
+      sets: [{ weightKg: 0, reps: 12 }, { weightKg: 0, reps: 12 }],
+    },
+  });
+  check("0 kg 自重训练二次对比防除零且正确计算 repsDelta",
+    bw2.status === 201 &&
+      bw2.json.entry.comparison.volumeDeltaPct === null &&
+      bw2.json.entry.comparison.repsDelta === 4 &&
+      !bw2.json.entry.comparison.isVolumePr &&
+      !bw2.json.entry.comparison.isMaxWeightPr);
+
   console.log(`\n${passed} 项力量训练 MySQL 集成检查全部通过。`);
 } finally {
   try {

@@ -799,7 +799,7 @@ export function WorkoutsManager({
                                             key={idx}
                                             className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums text-foreground"
                                           >
-                                            {formatKg(s.weightKg)}×{s.reps}
+                                            {s.weightKg === 0 ? "自重" : formatKg(s.weightKg)}×{s.reps}
                                           </span>
                                         ))}
                                       </div>
@@ -960,7 +960,7 @@ export function WorkoutsManager({
                                         key={idx}
                                         className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums"
                                       >
-                                        {formatKg(s.weightKg)}×{s.reps}
+                                        {s.weightKg === 0 ? "自重" : formatKg(s.weightKg)}×{s.reps}
                                       </span>
                                     ))}
                                     <span className="font-mono text-xs font-semibold tabular-nums">
@@ -1390,7 +1390,7 @@ export function WorkoutsManager({
                                 key={idx}
                                 className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums text-foreground"
                               >
-                                {formatKg(s.weightKg)}×{s.reps}
+                                {s.weightKg === 0 ? "自重" : formatKg(s.weightKg)}×{s.reps}
                               </span>
                             ))}
                           </div>

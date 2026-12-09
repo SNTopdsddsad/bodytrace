@@ -214,8 +214,24 @@ test("动作与逐组打卡校验拒绝未来日期、非法日历日、超范�
     assert.equal(logSchemas.create.safeParse({ ...validLog, log }).success, false);
     assert.equal(logSchemas.update.safeParse({ version: 1, log: { sets: log.sets } }).success, false);
   }
-  const minimum = { ...validLog.log, sets: [{ weightKg: 0.01, reps: 1 }] };
-  assert.equal(logSchemas.create.parse({ ...validLog, log: minimum }).log.sets[0].weightKg, 0.01);
+  const minimum = { ...validLog.log, sets: [{ weightKg: 0, reps: 1 }] };
+  assert.equal(logSchemas.create.parse({ ...validLog, log: minimum }).log.sets[0].weightKg, 0);
+  const minimumWeighted = { ...validLog.log, sets: [{ weightKg: 0.01, reps: 1 }] };
+  assert.equal(
+    logSchemas.create.parse({ ...validLog, log: minimumWeighted }).log.sets[0].weightKg,
+    0.01,
+  );
+  // 规范化 -0 为 0
+  assert.equal(
+    Object.is(
+      logSchemas.create.parse({
+        ...validLog,
+        log: { ...validLog.log, sets: [{ weightKg: -0, reps: 10 }] },
+      }).log.sets[0].weightKg,
+      0,
+    ),
+    true,
+  );
 
   // 未来日期
   assert.equal(
@@ -233,11 +249,18 @@ test("动作与逐组打卡校验拒绝未来日期、非法日历日、超范�
     }).success,
     false,
   );
-  // 重量 0 / 三位小数 / 次数非整数 / 空组数组
+  // 负重量 / 三位小数 / 次数非整数 / 空组数组
   assert.equal(
     logSchemas.create.safeParse({
       ...validLog,
-      log: { ...validLog.log, sets: [{ weightKg: 0, reps: 8 }] },
+      log: { ...validLog.log, sets: [{ weightKg: -0.01, reps: 8 }] },
+    }).success,
+    false,
+  );
+  assert.equal(
+    logSchemas.create.safeParse({
+      ...validLog,
+      log: { ...validLog.log, sets: [{ weightKg: -1, reps: 8 }] },
     }).success,
     false,
   );
@@ -262,4 +285,77 @@ test("动作与逐组打卡校验拒绝未来日期、非法日历日、超范�
     }).success,
     false,
   );
+});
+
+test("0 kg 自重训练：容量为 0 不除零、不误报重量/容量新高，进阶负重正常计算", () => {
+  const bwSets = [
+    { weightKg: 0, reps: 10 },
+    { weightKg: 0, reps: 10 },
+    { weightKg: 0, reps: 8 },
+  ];
+  assert.deepEqual(computeWorkoutMetrics(bwSets), {
+    setCount: 3,
+    totalReps: 28,
+    maxWeightKg: 0,
+    totalVolumeKg: 0,
+  });
+  assert.equal(formatSetsCompact(bwSets), "自重×10 · 自重×10 · 自重×8");
+  assert.equal(
+    formatSetsCompact([
+      { weightKg: 0, reps: 12 },
+      { weightKg: 10, reps: 8 },
+    ]),
+    "自重×12 · 10×8",
+  );
+
+  const cmpMap = computeExerciseComparisons([
+    {
+      id: "bw-1",
+      date: "2026-11-20",
+      createdAt: "2026-11-20T10:00:00.000Z",
+      totalVolumeKg: 0,
+      maxWeightKg: 0,
+      totalReps: 24,
+      setCount: 3,
+    },
+    {
+      id: "bw-2",
+      date: "2026-11-24",
+      createdAt: "2026-11-24T10:00:00.000Z",
+      totalVolumeKg: 0,
+      maxWeightKg: 0,
+      totalReps: 30,
+      setCount: 3,
+    },
+    {
+      id: "bw-3",
+      date: "2026-11-28",
+      createdAt: "2026-11-28T10:00:00.000Z",
+      totalVolumeKg: 120,
+      maxWeightKg: 5,
+      totalReps: 24,
+      setCount: 3,
+    },
+  ]);
+
+  const c1 = cmpMap.get("bw-1");
+  assert.equal(c1.isFirstRecord, true);
+  assert.equal(c1.isVolumePr, false);
+  assert.equal(c1.isMaxWeightPr, false);
+
+  const c2 = cmpMap.get("bw-2");
+  assert.equal(c2.isFirstRecord, false);
+  assert.equal(c2.volumeDeltaKg, 0);
+  assert.equal(c2.volumeDeltaPct, null); // 防除以 0
+  assert.equal(c2.maxWeightDeltaKg, 0);
+  assert.equal(c2.repsDelta, 6);
+  assert.equal(c2.isVolumePr, false);
+  assert.equal(c2.isMaxWeightPr, false);
+
+  const c3 = cmpMap.get("bw-3");
+  assert.equal(c3.volumeDeltaKg, 120);
+  assert.equal(c3.volumeDeltaPct, null); // 上次为 0 kg 时不除零
+  assert.equal(c3.maxWeightDeltaKg, 5);
+  assert.equal(c3.isVolumePr, true);
+  assert.equal(c3.isMaxWeightPr, true);
 });

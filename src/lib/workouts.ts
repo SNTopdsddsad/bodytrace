@@ -5,7 +5,7 @@ export const WORKOUT_EXERCISE_STATUSES = ["active", "archived"] as const;
 export type WorkoutExerciseStatus = (typeof WORKOUT_EXERCISE_STATUSES)[number];
 
 export const WORKOUT_MAX_SETS = 30;
-export const WORKOUT_MIN_WEIGHT_KG = 0.01;
+export const WORKOUT_MIN_WEIGHT_KG = 0;
 export const WORKOUT_MAX_WEIGHT_KG = 1000;
 export const WORKOUT_MAX_REPS = 200;
 
@@ -157,7 +157,8 @@ export const WORKOUT_EXERCISE_TEMPLATES: WorkoutExerciseTemplate[] = [
 ];
 
 export function round2(value: number): number {
-  return Math.round(value * 100) / 100;
+  const rounded = Math.round(value * 100) / 100;
+  return rounded === 0 ? 0 : rounded;
 }
 
 export function round1(value: number): number {
@@ -186,7 +187,9 @@ export function formatSignedInt(value: number, unit: string): string {
 }
 
 export function formatSetsCompact(sets: WorkoutSet[]): string {
-  return sets.map((s) => `${formatKg(s.weightKg)}×${s.reps}`).join(" · ");
+  return sets
+    .map((s) => (s.weightKg === 0 ? `自重×${s.reps}` : `${formatKg(s.weightKg)}×${s.reps}`))
+    .join(" · ");
 }
 
 /** 业务日期对应的星期索引：0=周一 … 6=周日。 */
@@ -407,9 +410,10 @@ export const workoutSetSchema = z
     weightKg: z
       .number({ message: "重量必须为数字" })
       .finite("重量必须为有效数字")
-      .gte(WORKOUT_MIN_WEIGHT_KG, `重量至少为 ${WORKOUT_MIN_WEIGHT_KG} kg`)
+      .gte(WORKOUT_MIN_WEIGHT_KG, "重量不能小于 0 kg")
       .lte(WORKOUT_MAX_WEIGHT_KG, `单组重量不能超过 ${WORKOUT_MAX_WEIGHT_KG} kg`)
-      .refine((v) => v === round2(v), "重量最多保留两位小数"),
+      .refine((v) => v === round2(v), "重量最多保留两位小数")
+      .transform((v) => (v === 0 ? 0 : v)),
     reps: z
       .number({ message: "次数必须为整数" })
       .int("次数必须为整数")

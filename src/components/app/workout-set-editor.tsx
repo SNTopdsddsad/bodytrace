@@ -129,15 +129,17 @@ export function WorkoutSetEditor({
 
   function shiftAllWeights(delta: number) {
     const hasAnyWeight = rows.some((r) => {
+      if (!r.weight.trim()) return false;
       const num = Number(r.weight);
-      return Number.isFinite(num) && num > 0;
+      return Number.isFinite(num) && num >= 0;
     });
     if (!hasAnyWeight) return;
     markDirty();
     setRows((prev) =>
       prev.map((row) => {
+        if (!row.weight.trim()) return row;
         const num = Number(row.weight);
-        if (!Number.isFinite(num) || num <= 0) return row;
+        if (!Number.isFinite(num) || num < 0) return row;
         const next = Math.max(WORKOUT_MIN_WEIGHT_KG, Math.min(WORKOUT_MAX_WEIGHT_KG, round2(num + delta)));
         return { ...row, weight: String(next) };
       }),
@@ -147,14 +149,16 @@ export function WorkoutSetEditor({
   function syncFirstWeightToAll() {
     const first = rows[0]?.weight.trim();
     const num = Number(first);
-    if (!first || !Number.isFinite(num) || num <= 0) return;
+    if (!first || !Number.isFinite(num) || num < 0) return;
     markDirty();
     setRows((prev) => prev.map((row) => ({ ...row, weight: first })));
   }
 
   const firstWeightValid = useMemo(() => {
-    const num = Number(rows[0]?.weight);
-    return Number.isFinite(num) && num > 0;
+    const first = rows[0]?.weight.trim();
+    if (!first) return false;
+    const num = Number(first);
+    return Number.isFinite(num) && num >= 0;
   }, [rows]);
 
   const hasMixedOrEmptyWeights = useMemo(() => {
@@ -166,9 +170,10 @@ export function WorkoutSetEditor({
   const livePreview = useMemo(() => {
     const validSets: WorkoutSet[] = [];
     for (const row of rows) {
+      if (!row.weight.trim() || !row.reps.trim()) continue;
       const w = Number(row.weight);
       const r = Number(row.reps);
-      if (Number.isFinite(w) && w > 0 && Number.isInteger(r) && r >= 1) {
+      if (Number.isFinite(w) && w >= 0 && Number.isInteger(r) && r >= 1) {
         validSets.push({ weightKg: round2(w), reps: r });
       }
     }
@@ -195,8 +200,8 @@ export function WorkoutSetEditor({
       const row = rows[i];
       const weightKg = Number(row.weight.trim());
       const reps = Number(row.reps.trim());
-      if (!row.weight.trim() || !Number.isFinite(weightKg) || weightKg <= 0) {
-        setError(`第 ${i + 1} 组请填写大于 0 的重量（kg）`);
+      if (!row.weight.trim() || !Number.isFinite(weightKg) || weightKg < 0) {
+        setError(`第 ${i + 1} 组请填写不小于 0 的重量（kg，自重填 0）`);
         return;
       }
       if (!row.reps.trim() || !Number.isInteger(reps) || reps < 1) {
@@ -231,9 +236,11 @@ export function WorkoutSetEditor({
             body: JSON.stringify(parsed.data),
           }),
         );
-        toast.success(
-          `已更新「${exerciseName}」· 总容量 ${formatVolumeKg(entry.totalVolumeKg)} kg`,
-        );
+        const summaryText =
+          entry.totalVolumeKg === 0
+            ? `自重共 ${entry.totalReps} 次`
+            : `总容量 ${formatVolumeKg(entry.totalVolumeKg)} kg`;
+        toast.success(`已更新「${exerciseName}」· ${summaryText}`);
         onSaved();
       } catch (err) {
         if (err instanceof ApiError && err.status === 409) {
@@ -293,9 +300,11 @@ export function WorkoutSetEditor({
             : entry.comparison.isMaxWeightPr
               ? " · 刷新重量新高！"
               : "";
-      toast.success(
-        `已完成「${exerciseName}」打卡 · 总容量 ${formatVolumeKg(entry.totalVolumeKg)} kg${prNote}`,
-      );
+      const summaryText =
+        entry.totalVolumeKg === 0
+          ? `自重共 ${entry.totalReps} 次`
+          : `总容量 ${formatVolumeKg(entry.totalVolumeKg)} kg`;
+      toast.success(`已完成「${exerciseName}」打卡 · ${summaryText}${prNote}`);
       onSaved();
     } catch (err) {
       if (err instanceof ApiError && (err.status === 400 || err.status === 404 || err.status === 409)) {
@@ -422,10 +431,11 @@ export function WorkoutSetEditor({
         </div>
 
         {rows.map((row, index) => {
+          const hasWeight = row.weight.trim().length > 0;
           const w = Number(row.weight);
           const r = Number(row.reps);
           const setVol =
-            Number.isFinite(w) && w > 0 && Number.isInteger(r) && r > 0
+            hasWeight && Number.isFinite(w) && w >= 0 && Number.isInteger(r) && r > 0
               ? round2(w * r)
               : null;
 
@@ -443,7 +453,7 @@ export function WorkoutSetEditor({
                 step="any"
                 min={WORKOUT_MIN_WEIGHT_KG}
                 max={WORKOUT_MAX_WEIGHT_KG}
-                placeholder="kg"
+                placeholder="kg（自重填 0）"
                 aria-label={`第 ${index + 1} 组重量（kg）`}
                 disabled={busy}
                 value={row.weight}
@@ -467,7 +477,7 @@ export function WorkoutSetEditor({
                 className="h-9 rounded-xl bg-card font-mono text-sm tabular-nums"
               />
               <span className="hidden min-w-16 text-right font-mono text-xs text-muted-foreground tabular-nums sm:inline">
-                {setVol !== null ? `${formatVolumeKg(setVol)}` : "—"}
+                {setVol === null ? "—" : w === 0 ? "自重" : `${formatVolumeKg(setVol)}`}
               </span>
               <button
                 type="button"

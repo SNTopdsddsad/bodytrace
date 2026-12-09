@@ -865,7 +865,7 @@ components:
             properties:
               weightKg:
                 type: number
-                minimum: 0.01
+                minimum: 0
                 maximum: 1000
               reps:
                 type: integer
@@ -929,7 +929,7 @@ components:
             properties:
               weightKg:
                 type: number
-                minimum: 0.01
+                minimum: 0
                 maximum: 1000
               reps:
                 type: integer
@@ -4366,7 +4366,7 @@ paths:
                         properties:
                           weightKg:
                             type: number
-                            minimum: 0.01
+                            minimum: 0
                             maximum: 1000
                           reps:
                             type: integer
@@ -4473,7 +4473,7 @@ paths:
                         properties:
                           weightKg:
                             type: number
-                            minimum: 0.01
+                            minimum: 0
                             maximum: 1000
                           reps:
                             type: integer

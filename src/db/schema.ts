@@ -593,8 +593,8 @@ export const workoutLog = mysqlTable(
       sql`
         ${t.setCount} >= 1 AND ${t.setCount} <= 30
         AND ${t.totalReps} >= 1
-        AND ${t.maxWeightKg} > 0 AND ${t.maxWeightKg} <= 1000
-        AND ${t.totalVolumeKg} > 0
+        AND ${t.maxWeightKg} >= 0 AND ${t.maxWeightKg} <= 1000
+        AND ${t.totalVolumeKg} >= 0
         AND ${t.version} > 0
         AND JSON_TYPE(${t.sets}) = 'ARRAY'
         AND JSON_LENGTH(${t.sets}) >= 1

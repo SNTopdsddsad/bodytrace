@@ -228,7 +228,7 @@ export function WorkoutExerciseDetail({
                             key={idx}
                             className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums text-foreground"
                           >
-                            {formatKg(s.weightKg)}×{s.reps}
+                            {s.weightKg === 0 ? "自重" : formatKg(s.weightKg)}×{s.reps}
                           </span>
                         ))}
                       </div>
