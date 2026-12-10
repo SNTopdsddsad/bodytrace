@@ -52,9 +52,13 @@ export async function upsertDevicePushToken(
       ? input.apnsToken.trim()
       : null;
 
-  const finalApnsToken = await db.transaction(async (tx) => {
+  const persisted = await db.transaction(async (tx) => {
     const [existing] = await tx
-      .select({ id: deviceToken.id, apnsToken: deviceToken.apnsToken })
+      .select({
+        id: deviceToken.id,
+        apnsToken: deviceToken.apnsToken,
+        apnsEnvironment: deviceToken.apnsEnvironment,
+      })
       .from(deviceToken)
       .where(and(eq(deviceToken.userId, userId), eq(deviceToken.deviceId, input.deviceId)))
       .for("update");
@@ -68,19 +72,22 @@ export async function upsertDevicePushToken(
     }
 
     if (existing) {
-      const nextApnsToken =
-        input.apnsToken === undefined ? existing.apnsToken : normalizedApnsToken;
+      // 未携带 apnsToken 的纯小组件令牌刷新请求绝不覆盖已登记的真实 apnsEnvironment，
+      // 防止首启并发请求乱序落地时把 sandbox 环境误改成 production 导致 BadDeviceToken 清空令牌。
+      const preserveExistingApns = input.apnsToken === undefined;
+      const nextApnsToken = preserveExistingApns ? existing.apnsToken : normalizedApnsToken;
+      const nextApnsEnv = preserveExistingApns ? existing.apnsEnvironment : input.apnsEnvironment;
       await tx
         .update(deviceToken)
         .set({
           platform: input.platform,
           apnsToken: nextApnsToken,
-          apnsEnvironment: input.apnsEnvironment,
+          apnsEnvironment: nextApnsEnv,
           widgetTokenHash,
           updatedAt: now,
         })
         .where(eq(deviceToken.id, existing.id));
-      return nextApnsToken;
+      return { apnsToken: nextApnsToken, apnsEnvironment: nextApnsEnv };
     }
 
     await tx.insert(deviceToken).values({
@@ -93,14 +100,14 @@ export async function upsertDevicePushToken(
       createdAt: now,
       updatedAt: now,
     });
-    return normalizedApnsToken;
+    return { apnsToken: normalizedApnsToken, apnsEnvironment: input.apnsEnvironment };
   });
 
   return {
     deviceId: input.deviceId,
     platform: input.platform,
-    apnsEnvironment: input.apnsEnvironment,
-    hasApnsToken: finalApnsToken !== null,
+    apnsEnvironment: persisted.apnsEnvironment,
+    hasApnsToken: persisted.apnsToken !== null,
     widgetToken: rawWidgetToken,
     apnsConfigured: isApnsConfigured(),
   };
@@ -209,6 +216,15 @@ export async function dispatchApnsToUser(
         sentCount++;
       } else {
         failedCount++;
+        console.warn("[BodyTrace] APNs 推送失败", {
+          userId,
+          deviceRowId: device.id,
+          environment: device.apnsEnvironment,
+          pushType: options.pushType,
+          status: res.status,
+          reason: res.reason,
+          invalidToken: res.invalidToken,
+        });
         if (res.invalidToken) {
           invalidIds.push(device.id);
         }
