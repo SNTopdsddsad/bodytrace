@@ -29,10 +29,10 @@ import {
   BUDDY_BIND_FAIL_LIMIT,
   BUDDY_BIND_FAIL_WINDOW_MS,
   BUDDY_INVITE_TTL_HOURS,
-  BUDDY_NUDGE_DAILY_LIMIT,
   BUDDY_NUDGE_PRESETS,
   buddyNudgeSchema,
   getBuddyNudgeCooldownSeconds,
+  getBuddyNudgeDailyLimit,
   buddyPreferencesSchema,
   computeMutualStreakDays,
   generateBuddyInviteCode,
@@ -708,7 +708,7 @@ export async function sendBuddyNudge(
             readAt: existing.readAt?.toISOString() ?? null,
           } satisfies BuddyNudgeDto,
           cooldownSeconds: Math.max(0, getBuddyNudgeCooldownSeconds() - elapsedSec),
-          remainingToday: Math.max(0, BUDDY_NUDGE_DAILY_LIMIT - (totalToday ?? 0)),
+          remainingToday: Math.max(0, getBuddyNudgeDailyLimit() - (totalToday ?? 0)),
         };
       }
     }
@@ -732,7 +732,8 @@ export async function sendBuddyNudge(
       }
     }
 
-    // 校验当日次数上限（6 次/日）。
+    // 校验当日次数上限（默认放宽至 999 方便联调，可通过 BUDDY_NUDGE_DAILY_LIMIT=6 收紧）。
+    const dailyLimit = getBuddyNudgeDailyLimit();
     const [{ totalToday }] = await tx
       .select({ totalToday: count() })
       .from(buddyNudge)
@@ -743,8 +744,8 @@ export async function sendBuddyNudge(
           eq(buddyNudge.bizDate, bizDate),
         ),
       );
-    if ((totalToday ?? 0) >= BUDDY_NUDGE_DAILY_LIMIT) {
-      throw new BuddyServiceError(429, `今日温和提醒已达 ${BUDDY_NUDGE_DAILY_LIMIT} 次上限，明天再继续加油吧`);
+    if ((totalToday ?? 0) >= dailyLimit) {
+      throw new BuddyServiceError(429, `今日温和提醒已达 ${dailyLimit} 次上限，明天再继续加油吧`);
     }
 
     const [{ id }] = await tx
@@ -776,7 +777,7 @@ export async function sendBuddyNudge(
         readAt: null,
       } satisfies BuddyNudgeDto,
       cooldownSeconds: cooldownLimitSec,
-      remainingToday: Math.max(0, BUDDY_NUDGE_DAILY_LIMIT - ((totalToday ?? 0) + 1)),
+      remainingToday: Math.max(0, dailyLimit - ((totalToday ?? 0) + 1)),
     };
   });
 
@@ -872,7 +873,7 @@ export async function getBuddyToday(
       unreadNudgeCount: 0,
       needsRemindBuddy: false,
       nudgeCooldownSeconds: 0,
-      nudgeRemainingToday: BUDDY_NUDGE_DAILY_LIMIT,
+      nudgeRemainingToday: getBuddyNudgeDailyLimit(),
       presets,
     };
   }
@@ -974,7 +975,7 @@ export async function getBuddyToday(
     unreadNudgeCount: unreadCountRow?.value ?? 0,
     needsRemindBuddy: shouldPromptRemindBuddy(buddySummary.mealSlots, now),
     nudgeCooldownSeconds,
-    nudgeRemainingToday: Math.max(0, BUDDY_NUDGE_DAILY_LIMIT - (sentTodayRow?.value ?? 0)),
+    nudgeRemainingToday: Math.max(0, getBuddyNudgeDailyLimit() - (sentTodayRow?.value ?? 0)),
     presets,
   };
 }

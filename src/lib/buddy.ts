@@ -14,7 +14,8 @@ import { MEAL_LABELS, MEAL_ORDER, type MealType } from "./nutrition";
 export const BUDDY_INVITE_TTL_HOURS = 24;
 /** 默认关闭提醒冷却以方便双机联调；上线防打扰可通过环境变量 `BUDDY_NUDGE_COOLDOWN_SECONDS=900` 随时开启。 */
 export const BUDDY_NUDGE_COOLDOWN_SECONDS = 0;
-export const BUDDY_NUDGE_DAILY_LIMIT = 6;
+/** 默认放宽每日提醒上限以方便双机联调；上线可通过环境变量 `BUDDY_NUDGE_DAILY_LIMIT=6` 随时收紧。 */
+export const BUDDY_NUDGE_DAILY_LIMIT = 999;
 
 /** 读取生效的提醒冷却秒数（支持通过 `BUDDY_NUDGE_COOLDOWN_SECONDS` 环境变量动态调整，默认 0 关闭）。 */
 export function getBuddyNudgeCooldownSeconds(): number {
@@ -22,6 +23,14 @@ export function getBuddyNudgeCooldownSeconds(): number {
   if (!raw) return BUDDY_NUDGE_COOLDOWN_SECONDS;
   const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : BUDDY_NUDGE_COOLDOWN_SECONDS;
+}
+
+/** 读取生效的每日提醒上限（支持通过 `BUDDY_NUDGE_DAILY_LIMIT` 环境变量动态调整，默认 999）。 */
+export function getBuddyNudgeDailyLimit(): number {
+  const raw = process.env.BUDDY_NUDGE_DAILY_LIMIT?.trim();
+  if (!raw) return BUDDY_NUDGE_DAILY_LIMIT;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : BUDDY_NUDGE_DAILY_LIMIT;
 }
 export const BUDDY_BIND_FAIL_LIMIT = 5;
 export const BUDDY_BIND_FAIL_WINDOW_MS = 15 * 60 * 1000;
