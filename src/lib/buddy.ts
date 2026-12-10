@@ -12,8 +12,17 @@ import { shiftDate } from "./date";
 import { MEAL_LABELS, MEAL_ORDER, type MealType } from "./nutrition";
 
 export const BUDDY_INVITE_TTL_HOURS = 24;
-export const BUDDY_NUDGE_COOLDOWN_SECONDS = 15 * 60;
+/** 默认关闭提醒冷却以方便双机联调；上线防打扰可通过环境变量 `BUDDY_NUDGE_COOLDOWN_SECONDS=900` 随时开启。 */
+export const BUDDY_NUDGE_COOLDOWN_SECONDS = 0;
 export const BUDDY_NUDGE_DAILY_LIMIT = 6;
+
+/** 读取生效的提醒冷却秒数（支持通过 `BUDDY_NUDGE_COOLDOWN_SECONDS` 环境变量动态调整，默认 0 关闭）。 */
+export function getBuddyNudgeCooldownSeconds(): number {
+  const raw = process.env.BUDDY_NUDGE_COOLDOWN_SECONDS?.trim();
+  if (!raw) return BUDDY_NUDGE_COOLDOWN_SECONDS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : BUDDY_NUDGE_COOLDOWN_SECONDS;
+}
 export const BUDDY_BIND_FAIL_LIMIT = 5;
 export const BUDDY_BIND_FAIL_WINDOW_MS = 15 * 60 * 1000;
 

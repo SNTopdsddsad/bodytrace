@@ -29,10 +29,10 @@ import {
   BUDDY_BIND_FAIL_LIMIT,
   BUDDY_BIND_FAIL_WINDOW_MS,
   BUDDY_INVITE_TTL_HOURS,
-  BUDDY_NUDGE_COOLDOWN_SECONDS,
   BUDDY_NUDGE_DAILY_LIMIT,
   BUDDY_NUDGE_PRESETS,
   buddyNudgeSchema,
+  getBuddyNudgeCooldownSeconds,
   buddyPreferencesSchema,
   computeMutualStreakDays,
   generateBuddyInviteCode,
@@ -707,25 +707,28 @@ export async function sendBuddyNudge(
             createdAt: existing.createdAt.toISOString(),
             readAt: existing.readAt?.toISOString() ?? null,
           } satisfies BuddyNudgeDto,
-          cooldownSeconds: Math.max(0, BUDDY_NUDGE_COOLDOWN_SECONDS - elapsedSec),
+          cooldownSeconds: Math.max(0, getBuddyNudgeCooldownSeconds() - elapsedSec),
           remainingToday: Math.max(0, BUDDY_NUDGE_DAILY_LIMIT - (totalToday ?? 0)),
         };
       }
     }
 
-    // 校验 15 分钟防打扰冷却。
-    const [lastSent] = await tx
-      .select({ createdAt: buddyNudge.createdAt })
-      .from(buddyNudge)
-      .where(and(eq(buddyNudge.linkId, member.linkId), eq(buddyNudge.senderUserId, userId)))
-      .orderBy(desc(buddyNudge.createdAt))
-      .limit(1);
-    if (lastSent) {
-      const elapsedSec = Math.floor((now.getTime() - lastSent.createdAt.getTime()) / 1000);
-      if (elapsedSec < BUDDY_NUDGE_COOLDOWN_SECONDS) {
-        const waitSec = BUDDY_NUDGE_COOLDOWN_SECONDS - elapsedSec;
-        const waitMin = Math.max(1, Math.ceil(waitSec / 60));
-        throw new BuddyServiceError(429, `刚刚提醒过 TA 啦，${waitMin} 分钟后再戳吧`, waitSec);
+    // 校验防打扰冷却（默认 0 关闭方便联调，可通过 BUDDY_NUDGE_COOLDOWN_SECONDS=900 开启）。
+    const cooldownLimitSec = getBuddyNudgeCooldownSeconds();
+    if (cooldownLimitSec > 0) {
+      const [lastSent] = await tx
+        .select({ createdAt: buddyNudge.createdAt })
+        .from(buddyNudge)
+        .where(and(eq(buddyNudge.linkId, member.linkId), eq(buddyNudge.senderUserId, userId)))
+        .orderBy(desc(buddyNudge.createdAt))
+        .limit(1);
+      if (lastSent) {
+        const elapsedSec = Math.floor((now.getTime() - lastSent.createdAt.getTime()) / 1000);
+        if (elapsedSec < cooldownLimitSec) {
+          const waitSec = cooldownLimitSec - elapsedSec;
+          const waitMin = Math.max(1, Math.ceil(waitSec / 60));
+          throw new BuddyServiceError(429, `刚刚提醒过 TA 啦，${waitMin} 分钟后再戳吧`, waitSec);
+        }
       }
     }
 
@@ -772,7 +775,7 @@ export async function sendBuddyNudge(
         createdAt: now.toISOString(),
         readAt: null,
       } satisfies BuddyNudgeDto,
-      cooldownSeconds: BUDDY_NUDGE_COOLDOWN_SECONDS,
+      cooldownSeconds: cooldownLimitSec,
       remainingToday: Math.max(0, BUDDY_NUDGE_DAILY_LIMIT - ((totalToday ?? 0) + 1)),
     };
   });
@@ -946,10 +949,11 @@ export async function getBuddyToday(
   );
   const latestSentRow = recentNudges.find((n) => n.senderUserId === userId);
 
+  const cooldownLimitSec = getBuddyNudgeCooldownSeconds();
   let nudgeCooldownSeconds = 0;
-  if (latestSentRow) {
+  if (cooldownLimitSec > 0 && latestSentRow) {
     const elapsed = Math.floor((now.getTime() - latestSentRow.createdAt.getTime()) / 1000);
-    nudgeCooldownSeconds = Math.max(0, BUDDY_NUDGE_COOLDOWN_SECONDS - elapsed);
+    nudgeCooldownSeconds = Math.max(0, cooldownLimitSec - elapsed);
   }
 
   return {
