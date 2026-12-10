@@ -8,7 +8,7 @@ CREATE TABLE `bodytrace_buddy_invite` (
 	`created_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
 	CONSTRAINT `bodytrace_buddy_invite_id` PRIMARY KEY(`id`),
 	CONSTRAINT `buddy_invite_code_unique` UNIQUE(`code`)
-);
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 --> statement-breakpoint
 CREATE TABLE `bodytrace_buddy_link` (
 	`id` varchar(36) NOT NULL,
@@ -20,7 +20,7 @@ CREATE TABLE `bodytrace_buddy_link` (
 	`created_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
 	`updated_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
 	CONSTRAINT `bodytrace_buddy_link_id` PRIMARY KEY(`id`)
-);
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 --> statement-breakpoint
 CREATE TABLE `bodytrace_buddy_member` (
 	`user_id` varchar(255) NOT NULL,
@@ -31,7 +31,7 @@ CREATE TABLE `bodytrace_buddy_member` (
 	`created_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
 	`updated_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
 	CONSTRAINT `bodytrace_buddy_member_user_id` PRIMARY KEY(`user_id`)
-);
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 --> statement-breakpoint
 CREATE TABLE `bodytrace_buddy_nudge` (
 	`id` varchar(36) NOT NULL,
@@ -46,7 +46,7 @@ CREATE TABLE `bodytrace_buddy_nudge` (
 	`created_at` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
 	CONSTRAINT `bodytrace_buddy_nudge_id` PRIMARY KEY(`id`),
 	CONSTRAINT `buddy_nudge_sender_request_unique` UNIQUE(`sender_user_id`,`request_id`)
-);
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 --> statement-breakpoint
 CREATE TABLE `bodytrace_device_token` (
 	`id` varchar(36) NOT NULL,
@@ -61,7 +61,7 @@ CREATE TABLE `bodytrace_device_token` (
 	CONSTRAINT `bodytrace_device_token_id` PRIMARY KEY(`id`),
 	CONSTRAINT `device_token_user_device_unique` UNIQUE(`user_id`,`device_id`),
 	CONSTRAINT `device_token_widget_hash_unique` UNIQUE(`widget_token_hash`)
-);
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 --> statement-breakpoint
 ALTER TABLE `bodytrace_buddy_invite` ADD CONSTRAINT `bodytrace_buddy_invite_creator_user_id_bodytrace_user_id_fk` FOREIGN KEY (`creator_user_id`) REFERENCES `bodytrace_user`(`id`) ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE `bodytrace_buddy_invite` ADD CONSTRAINT `bodytrace_buddy_invite_used_by_user_id_bodytrace_user_id_fk` FOREIGN KEY (`used_by_user_id`) REFERENCES `bodytrace_user`(`id`) ON DELETE set null ON UPDATE no action;--> statement-breakpoint
