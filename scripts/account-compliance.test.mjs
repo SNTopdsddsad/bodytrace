@@ -766,7 +766,10 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
   assert.ok(migrationSql.includes("user_deletion_lifecycle_idx"), "0018 迁移须包含用户注销生命周期索引");
   const payload = await response.json();
 
-  assert.equal(payload.updatedAt, "2026-12-09");
+  assert.equal(payload.updatedAt, "2026-12-10");
+  assert.equal(payload.privacy.effectiveDate, "2026-12-09");
+  assert.equal(payload.privacy.updatedAt, "2026-12-10");
+  assert.equal(payload.terms.updatedAt, "2026-12-10");
   assert.equal(payload.operatorName, "BodyTrace（aigcwe.com）");
   assert.equal(payload.contactEmail, "xuwudi404@outlook.com");
   assert.equal(payload.privacy.title, "BodyTrace 隐私政策");
@@ -790,6 +793,10 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
     "绝不上传",
     "PrivacyInfo.xcprivacy",
     "7 天",
+    "Apple HealthKit",
+    "通过 Apple HealthKit 读取的所有健康与运动数据绝不用于广告宣传、精准营销或数据挖掘，绝不发送给第三方 AI 模型，也绝不出售或共享给任何第三方广告商及数据经纪商",
+    "WidgetKit",
+    "App Group",
   ]) {
     assert.ok(fullPrivacyText.includes(keyword), `隐私政策必须准确披露: ${keyword}`);
   }
