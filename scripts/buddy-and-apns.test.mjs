@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { generateKeyPairSync, verify } from "node:crypto";
 import { require as requireTs } from "tsx/cjs/api";
 
@@ -313,4 +316,25 @@ test("APNs 客户端：ES256 IEEE-P1363 签名验签、JWT 缓存、沙盒/生�
   assert.equal(goneResult.ok, false);
   assert.equal(goneResult.invalidToken, true);
   assert.equal(goneResult.reason, "Unregistered");
+});
+
+test("MySQL 迁移守卫：drizzle/mysql/*.sql 中所有 CREATE TABLE 必须显式声明 InnoDB 与 utf8mb4_bin", () => {
+  const migrationDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../drizzle/mysql");
+  const sqlFiles = readdirSync(migrationDir)
+    .filter((f) => f.endsWith(".sql"))
+    .sort();
+  assert.ok(sqlFiles.length > 0, "应存在 MySQL 迁移文件");
+
+  for (const file of sqlFiles) {
+    const content = readFileSync(path.join(migrationDir, file), "utf8");
+    const statements = content.split("--> statement-breakpoint");
+    for (const stmt of statements) {
+      if (!/^\s*CREATE\s+TABLE\b/i.test(stmt)) continue;
+      assert.match(
+        stmt,
+        /ENGINE=InnoDB\s+DEFAULT\s+CHARSET=utf8mb4\s+COLLATE=utf8mb4_bin\s*;\s*$/i,
+        `${file} 存在未声明 ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin 的 CREATE TABLE 语句，可能导致外键排序规则冲突`,
+      );
+    }
+  }
 });

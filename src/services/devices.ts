@@ -6,7 +6,7 @@
  * - 登出、账号注销冷静期或正式封存时立即删除设备行，使 APNs 推送与小组件令牌双双失效；
  * - APNs 返回 410 Unregistered / BadDeviceToken 时自动清空脏 Token，防止持续无效投递。
  */
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import type { z } from "zod";
 import { db } from "@/db";
 import { deviceToken, user } from "@/db/schema";
@@ -53,16 +53,6 @@ export async function upsertDevicePushToken(
       : null;
 
   const persisted = await db.transaction(async (tx) => {
-    const [existing] = await tx
-      .select({
-        id: deviceToken.id,
-        apnsToken: deviceToken.apnsToken,
-        apnsEnvironment: deviceToken.apnsEnvironment,
-      })
-      .from(deviceToken)
-      .where(and(eq(deviceToken.userId, userId), eq(deviceToken.deviceId, input.deviceId)))
-      .for("update");
-
     // 同一台物理设备的 APNs Token 换号登录后，先解绑旧账号残留的相同 APNs Token，杜绝串号推送。
     if (normalizedApnsToken) {
       await tx
@@ -71,36 +61,45 @@ export async function upsertDevicePushToken(
         .where(eq(deviceToken.apnsToken, normalizedApnsToken));
     }
 
-    if (existing) {
-      // 未携带 apnsToken 的纯小组件令牌刷新请求绝不覆盖已登记的真实 apnsEnvironment，
-      // 防止首启并发请求乱序落地时把 sandbox 环境误改成 production 导致 BadDeviceToken 清空令牌。
-      const preserveExistingApns = input.apnsToken === undefined;
-      const nextApnsToken = preserveExistingApns ? existing.apnsToken : normalizedApnsToken;
-      const nextApnsEnv = preserveExistingApns ? existing.apnsEnvironment : input.apnsEnvironment;
-      await tx
-        .update(deviceToken)
-        .set({
+    // 使用原子 onDuplicateKeyUpdate 杜绝首次并发注册触发唯一键冲突；
+    // 未携带 apnsToken 的刷新请求通过列引用保留既有 apnsToken 与 apnsEnvironment，绝不误覆盖。
+    const preserveExistingApns = input.apnsToken === undefined;
+    await tx
+      .insert(deviceToken)
+      .values({
+        userId,
+        deviceId: input.deviceId,
+        platform: input.platform,
+        apnsToken: normalizedApnsToken,
+        apnsEnvironment: input.apnsEnvironment,
+        widgetTokenHash,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .onDuplicateKeyUpdate({
+        set: {
           platform: input.platform,
-          apnsToken: nextApnsToken,
-          apnsEnvironment: nextApnsEnv,
+          apnsToken: preserveExistingApns ? sql`${deviceToken.apnsToken}` : normalizedApnsToken,
+          apnsEnvironment: preserveExistingApns
+            ? sql`${deviceToken.apnsEnvironment}`
+            : input.apnsEnvironment,
           widgetTokenHash,
           updatedAt: now,
-        })
-        .where(eq(deviceToken.id, existing.id));
-      return { apnsToken: nextApnsToken, apnsEnvironment: nextApnsEnv };
-    }
+        },
+      });
 
-    await tx.insert(deviceToken).values({
-      userId,
-      deviceId: input.deviceId,
-      platform: input.platform,
-      apnsToken: normalizedApnsToken,
-      apnsEnvironment: input.apnsEnvironment,
-      widgetTokenHash,
-      createdAt: now,
-      updatedAt: now,
-    });
-    return { apnsToken: normalizedApnsToken, apnsEnvironment: input.apnsEnvironment };
+    const [saved] = await tx
+      .select({
+        apnsToken: deviceToken.apnsToken,
+        apnsEnvironment: deviceToken.apnsEnvironment,
+      })
+      .from(deviceToken)
+      .where(and(eq(deviceToken.userId, userId), eq(deviceToken.deviceId, input.deviceId)));
+
+    return {
+      apnsToken: saved?.apnsToken ?? normalizedApnsToken,
+      apnsEnvironment: saved?.apnsEnvironment ?? input.apnsEnvironment,
+    };
   });
 
   return {
