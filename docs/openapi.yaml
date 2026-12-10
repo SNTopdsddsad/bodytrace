@@ -54,6 +54,8 @@ tags:
     description: 一键清空本人全部业务记录与 7 天冷静期账号注销
   - name: 合规与协议
     description: 公开免登录的《隐私政策》与《用户协议》结构化内容接口
+  - name: 饭搭子与推送
+    description: 1 对 1 专属饭搭子邀请绑定、每日饮食共享看板、温和提醒打卡与 Apple APNs 设备注册
 security:
   - cookieAuth: []
   - bearerAuth: []
@@ -1156,6 +1158,375 @@ components:
         - effectiveDate
         - updatedAt
         - sections
+    BuddyMealSlots:
+      type: object
+      properties:
+        breakfast:
+          type: boolean
+        lunch:
+          type: boolean
+        dinner:
+          type: boolean
+        snack:
+          type: boolean
+      required:
+        - breakfast
+        - lunch
+        - dinner
+        - snack
+    BuddyLatestMeal:
+      type: object
+      properties:
+        mealType:
+          type: string
+          enum:
+            - breakfast
+            - lunch
+            - dinner
+            - snack
+        label:
+          type: string
+        foodName:
+          type: string
+        calories:
+          type:
+            - integer
+            - "null"
+        timeHHmm:
+          type: string
+        thumbUrl:
+          type:
+            - string
+            - "null"
+        thumbKey:
+          type:
+            - string
+            - "null"
+      required:
+        - mealType
+        - label
+        - foodName
+        - calories
+        - timeHHmm
+        - thumbUrl
+        - thumbKey
+    BuddyPersonSummary:
+      type: object
+      properties:
+        displayName:
+          type: string
+        bizDate:
+          type: string
+        mealSlots:
+          $ref: "#/components/schemas/BuddyMealSlots"
+        mealsCount:
+          type: integer
+        consumedKcal:
+          type:
+            - integer
+            - "null"
+        goalKcal:
+          type:
+            - integer
+            - "null"
+        remainingKcal:
+          type:
+            - integer
+            - "null"
+        caloriesShared:
+          type: boolean
+        photosShared:
+          type: boolean
+        latestMeal:
+          allOf:
+            - $ref: "#/components/schemas/BuddyLatestMeal"
+            - type:
+                - object
+                - "null"
+        meals:
+          type: array
+          items:
+            type: object
+            properties:
+              mealType:
+                type: string
+                enum:
+                  - breakfast
+                  - lunch
+                  - dinner
+                  - snack
+              label:
+                type: string
+              foodSummary:
+                type: string
+              itemCount:
+                type: integer
+              calories:
+                type:
+                  - integer
+                  - "null"
+              timeHHmm:
+                type: string
+              thumbUrl:
+                type:
+                  - string
+                  - "null"
+            required:
+              - mealType
+              - label
+              - foodSummary
+              - itemCount
+              - calories
+              - timeHHmm
+              - thumbUrl
+      required:
+        - displayName
+        - bizDate
+        - mealSlots
+        - mealsCount
+        - consumedKcal
+        - goalKcal
+        - remainingKcal
+        - caloriesShared
+        - photosShared
+        - latestMeal
+        - meals
+    BuddyNudge:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        presetKey:
+          type: string
+          enum:
+            - remind_meal
+            - share_photo
+            - remind_supplement
+            - cheer
+        message:
+          type: string
+        senderName:
+          type: string
+        isFromMe:
+          type: boolean
+        createdAt:
+          type: string
+          format: date-time
+        readAt:
+          type:
+            - string
+            - "null"
+          format: date-time
+      required:
+        - id
+        - presetKey
+        - message
+        - senderName
+        - isFromMe
+        - createdAt
+        - readAt
+    BuddyTodayResponse:
+      type: object
+      properties:
+        isBound:
+          type: boolean
+        bizDate:
+          type: string
+        linkId:
+          type:
+            - string
+            - "null"
+          format: uuid
+        boundAt:
+          type:
+            - string
+            - "null"
+          format: date-time
+        streakDays:
+          type: integer
+        activeInvite:
+          type:
+            - object
+            - "null"
+          properties:
+            code:
+              type: string
+            expiresAt:
+              type: string
+              format: date-time
+            deepLink:
+              type: string
+          required:
+            - code
+            - expiresAt
+            - deepLink
+        myPreferences:
+          type: object
+          properties:
+            sharePhotos:
+              type: boolean
+            shareCalories:
+              type: boolean
+          required:
+            - sharePhotos
+            - shareCalories
+        buddy:
+          allOf:
+            - $ref: "#/components/schemas/BuddyPersonSummary"
+            - type:
+                - object
+                - "null"
+        me:
+          $ref: "#/components/schemas/BuddyPersonSummary"
+        latestReceivedNudge:
+          allOf:
+            - $ref: "#/components/schemas/BuddyNudge"
+            - type:
+                - object
+                - "null"
+        latestSentNudge:
+          allOf:
+            - $ref: "#/components/schemas/BuddyNudge"
+            - type:
+                - object
+                - "null"
+        unreadNudgeCount:
+          type: integer
+        needsRemindBuddy:
+          type: boolean
+        nudgeCooldownSeconds:
+          type: integer
+        nudgeRemainingToday:
+          type: integer
+        presets:
+          type: array
+          items:
+            type: object
+            properties:
+              key:
+                type: string
+                enum:
+                  - remind_meal
+                  - share_photo
+                  - remind_supplement
+                  - cheer
+              label:
+                type: string
+              message:
+                type: string
+            required:
+              - key
+              - label
+              - message
+      required:
+        - isBound
+        - bizDate
+        - linkId
+        - boundAt
+        - streakDays
+        - activeInvite
+        - myPreferences
+        - buddy
+        - me
+        - latestReceivedNudge
+        - latestSentNudge
+        - unreadNudgeCount
+        - needsRemindBuddy
+        - nudgeCooldownSeconds
+        - nudgeRemainingToday
+        - presets
+    BuddyWidgetSnapshot:
+      type: object
+      properties:
+        version:
+          type: number
+          enum:
+            - 1
+        isAuthenticated:
+          type: boolean
+          enum:
+            - true
+        isBound:
+          type: boolean
+        bizDate:
+          type: string
+        streakDays:
+          type: integer
+        needsRemindBuddy:
+          type: boolean
+        cooldownUntilUtc:
+          type:
+            - string
+            - "null"
+          format: date-time
+        incomingNudge:
+          type:
+            - object
+            - "null"
+          properties:
+            id:
+              type: string
+              format: uuid
+            senderName:
+              type: string
+            presetKey:
+              type: string
+              enum:
+                - remind_meal
+                - share_photo
+                - remind_supplement
+                - cheer
+            message:
+              type: string
+            createdAtUtc:
+              type: string
+              format: date-time
+          required:
+            - id
+            - senderName
+            - presetKey
+            - message
+            - createdAtUtc
+        buddy:
+          type:
+            - object
+            - "null"
+          properties:
+            displayName:
+              type: string
+            mealSlots:
+              $ref: "#/components/schemas/BuddyMealSlots"
+          required:
+            - displayName
+            - mealSlots
+          additionalProperties: {}
+        me:
+          type: object
+          properties:
+            displayName:
+              type: string
+            mealSlots:
+              $ref: "#/components/schemas/BuddyMealSlots"
+          required:
+            - displayName
+            - mealSlots
+          additionalProperties: {}
+        updatedAtUtc:
+          type: string
+          format: date-time
+      required:
+        - version
+        - isAuthenticated
+        - isBound
+        - bizDate
+        - streakDays
+        - needsRemindBuddy
+        - cooldownUntilUtc
+        - incomingNudge
+        - buddy
+        - me
+        - updatedAtUtc
   parameters: {}
 paths:
   /api/auth/sign-up/email:
@@ -4760,4 +5131,518 @@ paths:
                   - contactEmail
                   - privacy
                   - terms
+  /api/v1/buddy/today:
+    get:
+      operationId: getBuddyToday
+      tags:
+        - 饭搭子与推送
+      summary: 查询今日 1 对 1 饭搭子共享饮食看板
+      description: 仅返回当日饮食摘要、4 餐打卡点阵、受双方隐私开关控制的餐照缩略图/热量数值、连签天数与最新提醒；绝不暴露体重/体脂/血压或联系方式。
+      responses:
+        "200":
+          description: 今日双人饮食看板
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BuddyTodayResponse"
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/buddy/invite:
+    post:
+      operationId: createBuddyInvite
+      tags:
+        - 饭搭子与推送
+      summary: 生成 6 位数字绑定邀请码（24 小时有效）
+      responses:
+        "201":
+          description: 邀请码已生成
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invite:
+                    type: object
+                    properties:
+                      code:
+                        type: string
+                      expiresAt:
+                        type: string
+                        format: date-time
+                      deepLink:
+                        type: string
+                    required:
+                      - code
+                      - expiresAt
+                      - deepLink
+                required:
+                  - invite
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "409":
+          description: 已绑定饭搭子
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/buddy/bind:
+    post:
+      operationId: bindBuddyByCode
+      tags:
+        - 饭搭子与推送
+      summary: 输入 6 位邀请码完成 1 对 1 绑定
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+                  pattern: ^\d{6}$
+              required:
+                - code
+              additionalProperties: false
+      responses:
+        "201":
+          description: 绑定成功并返回今日看板
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BuddyTodayResponse"
+        "400":
+          description: 邀请码格式非法或绑定本人
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: 邀请码无效或过期
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "409":
+          description: 任一方已有绑定搭子
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "429":
+          description: 输错次数过多触发防爆破限频
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/buddy/preferences:
+    patch:
+      operationId: updateBuddyPreferences
+      tags:
+        - 饭搭子与推送
+      summary: 更新本人向搭子共享餐照缩略图或具体热量数值的隐私开关
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                sharePhotos:
+                  type: boolean
+                shareCalories:
+                  type: boolean
+              additionalProperties: false
+      responses:
+        "200":
+          description: 已更新并静默刷新对方桌面小组件
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  preferences:
+                    type: object
+                    properties:
+                      sharePhotos:
+                        type: boolean
+                      shareCalories:
+                        type: boolean
+                    required:
+                      - sharePhotos
+                      - shareCalories
+                required:
+                  - preferences
+        "400":
+          description: 参数校验失败
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: 尚未绑定饭搭子
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/buddy:
+    delete:
+      operationId: unbindBuddy
+      tags:
+        - 饭搭子与推送
+      summary: 解除当前 1 对 1 饭搭子绑定
+      responses:
+        "200":
+          description: 已解绑并静默清空对方小组件
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResult"
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: 尚未绑定饭搭子
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/buddy/nudge:
+    post:
+      operationId: sendBuddyNudge
+      tags:
+        - 饭搭子与推送
+      summary: 发送温和预设提醒打卡（APNs 弹窗 + 静默刷新）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                presetKey:
+                  type: string
+                  enum:
+                    - remind_meal
+                    - share_photo
+                    - remind_supplement
+                    - cheer
+                  default: remind_meal
+                requestId:
+                  type: string
+                  format: uuid
+              additionalProperties: false
+      responses:
+        "201":
+          description: 提醒已落库并调度 APNs 推送
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nudge:
+                    $ref: "#/components/schemas/BuddyNudge"
+                  cooldownSeconds:
+                    type: integer
+                  remainingToday:
+                    type: integer
+                  pushStatus:
+                    type: string
+                    enum:
+                      - sent
+                      - skipped_unconfigured
+                      - no_devices
+                      - failed
+                required:
+                  - nudge
+                  - cooldownSeconds
+                  - remainingToday
+                  - pushStatus
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: 未绑定饭搭子
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "429":
+          description: 15 分钟冷却或当日 6 次上限
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/buddy/nudges/read:
+    post:
+      operationId: markBuddyNudgesRead
+      tags:
+        - 饭搭子与推送
+      summary: 将未读饭搭子提醒标为已读
+      responses:
+        "200":
+          description: 已标为已读
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                    enum:
+                      - true
+                  marked:
+                    type: integer
+                required:
+                  - ok
+                  - marked
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/buddy/widget-snapshot:
+    get:
+      operationId: getBuddyWidgetSnapshot
+      tags:
+        - 饭搭子与推送
+      summary: 获取 iOS 桌面小组件专用脱敏双人快照（支持 X-Widget-Token）
+      responses:
+        "200":
+          description: 小组件脱敏快照
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  snapshot:
+                    $ref: "#/components/schemas/BuddyWidgetSnapshot"
+                required:
+                  - snapshot
+        "401":
+          description: 令牌无效或已吊销
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/buddy/widget-nudge:
+    post:
+      operationId: sendBuddyWidgetNudge
+      tags:
+        - 饭搭子与推送
+      summary: iOS 17+ 桌面小组件 AppIntent 触发预设提醒（仅认 X-Widget-Token）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                presetKey:
+                  type: string
+                  enum:
+                    - remind_meal
+                    - share_photo
+                    - remind_supplement
+                    - cheer
+                  default: remind_meal
+                requestId:
+                  type: string
+                  format: uuid
+              additionalProperties: false
+      responses:
+        "201":
+          description: 提醒发送成功并返回最新小组件快照
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nudge:
+                    $ref: "#/components/schemas/BuddyNudge"
+                  cooldownSeconds:
+                    type: integer
+                  remainingToday:
+                    type: integer
+                  pushStatus:
+                    type: string
+                    enum:
+                      - sent
+                      - skipped_unconfigured
+                      - no_devices
+                      - failed
+                  snapshot:
+                    $ref: "#/components/schemas/BuddyWidgetSnapshot"
+                required:
+                  - nudge
+                  - cooldownSeconds
+                  - remainingToday
+                  - pushStatus
+                  - snapshot
+        "401":
+          description: X-Widget-Token 无效或已吊销
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "429":
+          description: 15 分钟冷却或当日上限
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/devices/push-token:
+    put:
+      operationId: upsertDevicePushToken
+      tags:
+        - 饭搭子与推送
+      summary: 注册/更新设备 APNs 令牌并签发受限小组件令牌
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                deviceId:
+                  type: string
+                  minLength: 8
+                  maxLength: 128
+                platform:
+                  type: string
+                  enum:
+                    - ios
+                    - android
+                  default: ios
+                apnsToken:
+                  type:
+                    - string
+                    - "null"
+                  pattern: ^[0-9a-fA-F]{32,255}$
+                apnsEnvironment:
+                  type: string
+                  enum:
+                    - sandbox
+                    - production
+                  default: production
+              required:
+                - deviceId
+              additionalProperties: false
+      responses:
+        "200":
+          description: 设备注册成功并返回一次性受限 widgetToken
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  device:
+                    type: object
+                    properties:
+                      deviceId:
+                        type: string
+                      platform:
+                        type: string
+                        enum:
+                          - ios
+                          - android
+                      apnsEnvironment:
+                        type: string
+                        enum:
+                          - sandbox
+                          - production
+                      hasApnsToken:
+                        type: boolean
+                      widgetToken:
+                        type: string
+                      apnsConfigured:
+                        type: boolean
+                    required:
+                      - deviceId
+                      - platform
+                      - apnsEnvironment
+                      - hasApnsToken
+                      - widgetToken
+                      - apnsConfigured
+                required:
+                  - device
+        "400":
+          description: 参数校验失败
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+    delete:
+      operationId: deleteDevicePushToken
+      tags:
+        - 饭搭子与推送
+      summary: 退出登录/切服时注销设备 APNs 令牌并吊销受限 widgetToken
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                deviceId:
+                  type: string
+                  minLength: 8
+                  maxLength: 128
+              additionalProperties: false
+      responses:
+        "200":
+          description: 已注销
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                    enum:
+                      - true
+                  removed:
+                    type: integer
+                required:
+                  - ok
+                  - removed
+        "401":
+          description: 未登录
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
 webhooks: {}

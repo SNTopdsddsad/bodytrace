@@ -5,6 +5,7 @@
  */
 import { z } from "zod";
 import { requireSession, unauthorized, invalidBody } from "@/lib/api-auth";
+import { notifyBuddyWidgetRefresh } from "@/services/buddy";
 import { removeMealPhoto } from "@/services/meal-photos";
 
 export const runtime = "nodejs";
@@ -20,5 +21,6 @@ export async function DELETE(request: Request, { params }: Ctx) {
   if (!parsed.success) return invalidBody(parsed.error);
   const removed = await removeMealPhoto(session.user.id, photoId);
   if (!removed) return Response.json({ error: "照片不存在" }, { status: 404 });
+  void notifyBuddyWidgetRefresh(session.user.id);
   return Response.json({ ok: true });
 }

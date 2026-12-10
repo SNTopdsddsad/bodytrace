@@ -17,6 +17,7 @@
 - [个人资料（profile）](#个人资料profile)
 - [数据管理与账号注销（records / account）](#数据管理与账号注销records--account)
 - [合规与协议（legal）](#合规与协议legal)
+- [饭搭子与推送设备（buddy / devices）](#饭搭子与推送设备buddy--devices)
 
 ## 通用约定
 
@@ -814,3 +815,44 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
   }
 }
 ```
+
+## 饭搭子与推送设备（buddy / devices）
+
+1 对 1 专属饭搭子共享饮食与 iOS 桌面小组件（`BodyTraceBuddyWidget`）接口。仅共享当日（`Asia/Shanghai`）饮食摘要、4 餐打卡状态、最新餐食与受隐私开关控制的餐照缩略图/热量数值；**绝不共享体重、体脂率、血压、手机号或邮箱**。
+
+### GET /api/v1/buddy/today
+
+查询当前用户的绑定状态、当日双人饮食摘要、共同连续打卡天数、最新收发提醒、未读提醒数、15 分钟冷却剩余秒数与本人隐私偏好（`sharePhotos` / `shareCalories`）。未绑定时返回 `isBound: false` 及当前有效的 6 位邀请码（如有）。
+
+### POST /api/v1/buddy/invite
+
+生成 6 位数字邀请码（24 小时有效，自动作废本人旧未用码）及深链 `bodytrace://buddy/join?code=XXXXXX`；若当前已绑定饭搭子则返回 `409`。
+
+### POST /api/v1/buddy/bind
+
+请求体：`{ "code": "482916" }`。按排序后的 `userId` 行锁在单事务内原子完成 1 对 1 绑定（防并发互绑死锁），并向邀请方异步发送 APNs 绑定通知。连续输错 5 次触发 15 分钟 `429` 防爆破频控（带 `Retry-After`）。
+
+### PATCH /api/v1/buddy/preferences
+
+请求体：`{ "sharePhotos"?: boolean, "shareCalories"?: boolean }`（至少提交一项）。更新本人共享偏好，并异步静默推送刷新对方桌面小组件。
+
+### DELETE /api/v1/buddy
+
+立即解除当前 1 对 1 绑定，删除双方活跃成员记录并异步静默推送清空对方桌面小组件。账号申请注销（`DELETE /api/v1/account`）与 7 天期满封存亦自动触发解绑与设备令牌吊销。
+
+### POST /api/v1/buddy/nudge
+
+请求体：`{ "presetKey": "remind_meal" | "share_photo" | "remind_supplement" | "cheer", "requestId"?: "<uuid>" }`。服务端强制 15 分钟冷却与每日 6 次上限（超限返回 `429`），支持 `requestId` 幂等，并向对方发送 APNs 弹窗通知与静默小组件刷新；服务器未配置 `.p8` APNs 密钥时优雅返回 `pushStatus: "skipped_unconfigured"`。
+
+### POST /api/v1/buddy/nudges/read
+
+将当前用户收到的全部未读提醒标记为已读。
+
+### PUT / DELETE /api/v1/devices/push-token
+
+- `PUT` 请求体：`{ "deviceId": "...", "platform": "ios" | "android", "apnsToken"?: "<hex>" | null, "apnsEnvironment": "sandbox" | "production" }`。注册/更新 APNs 令牌（同设备换号自动清理旧号残留 Token 防串号），并签发/轮换仅限搭子小组件使用的受限 `widgetToken`（客户端存入 iOS Shared Keychain，服务端只存 SHA-256 哈希）。
+- `DELETE` 请求体（可选）：`{ "deviceId"?: "..." }`。登出或切服时注销设备 APNs 令牌并立即吊销 `widgetToken`。
+
+### GET /api/v1/buddy/widget-snapshot & POST /api/v1/buddy/widget-nudge
+
+供 iOS 后台静默推送处理器与 WidgetKit `AppIntent` 使用的受限端点，通过请求头 `X-Widget-Token` 鉴权（`GET` 亦兼容登录会话），不可访问任何个人饮食写入、身体指标或账号接口。

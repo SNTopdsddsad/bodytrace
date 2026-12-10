@@ -29,6 +29,7 @@ function routes({ loggedIn = true, result = { ok: true, photo: { id }, created: 
   }, { process: { env: { BETTER_AUTH_URL: "http://localhost:3001" } } });
   const modules = { zod: { z }, "@/lib/api-auth": auth, "@/services/meal-slot": slot,
     "@/lib/meal-photo": { MEAL_PHOTO_MAX_BYTES },
+    "@/services/buddy": { notifyBuddyWidgetRefresh: async () => undefined },
     "@/services/meal-photos": {
       addMealPhoto: async (...args) => { calls.push(args); if (thrown) throw new Error("模拟存储结果未知"); return result; },
       getMealPhotoRequest: async (...args) => { calls.push(args); if (thrown) throw new Error("模拟核对失败"); return result; },

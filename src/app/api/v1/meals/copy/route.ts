@@ -3,6 +3,7 @@
  * 原子复制某历史餐次的全部食物条目到目标日期与餐次，按 requestId 幂等。
  */
 import { invalidBody, requireSession, unauthorized } from "@/lib/api-auth";
+import { notifyBuddyWidgetRefresh } from "@/services/buddy";
 import {
   MealCopyConflict,
   MealCopyNotFound,
@@ -19,6 +20,9 @@ export async function POST(request: Request) {
 
   try {
     const result = await copyMealEntries(session.user.id, parsed.data);
+    if (result.created) {
+      void notifyBuddyWidgetRefresh(session.user.id, parsed.data.date);
+    }
     return Response.json(
       { entries: result.entries },
       { status: result.created ? 201 : 200 },

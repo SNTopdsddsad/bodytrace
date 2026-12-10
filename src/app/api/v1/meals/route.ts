@@ -7,6 +7,7 @@ import { getSession, requireSession, unauthorized, invalidBody } from "@/lib/api
 import { getPhotosForDay } from "@/services/meal-photos";
 import { MEAL_ORDER } from "@/lib/nutrition";
 import { isValidDateStr } from "@/lib/date";
+import { notifyBuddyWidgetRefresh } from "@/services/buddy";
 import { addEntry, clearMeal, getDayEntries, mealClearSchema, mealCreateSchema } from "@/services/meals";
 
 export async function GET(request: Request) {
@@ -33,6 +34,7 @@ export async function POST(request: Request) {
 
   const entry = await addEntry(session.user.id, parsed.data);
   if (!entry) return Response.json({ error: "食物不存在" }, { status: 404 });
+  void notifyBuddyWidgetRefresh(session.user.id, entry.date);
   return Response.json({ entry }, { status: 201 });
 }
 
@@ -44,5 +46,6 @@ export async function DELETE(request: Request) {
 
   const cleared = await clearMeal(session.user.id, parsed.data);
   if (!cleared) return Response.json({ error: "这餐的记录已变化，请核对后重新确认。" }, { status: 409 });
+  void notifyBuddyWidgetRefresh(session.user.id, parsed.data.date);
   return Response.json({ cleared });
 }

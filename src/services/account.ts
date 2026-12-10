@@ -15,7 +15,16 @@
  */
 import { and, eq, isNotNull, isNull, like, lte, or } from "drizzle-orm";
 import { db } from "@/db";
-import { account, session, user, verification } from "@/db/schema";
+import {
+  account,
+  buddyInvite,
+  buddyLink,
+  buddyMember,
+  deviceToken,
+  session,
+  user,
+  verification,
+} from "@/db/schema";
 import {
   ACCOUNT_DELETION_GRACE_DAYS,
   ACCOUNT_DELETION_GRACE_MS,
@@ -52,19 +61,75 @@ type LockedUserForLifecycle = {
   deletedAt: Date | null;
 };
 
+export type UnboundBuddyInfo = {
+  exBuddyUserId: string;
+  linkId: string;
+};
+
 /**
- * 账号正式封存时解除社交搭子、桌面组件或共享绑定关系的统一钩子。
- * 当前阶段无独立社交绑定表，保留事务上下文与 userId 以便后续搭子/小组件表直接接入。
+ * 账号注销冷静期与正式封存时解除社交搭子、桌面组件及推送令牌的统一钩子。
+ * 兼容仅注入基础认证表的合规单元测试桩（表对象未定义时安全跳过）。
  */
 export async function unbindUserSocialRelations(
-  _tx: DbTransaction,
-  _userId: string,
-): Promise<void> {
-  void _tx;
-  void _userId;
+  tx: DbTransaction,
+  userId: string,
+): Promise<UnboundBuddyInfo | null> {
+  if (deviceToken) {
+    await tx.delete(deviceToken).where(eq(deviceToken.userId, userId));
+  }
+  if (buddyInvite) {
+    await tx.delete(buddyInvite).where(eq(buddyInvite.creatorUserId, userId));
+  }
+  if (!buddyMember || !buddyLink) return null;
+  const [member] = await tx
+    .select({ linkId: buddyMember.linkId, buddyUserId: buddyMember.buddyUserId })
+    .from(buddyMember)
+    .where(eq(buddyMember.userId, userId));
+  if (!member) return null;
+
+  // 统一先锁共享的 buddy_link 主键行，避免与前搭子并发解绑产生 AB-BA 死锁。
+  const [lockedLink] = await tx
+    .select({ id: buddyLink.id, status: buddyLink.status })
+    .from(buddyLink)
+    .where(eq(buddyLink.id, member.linkId))
+    .for("update");
+  if (!lockedLink || lockedLink.status !== "active") return null;
+
+  await tx.delete(buddyMember).where(eq(buddyMember.linkId, member.linkId));
+  await tx
+    .update(buddyLink)
+    .set({
+      status: "unbound",
+      unboundByUserId: userId,
+      unboundAt: new Date(),
+      updatedAt: new Date(),
+    })
+    .where(eq(buddyLink.id, member.linkId));
+
+  return { exBuddyUserId: member.buddyUserId, linkId: member.linkId };
 }
 
-export type SocialRelationsUnbinder = (tx: DbTransaction, userId: string) => Promise<void>;
+export type SocialRelationsUnbinder = (
+  tx: DbTransaction,
+  userId: string,
+) => Promise<UnboundBuddyInfo | null | void>;
+
+function dispatchSilentBuddyUnboundPush(unbound: UnboundBuddyInfo | null | void): void {
+  if (!unbound?.exBuddyUserId) return;
+  void import("@/services/devices")
+    .then(({ dispatchApnsToUser }) =>
+      dispatchApnsToUser(unbound.exBuddyUserId, {
+        pushType: "background",
+        priority: 5,
+        collapseId: `bt-buddy-${unbound.linkId}`,
+        payload: {
+          aps: { "content-available": 1 },
+          btType: "buddy_unbound",
+        },
+      }),
+    )
+    .catch(() => undefined);
+}
 
 async function archiveLockedUserInTx(
   tx: DbTransaction,
@@ -112,7 +177,8 @@ export async function requestAccountDeletion(
   now: Date = new Date(),
   unbindSocial: SocialRelationsUnbinder = unbindUserSocialRelations,
 ): Promise<AccountDeletionResponse | null> {
-  return db.transaction(async (tx) => {
+  let unboundBuddy: UnboundBuddyInfo | null | void = null;
+  const response = await db.transaction(async (tx) => {
     const [row] = await tx
       .select({
         id: user.id,
@@ -147,15 +213,20 @@ export async function requestAccountDeletion(
     await tx
       .delete(verification)
       .where(and(like(verification.identifier, "reset-password:%"), eq(verification.value, userId)));
+    unboundBuddy = await unbindSocial(tx, userId);
 
     const effectiveAt = computeAccountDeletionEffectiveAt(deletionRequestedAt);
     return {
-      ok: true,
+      ok: true as const,
       graceDays: ACCOUNT_DELETION_GRACE_DAYS,
       deletionRequestedAt: deletionRequestedAt.toISOString(),
       effectiveAt: effectiveAt.toISOString(),
     };
   });
+
+  // 事务提交后静默推送给前搭子，即时清空其桌面饭搭子小组件。
+  dispatchSilentBuddyUnboundPush(unboundBuddy);
+  return response;
 }
 
 /** 按主键惰性封存冷静期已届满的账号。 */

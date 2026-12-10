@@ -615,6 +615,163 @@ export const workoutLog = mysqlTable(
   ],
 );
 
+export const buddyLinkStatuses = ["active", "unbound"] as const;
+export const buddyNudgePresetKeys = [
+  "remind_meal",
+  "share_photo",
+  "remind_supplement",
+  "cheer",
+] as const;
+export const devicePlatforms = ["ios", "android"] as const;
+export const apnsEnvironments = ["sandbox", "production"] as const;
+
+/** 饭搭子 6 位绑定邀请码（24 小时有效，创建新码自动作废旧未用码）。 */
+export const buddyInvite = mysqlTable(
+  "bodytrace_buddy_invite",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().$defaultFn(randomUUID),
+    creatorUserId: varchar("creator_user_id", { length: 255 })
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    code: varchar("code", { length: 6 }).notNull(),
+    expiresAt: datetime("expires_at", { mode: "date", fsp: 3 }).notNull(),
+    usedByUserId: varchar("used_by_user_id", { length: 255 }).references(
+      () => user.id,
+      { onDelete: "set null" },
+    ),
+    usedAt: datetime("used_at", { mode: "date", fsp: 3 }),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [
+    unique("buddy_invite_code_unique").on(t.code),
+    index("buddy_invite_creator_idx").on(t.creatorUserId),
+  ],
+);
+
+/** 1 对 1 饭搭子绑定关系主表（规范化 userAId < userBId，保留历史解绑审计）。 */
+export const buddyLink = mysqlTable(
+  "bodytrace_buddy_link",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().$defaultFn(randomUUID),
+    userAId: varchar("user_a_id", { length: 255 })
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    userBId: varchar("user_b_id", { length: 255 })
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    status: mysqlEnum("status", buddyLinkStatuses).notNull().default("active"),
+    unboundByUserId: varchar("unbound_by_user_id", { length: 255 }).references(
+      () => user.id,
+      { onDelete: "set null" },
+    ),
+    unboundAt: datetime("unbound_at", { mode: "date", fsp: 3 }),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+    updatedAt: datetime("updated_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [
+    index("buddy_link_user_a_status_idx").on(t.userAId, t.status),
+    index("buddy_link_user_b_status_idx").on(t.userBId, t.status),
+  ],
+);
+
+/**
+ * 当前生效的 1 对 1 饭搭子成员表：以 userId 为主键从数据库层强约束单人仅可绑定一位搭子，
+ * 同时承载本人的共享隐私偏好（是否共享餐照缩略图、是否共享具体热量数值）。
+ */
+export const buddyMember = mysqlTable(
+  "bodytrace_buddy_member",
+  {
+    userId: varchar("user_id", { length: 255 })
+      .primaryKey()
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    linkId: varchar("link_id", { length: 36 })
+      .notNull()
+      .references(() => buddyLink.id, { onDelete: "cascade" }),
+    buddyUserId: varchar("buddy_user_id", { length: 255 })
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    sharePhotos: boolean("share_photos").notNull().default(true),
+    shareCalories: boolean("share_calories").notNull().default(true),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+    updatedAt: datetime("updated_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [
+    index("buddy_member_link_idx").on(t.linkId),
+    index("buddy_member_buddy_idx").on(t.buddyUserId),
+  ],
+);
+
+/** 饭搭子温和提醒打卡记录（仅存服务端白名单预设语，防自由文本滥用并支持 15 分钟冷却与每日限频）。 */
+export const buddyNudge = mysqlTable(
+  "bodytrace_buddy_nudge",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().$defaultFn(randomUUID),
+    linkId: varchar("link_id", { length: 36 })
+      .notNull()
+      .references(() => buddyLink.id, { onDelete: "cascade" }),
+    senderUserId: varchar("sender_user_id", { length: 255 })
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    receiverUserId: varchar("receiver_user_id", { length: 255 })
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    presetKey: mysqlEnum("preset_key", buddyNudgePresetKeys).notNull(),
+    message: varchar("message", { length: 120 }).notNull(),
+    bizDate: date("biz_date", { mode: "string" }).notNull(),
+    requestId: varchar("request_id", { length: 36 }),
+    readAt: datetime("read_at", { mode: "date", fsp: 3 }),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [
+    unique("buddy_nudge_sender_request_unique").on(t.senderUserId, t.requestId),
+    index("buddy_nudge_link_sender_created_idx").on(t.linkId, t.senderUserId, t.createdAt),
+    index("buddy_nudge_receiver_read_created_idx").on(t.receiverUserId, t.readAt, t.createdAt),
+  ],
+);
+
+/** 移动端设备 APNs 推送令牌与受限小组件同步令牌（仅存 SHA-256 摘要，登出/注销即吊销）。 */
+export const deviceToken = mysqlTable(
+  "bodytrace_device_token",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().$defaultFn(randomUUID),
+    userId: varchar("user_id", { length: 255 })
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    deviceId: varchar("device_id", { length: 128 }).notNull(),
+    platform: mysqlEnum("platform", devicePlatforms).notNull().default("ios"),
+    apnsToken: varchar("apns_token", { length: 255 }),
+    apnsEnvironment: mysqlEnum("apns_environment", apnsEnvironments)
+      .notNull()
+      .default("production"),
+    widgetTokenHash: varchar("widget_token_hash", { length: 64 }),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+    updatedAt: datetime("updated_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [
+    unique("device_token_user_device_unique").on(t.userId, t.deviceId),
+    unique("device_token_widget_hash_unique").on(t.widgetTokenHash),
+    index("device_token_user_idx").on(t.userId),
+    index("device_token_apns_idx").on(t.apnsToken),
+  ],
+);
+
 export type Food = typeof food.$inferSelect;
 export type MealEntry = Omit<typeof mealEntry.$inferSelect, "nutritionBasis">;
 export type DailyGoal = typeof dailyGoal.$inferSelect;
@@ -624,3 +781,8 @@ export type SupplementRow = typeof supplement.$inferSelect;
 export type SupplementIntakeRow = typeof supplementIntake.$inferSelect;
 export type WorkoutExerciseRow = typeof workoutExercise.$inferSelect;
 export type WorkoutLogRow = typeof workoutLog.$inferSelect;
+export type BuddyInviteRow = typeof buddyInvite.$inferSelect;
+export type BuddyLinkRow = typeof buddyLink.$inferSelect;
+export type BuddyMemberRow = typeof buddyMember.$inferSelect;
+export type BuddyNudgeRow = typeof buddyNudge.$inferSelect;
+export type DeviceTokenRow = typeof deviceToken.$inferSelect;

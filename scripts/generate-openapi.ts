@@ -43,6 +43,14 @@ import {
   workoutLogSchemas,
   workoutSetSchema,
 } from "@/lib/workouts";
+import {
+  BUDDY_NUDGE_PRESET_KEYS,
+  buddyBindSchema,
+  buddyNudgeSchema,
+  buddyPreferencesSchema,
+  devicePushTokenDeleteSchema,
+  devicePushTokenPutSchema,
+} from "@/lib/buddy";
 
 extendZodWithOpenApi(z);
 
@@ -1736,6 +1744,335 @@ registry.registerPath({
   },
 });
 
+/* ───────────────────────────── 饭搭子与推送设备 ───────────────────────────── */
+
+const BuddyMealSlots = registry.register(
+  "BuddyMealSlots",
+  z.object({
+    breakfast: z.boolean(),
+    lunch: z.boolean(),
+    dinner: z.boolean(),
+    snack: z.boolean(),
+  }),
+);
+
+const BuddyLatestMeal = registry.register(
+  "BuddyLatestMeal",
+  z.object({
+    mealType: z.enum(MEAL_ORDER),
+    label: z.string(),
+    foodName: z.string(),
+    calories: z.number().int().nullable(),
+    timeHHmm: z.string(),
+    thumbUrl: z.string().nullable(),
+    thumbKey: z.string().nullable(),
+  }),
+);
+
+const BuddyPersonSummary = registry.register(
+  "BuddyPersonSummary",
+  z.object({
+    displayName: z.string(),
+    bizDate: z.string(),
+    mealSlots: BuddyMealSlots,
+    mealsCount: z.number().int(),
+    consumedKcal: z.number().int().nullable(),
+    goalKcal: z.number().int().nullable(),
+    remainingKcal: z.number().int().nullable(),
+    caloriesShared: z.boolean(),
+    photosShared: z.boolean(),
+    latestMeal: BuddyLatestMeal.nullable(),
+    meals: z.array(
+      z.object({
+        mealType: z.enum(MEAL_ORDER),
+        label: z.string(),
+        foodSummary: z.string(),
+        itemCount: z.number().int(),
+        calories: z.number().int().nullable(),
+        timeHHmm: z.string(),
+        thumbUrl: z.string().nullable(),
+      }),
+    ),
+  }),
+);
+
+const BuddyNudge = registry.register(
+  "BuddyNudge",
+  z.object({
+    id: uuid,
+    presetKey: z.enum(BUDDY_NUDGE_PRESET_KEYS),
+    message: z.string(),
+    senderName: z.string(),
+    isFromMe: z.boolean(),
+    createdAt: dateTime,
+    readAt: dateTime.nullable(),
+  }),
+);
+
+const BuddyTodayResponse = registry.register(
+  "BuddyTodayResponse",
+  z.object({
+    isBound: z.boolean(),
+    bizDate: z.string(),
+    linkId: uuid.nullable(),
+    boundAt: dateTime.nullable(),
+    streakDays: z.number().int(),
+    activeInvite: z
+      .object({ code: z.string(), expiresAt: dateTime, deepLink: z.string() })
+      .nullable(),
+    myPreferences: z.object({ sharePhotos: z.boolean(), shareCalories: z.boolean() }),
+    buddy: BuddyPersonSummary.nullable(),
+    me: BuddyPersonSummary,
+    latestReceivedNudge: BuddyNudge.nullable(),
+    latestSentNudge: BuddyNudge.nullable(),
+    unreadNudgeCount: z.number().int(),
+    needsRemindBuddy: z.boolean(),
+    nudgeCooldownSeconds: z.number().int(),
+    nudgeRemainingToday: z.number().int(),
+    presets: z.array(
+      z.object({
+        key: z.enum(BUDDY_NUDGE_PRESET_KEYS),
+        label: z.string(),
+        message: z.string(),
+      }),
+    ),
+  }),
+);
+
+const BuddyWidgetSnapshot = registry.register(
+  "BuddyWidgetSnapshot",
+  z.object({
+    version: z.literal(1),
+    isAuthenticated: z.literal(true),
+    isBound: z.boolean(),
+    bizDate: z.string(),
+    streakDays: z.number().int(),
+    needsRemindBuddy: z.boolean(),
+    cooldownUntilUtc: dateTime.nullable(),
+    incomingNudge: z
+      .object({
+        id: uuid,
+        senderName: z.string(),
+        presetKey: z.enum(BUDDY_NUDGE_PRESET_KEYS),
+        message: z.string(),
+        createdAtUtc: dateTime,
+      })
+      .nullable(),
+    buddy: z.looseObject({ displayName: z.string(), mealSlots: BuddyMealSlots }).nullable(),
+    me: z.looseObject({ displayName: z.string(), mealSlots: BuddyMealSlots }),
+    updatedAtUtc: dateTime,
+  }),
+);
+
+registry.registerPath({
+  method: "get",
+  path: "/api/v1/buddy/today",
+  operationId: "getBuddyToday",
+  tags: ["饭搭子与推送"],
+  summary: "查询今日 1 对 1 饭搭子共享饮食看板",
+  description:
+    "仅返回当日饮食摘要、4 餐打卡点阵、受双方隐私开关控制的餐照缩略图/热量数值、连签天数与最新提醒；绝不暴露体重/体脂/血压或联系方式。",
+  responses: {
+    "200": { description: "今日双人饮食看板", content: { "application/json": { schema: BuddyTodayResponse } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/v1/buddy/invite",
+  operationId: "createBuddyInvite",
+  tags: ["饭搭子与推送"],
+  summary: "生成 6 位数字绑定邀请码（24 小时有效）",
+  responses: {
+    "201": {
+      description: "邀请码已生成",
+      content: {
+        "application/json": {
+          schema: z.object({
+            invite: z.object({ code: z.string(), expiresAt: dateTime, deepLink: z.string() }),
+          }),
+        },
+      },
+    },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "已绑定饭搭子", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/v1/buddy/bind",
+  operationId: "bindBuddyByCode",
+  tags: ["饭搭子与推送"],
+  summary: "输入 6 位邀请码完成 1 对 1 绑定",
+  request: { body: { required: true, content: { "application/json": { schema: buddyBindSchema } } } },
+  responses: {
+    "201": { description: "绑定成功并返回今日看板", content: { "application/json": { schema: BuddyTodayResponse } } },
+    "400": { description: "邀请码格式非法或绑定本人", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "邀请码无效或过期", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "任一方已有绑定搭子", content: { "application/json": { schema: ApiError } } },
+    "429": { description: "输错次数过多触发防爆破限频", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/v1/buddy/preferences",
+  operationId: "updateBuddyPreferences",
+  tags: ["饭搭子与推送"],
+  summary: "更新本人向搭子共享餐照缩略图或具体热量数值的隐私开关",
+  request: { body: { required: true, content: { "application/json": { schema: buddyPreferencesSchema } } } },
+  responses: {
+    "200": {
+      description: "已更新并静默刷新对方桌面小组件",
+      content: {
+        "application/json": {
+          schema: z.object({ preferences: z.object({ sharePhotos: z.boolean(), shareCalories: z.boolean() }) }),
+        },
+      },
+    },
+    "400": { description: "参数校验失败", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "尚未绑定饭搭子", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/v1/buddy",
+  operationId: "unbindBuddy",
+  tags: ["饭搭子与推送"],
+  summary: "解除当前 1 对 1 饭搭子绑定",
+  responses: {
+    "200": { description: "已解绑并静默清空对方小组件", content: { "application/json": { schema: OkResult } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "尚未绑定饭搭子", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/v1/buddy/nudge",
+  operationId: "sendBuddyNudge",
+  tags: ["饭搭子与推送"],
+  summary: "发送温和预设提醒打卡（APNs 弹窗 + 静默刷新）",
+  request: { body: { required: true, content: { "application/json": { schema: buddyNudgeSchema } } } },
+  responses: {
+    "201": {
+      description: "提醒已落库并调度 APNs 推送",
+      content: {
+        "application/json": {
+          schema: z.object({
+            nudge: BuddyNudge,
+            cooldownSeconds: z.number().int(),
+            remainingToday: z.number().int(),
+            pushStatus: z.enum(["sent", "skipped_unconfigured", "no_devices", "failed"]),
+          }),
+        },
+      },
+    },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "未绑定饭搭子", content: { "application/json": { schema: ApiError } } },
+    "429": { description: "15 分钟冷却或当日 6 次上限", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/v1/buddy/nudges/read",
+  operationId: "markBuddyNudgesRead",
+  tags: ["饭搭子与推送"],
+  summary: "将未读饭搭子提醒标为已读",
+  responses: {
+    "200": { description: "已标为已读", content: { "application/json": { schema: z.object({ ok: z.literal(true), marked: z.number().int() }) } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/v1/buddy/widget-snapshot",
+  operationId: "getBuddyWidgetSnapshot",
+  tags: ["饭搭子与推送"],
+  summary: "获取 iOS 桌面小组件专用脱敏双人快照（支持 X-Widget-Token）",
+  responses: {
+    "200": { description: "小组件脱敏快照", content: { "application/json": { schema: z.object({ snapshot: BuddyWidgetSnapshot }) } } },
+    "401": { description: "令牌无效或已吊销", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/v1/buddy/widget-nudge",
+  operationId: "sendBuddyWidgetNudge",
+  tags: ["饭搭子与推送"],
+  summary: "iOS 17+ 桌面小组件 AppIntent 触发预设提醒（仅认 X-Widget-Token）",
+  request: { body: { required: true, content: { "application/json": { schema: buddyNudgeSchema } } } },
+  responses: {
+    "201": {
+      description: "提醒发送成功并返回最新小组件快照",
+      content: {
+        "application/json": {
+          schema: z.object({
+            nudge: BuddyNudge,
+            cooldownSeconds: z.number().int(),
+            remainingToday: z.number().int(),
+            pushStatus: z.enum(["sent", "skipped_unconfigured", "no_devices", "failed"]),
+            snapshot: BuddyWidgetSnapshot,
+          }),
+        },
+      },
+    },
+    "401": { description: "X-Widget-Token 无效或已吊销", content: { "application/json": { schema: ApiError } } },
+    "429": { description: "15 分钟冷却或当日上限", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/v1/devices/push-token",
+  operationId: "upsertDevicePushToken",
+  tags: ["饭搭子与推送"],
+  summary: "注册/更新设备 APNs 令牌并签发受限小组件令牌",
+  request: { body: { required: true, content: { "application/json": { schema: devicePushTokenPutSchema } } } },
+  responses: {
+    "200": {
+      description: "设备注册成功并返回一次性受限 widgetToken",
+      content: {
+        "application/json": {
+          schema: z.object({
+            device: z.object({
+              deviceId: z.string(),
+              platform: z.enum(["ios", "android"]),
+              apnsEnvironment: z.enum(["sandbox", "production"]),
+              hasApnsToken: z.boolean(),
+              widgetToken: z.string(),
+              apnsConfigured: z.boolean(),
+            }),
+          }),
+        },
+      },
+    },
+    "400": { description: "参数校验失败", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/v1/devices/push-token",
+  operationId: "deleteDevicePushToken",
+  tags: ["饭搭子与推送"],
+  summary: "退出登录/切服时注销设备 APNs 令牌并吊销受限 widgetToken",
+  request: { body: { required: false, content: { "application/json": { schema: devicePushTokenDeleteSchema } } } },
+  responses: {
+    "200": { description: "已注销", content: { "application/json": { schema: z.object({ ok: z.literal(true), removed: z.number().int() }) } } },
+    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
 /* ───────────────────────────── 组装输出 ───────────────────────────── */
 
 registry.registerComponent("securitySchemes", "cookieAuth", {
@@ -1796,6 +2133,7 @@ const doc = generator.generateDocument({
     { name: "个人资料", description: "性别 / 身高 / 体重 / 目标体重，null 表示未填写；含冷静期恢复时间戳" },
     { name: "数据管理", description: "一键清空本人全部业务记录与 7 天冷静期账号注销" },
     { name: "合规与协议", description: "公开免登录的《隐私政策》与《用户协议》结构化内容接口" },
+    { name: "饭搭子与推送", description: "1 对 1 专属饭搭子邀请绑定、每日饮食共享看板、温和提醒打卡与 Apple APNs 设备注册" },
   ],
   security: [{ cookieAuth: [] }, { bearerAuth: [] }],
   externalDocs: {

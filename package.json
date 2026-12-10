@@ -32,6 +32,7 @@
     "test:phone-auth-integration": "node scripts/phone-auth-integration-test.mjs",
     "test:compliance": "node --test scripts/account-compliance.test.mjs",
     "test:account-integration": "node scripts/account-compliance-integration-test.mjs",
+    "test:buddy": "node --test scripts/buddy-and-apns.test.mjs",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:push": "drizzle-kit push",

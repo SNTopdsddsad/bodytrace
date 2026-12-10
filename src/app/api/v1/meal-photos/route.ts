@@ -7,6 +7,7 @@
 import { z } from "zod";
 import { getSession, requireSession, unauthorized, invalidBody } from "@/lib/api-auth";
 import { MEAL_PHOTO_MAX_BYTES } from "@/lib/meal-photo";
+import { notifyBuddyWidgetRefresh } from "@/services/buddy";
 import { addMealPhoto, getMealPhotoRequest, type AddMealPhotoResult } from "@/services/meal-photos";
 import { mealSlotSchema } from "@/services/meal-slot";
 
@@ -70,7 +71,12 @@ export async function POST(request: Request) {
     console.error("[BodyTrace] 照片保存结果待核对", error);
     return Response.json({ error: "照片保存结果尚未确认，请重试核对" }, { status: 502 });
   }
-  if (result.ok) return Response.json({ photo: result.photo }, { status: result.created ? 201 : 200 });
+  if (result.ok) {
+    if (result.created) {
+      void notifyBuddyWidgetRefresh(session.user.id, parsed.data.date);
+    }
+    return Response.json({ photo: result.photo }, { status: result.created ? 201 : 200 });
+  }
 
   switch (result.reason) {
     case "conflict":
