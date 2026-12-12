@@ -22,7 +22,7 @@ import { todayStr } from "@/lib/date";
 import { RECENT_MEALS_DEFAULT_DAYS, RECENT_MEALS_MAX_DAYS } from "@/lib/meal-reuse";
 import { MEAL_ORDER } from "@/lib/nutrition";
 import { mealClearSchema, mealCopySchema, mealCreateSchema, mealPatchSchema } from "@/services/meals";
-import { mealSlotSchema } from "@/services/meal-slot";
+import { mealSlotSchema, mealWriteSlotSchema } from "@/services/meal-slot";
 import { foodInputSchema, foodPatchSchema } from "@/services/foods";
 import { goalsSchema } from "@/services/goals";
 import { profileSchema } from "@/services/profile";
@@ -47,6 +47,7 @@ import {
   BUDDY_NUDGE_PRESET_KEYS,
   buddyBindSchema,
   buddyNudgeSchema,
+  buddyWidgetNudgeSchema,
   buddyPreferencesSchema,
   devicePushTokenDeleteSchema,
   devicePushTokenPutSchema,
@@ -144,6 +145,7 @@ const MealEntry = registry.register(
     userId: z.string(),
     date: z.string(),
     mealType: z.enum(MEAL_ORDER),
+    mealTime: mealWriteSlotSchema.shape.mealTime.unwrap().nullable(),
     foodId: uuid.nullable().describe("一次性快照记餐或原食物删除后为 null，记录仍可改克数、可删除"),
     name: z.string(),
     grams: z.number(),
@@ -810,6 +812,7 @@ registry.registerPath({
           schema: z.object({
             date: mealSlotSchema.shape.date.describe("不能晚于应用时区的今天"),
             mealType: mealSlotSchema.shape.mealType,
+            mealTime: mealWriteSlotSchema.shape.mealTime,
             requestId: uuid.optional().describe("新客户端必传；幂等重试复用"),
             file: z.string().openapi({ format: "binary", description: "单张非空图片，1 B–8 MiB" }),
           }).openapi({ not: { required: ["type"] } }),
@@ -1775,13 +1778,13 @@ const BuddyPersonSummary = registry.register(
     displayName: z.string(),
     bizDate: z.string(),
     mealSlots: BuddyMealSlots,
-    mealsCount: z.number().int(),
+    mealsCount: z.number().int().describe("当日餐次摘要数，与 meals.length 一致，最多 6 餐"),
     consumedKcal: z.number().int().nullable(),
     goalKcal: z.number().int().nullable(),
     remainingKcal: z.number().int().nullable(),
     caloriesShared: z.boolean(),
     photosShared: z.boolean(),
-    latestMeal: BuddyLatestMeal.nullable(),
+    latestMeal: z.union([BuddyLatestMeal, z.null()]),
     meals: z.array(
       z.object({
         mealType: z.enum(MEAL_ORDER),
@@ -1791,6 +1794,7 @@ const BuddyPersonSummary = registry.register(
         calories: z.number().int().nullable(),
         timeHHmm: z.string(),
         thumbUrl: z.string().nullable(),
+        thumbKey: z.string().nullable(),
       }),
     ),
   }),
@@ -1821,10 +1825,10 @@ const BuddyTodayResponse = registry.register(
       .object({ code: z.string(), expiresAt: dateTime, deepLink: z.string() })
       .nullable(),
     myPreferences: z.object({ sharePhotos: z.boolean(), shareCalories: z.boolean() }),
-    buddy: BuddyPersonSummary.nullable(),
+    buddy: z.union([BuddyPersonSummary, z.null()]),
     me: BuddyPersonSummary,
-    latestReceivedNudge: BuddyNudge.nullable(),
-    latestSentNudge: BuddyNudge.nullable(),
+    latestReceivedNudge: z.union([BuddyNudge, z.null()]),
+    latestSentNudge: z.union([BuddyNudge, z.null()]),
     unreadNudgeCount: z.number().int(),
     needsRemindBuddy: z.boolean(),
     nudgeCooldownSeconds: z.number().int(),
@@ -1839,15 +1843,33 @@ const BuddyTodayResponse = registry.register(
   }),
 );
 
+const BuddyWidgetPerson = registry.register(
+  "BuddyWidgetPerson",
+  z.object({
+    displayName: z.string(),
+    photosShared: z.boolean(),
+    meals: z.array(
+      z.object({
+        mealType: z.enum(MEAL_ORDER),
+        foodSummary: z.string(),
+        timeHHmm: z.string(),
+        thumbKey: z.string().nullable(),
+      }),
+    ),
+  }),
+);
+
 const BuddyWidgetSnapshot = registry.register(
   "BuddyWidgetSnapshot",
   z.object({
-    version: z.literal(1),
+    version: z.literal(2),
+    linkId: uuid.nullable(),
     isAuthenticated: z.literal(true),
     isBound: z.boolean(),
     bizDate: z.string(),
-    streakDays: z.number().int(),
-    needsRemindBuddy: z.boolean(),
+    lastNudgePreset: z.enum(BUDDY_NUDGE_PRESET_KEYS).nullable(),
+    remainingToday: z.number().int(),
+    thumbnailUrls: z.record(z.string(), z.string()),
     cooldownUntilUtc: dateTime.nullable(),
     incomingNudge: z
       .object({
@@ -1858,8 +1880,8 @@ const BuddyWidgetSnapshot = registry.register(
         createdAtUtc: dateTime,
       })
       .nullable(),
-    buddy: z.looseObject({ displayName: z.string(), mealSlots: BuddyMealSlots }).nullable(),
-    me: z.looseObject({ displayName: z.string(), mealSlots: BuddyMealSlots }),
+    buddy: z.union([BuddyWidgetPerson, z.null()]),
+    me: BuddyWidgetPerson,
     updatedAtUtc: dateTime,
   }),
 );
@@ -1957,7 +1979,7 @@ registry.registerPath({
   path: "/api/v1/buddy/nudge",
   operationId: "sendBuddyNudge",
   tags: ["饭搭子与推送"],
-  summary: "发送温和预设提醒打卡（APNs 弹窗 + 静默刷新）",
+  summary: "发送预设搭子消息（APNs 弹窗 + 静默刷新）",
   request: { body: { required: true, content: { "application/json": { schema: buddyNudgeSchema } } } },
   responses: {
     "201": {
@@ -2003,30 +2025,29 @@ registry.registerPath({
   },
 });
 
+const widgetNudgeReply = z.object({
+  nudge: BuddyNudge,
+  cooldownSeconds: z.number().int(),
+  remainingToday: z.number().int(),
+  pushStatus: z.enum(["sent", "skipped_unconfigured", "no_devices", "failed"]),
+  snapshot: BuddyWidgetSnapshot,
+});
+const widgetNudgeError = z.object({ error: z.string(), snapshot: BuddyWidgetSnapshot.optional() });
+
 registry.registerPath({
   method: "post",
   path: "/api/v1/buddy/widget-nudge",
   operationId: "sendBuddyWidgetNudge",
   tags: ["饭搭子与推送"],
-  summary: "iOS 17+ 桌面小组件 AppIntent 触发预设提醒（仅认 X-Widget-Token）",
-  request: { body: { required: true, content: { "application/json": { schema: buddyNudgeSchema } } } },
+  summary: "空餐盘邀请搭子吃饭（仅认 X-Widget-Token）",
+  request: { body: { required: true, content: { "application/json": { schema: buddyWidgetNudgeSchema } } } },
   responses: {
-    "201": {
-      description: "提醒发送成功并返回最新小组件快照",
-      content: {
-        "application/json": {
-          schema: z.object({
-            nudge: BuddyNudge,
-            cooldownSeconds: z.number().int(),
-            remainingToday: z.number().int(),
-            pushStatus: z.enum(["sent", "skipped_unconfigured", "no_devices", "failed"]),
-            snapshot: BuddyWidgetSnapshot,
-          }),
-        },
-      },
-    },
+    "200": { description: "幂等重放，不重复推送", content: { "application/json": { schema: widgetNudgeReply } } },
+    "201": { description: "邀请发送成功", content: { "application/json": { schema: widgetNudgeReply } } },
+    "400": { description: "缺少邀请上下文或参数无效", content: { "application/json": { schema: ApiError } } },
     "401": { description: "X-Widget-Token 无效或已吊销", content: { "application/json": { schema: ApiError } } },
-    "429": { description: "15 分钟冷却或当日上限", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "绑定、餐次或空位已变化，或请求编号冲突", content: { "application/json": { schema: widgetNudgeError } } },
+    "429": { description: "冷却或当日上限", content: { "application/json": { schema: widgetNudgeError } } },
   },
 });
 
@@ -2133,7 +2154,7 @@ const doc = generator.generateDocument({
     { name: "个人资料", description: "性别 / 身高 / 体重 / 目标体重，null 表示未填写；含冷静期恢复时间戳" },
     { name: "数据管理", description: "一键清空本人全部业务记录与 7 天冷静期账号注销" },
     { name: "合规与协议", description: "公开免登录的《隐私政策》与《用户协议》结构化内容接口" },
-    { name: "饭搭子与推送", description: "1 对 1 专属饭搭子邀请绑定、每日饮食共享看板、温和提醒打卡与 Apple APNs 设备注册" },
+    { name: "饭搭子与推送", description: "1 对 1 专属饭搭子邀请绑定、每日饮食共享看板、预设搭子消息与 Apple APNs 设备注册" },
   ],
   security: [{ cookieAuth: [] }, { bearerAuth: [] }],
   externalDocs: {

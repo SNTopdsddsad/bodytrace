@@ -55,7 +55,7 @@ tags:
   - name: 合规与协议
     description: 公开免登录的《隐私政策》与《用户协议》结构化内容接口
   - name: 饭搭子与推送
-    description: 1 对 1 专属饭搭子邀请绑定、每日饮食共享看板、温和提醒打卡与 Apple APNs 设备注册
+    description: 1 对 1 专属饭搭子邀请绑定、每日饮食共享看板、预设搭子消息与 Apple APNs 设备注册
 security:
   - cookieAuth: []
   - bearerAuth: []
@@ -284,6 +284,11 @@ components:
             - lunch
             - dinner
             - snack
+        mealTime:
+          type:
+            - string
+            - "null"
+          pattern: ^([01]\d|2[0-3]):[0-5]\d$
         foodId:
           type:
             - string
@@ -310,6 +315,7 @@ components:
         - userId
         - date
         - mealType
+        - mealTime
         - foodId
         - name
         - grams
@@ -1221,6 +1227,7 @@ components:
           $ref: "#/components/schemas/BuddyMealSlots"
         mealsCount:
           type: integer
+          description: 当日餐次摘要数，与 meals.length 一致，最多 6 餐
         consumedKcal:
           type:
             - integer
@@ -1238,11 +1245,9 @@ components:
         photosShared:
           type: boolean
         latestMeal:
-          allOf:
+          anyOf:
             - $ref: "#/components/schemas/BuddyLatestMeal"
-            - type:
-                - object
-                - "null"
+            - type: "null"
         meals:
           type: array
           items:
@@ -1271,6 +1276,10 @@ components:
                 type:
                   - string
                   - "null"
+              thumbKey:
+                type:
+                  - string
+                  - "null"
             required:
               - mealType
               - label
@@ -1279,6 +1288,7 @@ components:
               - calories
               - timeHHmm
               - thumbUrl
+              - thumbKey
       required:
         - displayName
         - bizDate
@@ -1372,25 +1382,19 @@ components:
             - sharePhotos
             - shareCalories
         buddy:
-          allOf:
+          anyOf:
             - $ref: "#/components/schemas/BuddyPersonSummary"
-            - type:
-                - object
-                - "null"
+            - type: "null"
         me:
           $ref: "#/components/schemas/BuddyPersonSummary"
         latestReceivedNudge:
-          allOf:
+          anyOf:
             - $ref: "#/components/schemas/BuddyNudge"
-            - type:
-                - object
-                - "null"
+            - type: "null"
         latestSentNudge:
-          allOf:
+          anyOf:
             - $ref: "#/components/schemas/BuddyNudge"
-            - type:
-                - object
-                - "null"
+            - type: "null"
         unreadNudgeCount:
           type: integer
         needsRemindBuddy:
@@ -1436,13 +1440,54 @@ components:
         - nudgeCooldownSeconds
         - nudgeRemainingToday
         - presets
+    BuddyWidgetPerson:
+      type: object
+      properties:
+        displayName:
+          type: string
+        photosShared:
+          type: boolean
+        meals:
+          type: array
+          items:
+            type: object
+            properties:
+              mealType:
+                type: string
+                enum:
+                  - breakfast
+                  - lunch
+                  - dinner
+                  - snack
+              foodSummary:
+                type: string
+              timeHHmm:
+                type: string
+              thumbKey:
+                type:
+                  - string
+                  - "null"
+            required:
+              - mealType
+              - foodSummary
+              - timeHHmm
+              - thumbKey
+      required:
+        - displayName
+        - photosShared
+        - meals
     BuddyWidgetSnapshot:
       type: object
       properties:
         version:
           type: number
           enum:
-            - 1
+            - 2
+        linkId:
+          type:
+            - string
+            - "null"
+          format: uuid
         isAuthenticated:
           type: boolean
           enum:
@@ -1451,10 +1496,22 @@ components:
           type: boolean
         bizDate:
           type: string
-        streakDays:
+        lastNudgePreset:
+          type:
+            - string
+            - "null"
+          enum:
+            - remind_meal
+            - share_photo
+            - remind_supplement
+            - cheer
+            - null
+        remainingToday:
           type: integer
-        needsRemindBuddy:
-          type: boolean
+        thumbnailUrls:
+          type: object
+          additionalProperties:
+            type: string
         cooldownUntilUtc:
           type:
             - string
@@ -1489,39 +1546,23 @@ components:
             - message
             - createdAtUtc
         buddy:
-          type:
-            - object
-            - "null"
-          properties:
-            displayName:
-              type: string
-            mealSlots:
-              $ref: "#/components/schemas/BuddyMealSlots"
-          required:
-            - displayName
-            - mealSlots
-          additionalProperties: {}
+          anyOf:
+            - $ref: "#/components/schemas/BuddyWidgetPerson"
+            - type: "null"
         me:
-          type: object
-          properties:
-            displayName:
-              type: string
-            mealSlots:
-              $ref: "#/components/schemas/BuddyMealSlots"
-          required:
-            - displayName
-            - mealSlots
-          additionalProperties: {}
+          $ref: "#/components/schemas/BuddyWidgetPerson"
         updatedAtUtc:
           type: string
           format: date-time
       required:
         - version
+        - linkId
         - isAuthenticated
         - isBound
         - bizDate
-        - streakDays
-        - needsRemindBuddy
+        - lastNudgePreset
+        - remainingToday
+        - thumbnailUrls
         - cooldownUntilUtc
         - incomingNudge
         - buddy
@@ -2194,6 +2235,9 @@ paths:
                         - lunch
                         - dinner
                         - snack
+                    mealTime:
+                      type: string
+                      pattern: ^([01]\d|2[0-3]):[0-5]\d$
                     foodId:
                       type: string
                       format: uuid
@@ -2217,6 +2261,9 @@ paths:
                         - lunch
                         - dinner
                         - snack
+                    mealTime:
+                      type: string
+                      pattern: ^([01]\d|2[0-3]):[0-5]\d$
                     foodId:
                       type: "null"
                     name:
@@ -2443,6 +2490,9 @@ paths:
                     - lunch
                     - dinner
                     - snack
+                mealTime:
+                  type: string
+                  pattern: ^([01]\d|2[0-3]):[0-5]\d$
                 sourceDate:
                   type: string
                 sourceMealType:
@@ -2620,6 +2670,9 @@ paths:
                     - lunch
                     - dinner
                     - snack
+                mealTime:
+                  type: string
+                  pattern: ^([01]\d|2[0-3]):[0-5]\d$
                 requestId:
                   type: string
                   format: uuid
@@ -5335,7 +5388,7 @@ paths:
       operationId: sendBuddyNudge
       tags:
         - 饭搭子与推送
-      summary: 发送温和预设提醒打卡（APNs 弹窗 + 静默刷新）
+      summary: 发送预设搭子消息（APNs 弹窗 + 静默刷新）
       requestBody:
         required: true
         content:
@@ -5457,7 +5510,7 @@ paths:
       operationId: sendBuddyWidgetNudge
       tags:
         - 饭搭子与推送
-      summary: iOS 17+ 桌面小组件 AppIntent 触发预设提醒（仅认 X-Widget-Token）
+      summary: 空餐盘邀请搭子吃饭（仅认 X-Widget-Token）
       requestBody:
         required: true
         content:
@@ -5469,17 +5522,33 @@ paths:
                   type: string
                   enum:
                     - remind_meal
-                    - share_photo
-                    - remind_supplement
-                    - cheer
-                  default: remind_meal
                 requestId:
                   type: string
                   format: uuid
+                linkId:
+                  type: string
+                  format: uuid
+                bizDate:
+                  type: string
+                period:
+                  type: string
+                  enum:
+                    - early
+                    - breakfast
+                    - lunch
+                    - tea
+                    - dinner
+                    - late
+              required:
+                - presetKey
+                - requestId
+                - linkId
+                - bizDate
+                - period
               additionalProperties: false
       responses:
-        "201":
-          description: 提醒发送成功并返回最新小组件快照
+        "200":
+          description: 幂等重放，不重复推送
           content:
             application/json:
               schema:
@@ -5506,18 +5575,72 @@ paths:
                   - remainingToday
                   - pushStatus
                   - snapshot
+        "201":
+          description: 邀请发送成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nudge:
+                    $ref: "#/components/schemas/BuddyNudge"
+                  cooldownSeconds:
+                    type: integer
+                  remainingToday:
+                    type: integer
+                  pushStatus:
+                    type: string
+                    enum:
+                      - sent
+                      - skipped_unconfigured
+                      - no_devices
+                      - failed
+                  snapshot:
+                    $ref: "#/components/schemas/BuddyWidgetSnapshot"
+                required:
+                  - nudge
+                  - cooldownSeconds
+                  - remainingToday
+                  - pushStatus
+                  - snapshot
+        "400":
+          description: 缺少邀请上下文或参数无效
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
         "401":
           description: X-Widget-Token 无效或已吊销
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiError"
-        "429":
-          description: 15 分钟冷却或当日上限
+        "409":
+          description: 绑定、餐次或空位已变化，或请求编号冲突
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ApiError"
+                type: object
+                properties:
+                  error:
+                    type: string
+                  snapshot:
+                    $ref: "#/components/schemas/BuddyWidgetSnapshot"
+                required:
+                  - error
+        "429":
+          description: 冷却或当日上限
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                  snapshot:
+                    $ref: "#/components/schemas/BuddyWidgetSnapshot"
+                required:
+                  - error
   /api/v1/devices/push-token:
     put:
       operationId: upsertDevicePushToken

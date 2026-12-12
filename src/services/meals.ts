@@ -23,7 +23,7 @@ import { getGoals } from "./goals";
 import type { MealEntry } from "@/db/schema";
 import type { MealPhotoDto } from "@/lib/meal-photo";
 import { deletePhotoObjectsBestEffort, getPhotosForDay } from "./meal-photos";
-import { mealSlotSchema } from "./meal-slot";
+import { mealSlotSchema, mealWriteSlotSchema } from "./meal-slot";
 
 const { nutritionBasis, ...entryColumns } = getTableColumns(mealEntry);
 
@@ -31,13 +31,13 @@ function snapshot({ calories, protein, carbs, fat }: MacroLike, grams: number) {
   return { calories, protein, carbs, fat, grams };
 }
 
-const mealCreateByFoodSchema = mealSlotSchema.extend({
+const mealCreateByFoodSchema = mealWriteSlotSchema.extend({
   foodId: z.string().uuid(),
   grams: z.number().min(1).max(5000),
 });
 
 /** 一次性快照记餐：不先写入个人食物库，按每 100g 营养基准折算并保存快照。 */
-const mealCreateSnapshotSchema = mealSlotSchema.extend({
+const mealCreateSnapshotSchema = mealWriteSlotSchema.extend({
   foodId: z.null().optional(),
   name: z.string().trim().min(1).max(100),
   grams: z.number().min(1).max(5000),
@@ -72,6 +72,7 @@ function mealCopyPayloadHash(input: z.infer<typeof mealCopySchema>): string {
       JSON.stringify({
         date: input.date,
         mealType: input.mealType,
+        mealTime: input.mealTime,
         sourceDate: input.sourceDate,
         sourceMealType: input.sourceMealType,
       }),
@@ -118,6 +119,7 @@ export async function addEntry(
         userId,
         date: input.date,
         mealType: input.mealType,
+        mealTime: input.mealTime,
         foodId,
         name,
         grams: input.grams,
@@ -360,6 +362,7 @@ export async function copyMealEntries(
         userId,
         date: input.date,
         mealType: input.mealType,
+        mealTime: input.mealTime,
         foodId: source.foodId && aliveFoodIds.has(source.foodId) ? source.foodId : null,
         name: source.name,
         grams: source.grams,

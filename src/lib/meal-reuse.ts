@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { formatDateCn, isValidDateStr, shiftDate, todayStr } from "./date";
+import { formatDateCn, isValidDateStr, MEAL_TIME_PATTERN, shiftDate, todayStr } from "./date";
 import {
   MEAL_LABELS,
   MEAL_ORDER,
@@ -22,6 +22,7 @@ export const mealCopySchema = z
       .refine(isValidDateStr, "日期格式应为 YYYY-MM-DD")
       .refine((date) => date <= todayStr(), "不能记录未来日期"),
     mealType: z.enum(MEAL_ORDER),
+    mealTime: z.string().regex(MEAL_TIME_PATTERN).optional(),
     sourceDate: z.string().refine(isValidDateStr, "源日期格式应为 YYYY-MM-DD"),
     sourceMealType: z.enum(MEAL_ORDER),
   })

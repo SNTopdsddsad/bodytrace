@@ -95,3 +95,12 @@ test("GET 只按本人编号核对，DELETE 只接受照片编号", async () => 
   assert.deepEqual(app.calls.at(-1),["owner",id]);
   assert.equal((await routes({result:{ok:false}}).DELETE(new Request("http://localhost:3001"),{params:Promise.resolve({photoId:id})})).status,404);
 });
+
+test("餐照保留共享的业务时分并拒绝非法时间", async () => {
+  const app = routes();
+  for (const mealTime of ["24:00", "7:60", "09:72", "21:00:00"]) {
+    assert.equal((await app.POST(post({ mealTime }))).status, 400);
+  }
+  assert.equal((await app.POST(post({ mealType: "snack", mealTime: "20:59" }))).status, 201);
+  assert.equal(app.calls[0][1].mealTime, "20:59");
+});

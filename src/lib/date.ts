@@ -1,3 +1,6 @@
+/** 业务日期内的本地时分，使用 24 小时制。 */
+export const MEAL_TIME_PATTERN = /^([01]\d|2[0-3]):[0-5]\d$/;
+
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /** 按配置时区取“今天”的 YYYY-MM-DD（默认上海）。 */

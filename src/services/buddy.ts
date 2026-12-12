@@ -9,6 +9,7 @@
  */
 import { createHash } from "node:crypto";
 import { and, asc, count, desc, eq, gte, inArray, isNull, lte, or } from "drizzle-orm";
+import { alias } from "drizzle-orm/mysql-core";
 import type { z } from "zod";
 import { db } from "@/db";
 import {
@@ -31,6 +32,9 @@ import {
   BUDDY_INVITE_TTL_HOURS,
   BUDDY_NUDGE_PRESETS,
   buddyNudgeSchema,
+  currentBuddyMealPeriod,
+  groupBuddyMeals,
+  type BuddyWidgetNudge,
   getBuddyNudgeCooldownSeconds,
   getBuddyNudgeDailyLimit,
   buddyPreferencesSchema,
@@ -40,6 +44,7 @@ import {
   sanitizeBuddyDisplayName,
   shouldPromptRemindBuddy,
   summarizeBuddyPersonToday,
+  toBuddyWidgetPerson,
   type BuddyNudgeDto,
   type BuddyNudgePresetKey,
   type BuddyPersonSummaryDto,
@@ -92,32 +97,18 @@ export type BuddyTodayResponse = {
   presets: Array<{ key: BuddyNudgePresetKey; label: string; message: string }>;
 };
 
-export type BuddyWidgetPersonDto = {
-  displayName: string;
-  mealSlots: { breakfast: boolean; lunch: boolean; dinner: boolean; snack: boolean };
-  mealsCount: number;
-  consumedKcal: number | null;
-  goalKcal: number | null;
-  remainingKcal: number | null;
-  caloriesShared: boolean;
-  photosShared: boolean;
-  latestMealType: MealType | null;
-  latestMealLabel: string | null;
-  latestFoodName: string | null;
-  latestMealKcal: number | null;
-  latestTimeHHmm: string | null;
-  latestThumbUrl: string | null;
-  latestThumbKey: string | null;
-};
+export type BuddyWidgetPersonDto = ReturnType<typeof toBuddyWidgetPerson>;
 
 /** 面向 iOS WidgetKit `BodyTraceBuddyWidget` 的脱敏轻快照（严禁含敏感身份或凭证）。 */
 export type BuddyWidgetSnapshotDto = {
-  version: 1;
+  version: 2;
+  linkId: string | null;
   isAuthenticated: true;
   isBound: boolean;
   bizDate: string;
-  streakDays: number;
-  needsRemindBuddy: boolean;
+  lastNudgePreset: BuddyNudgePresetKey | null;
+  remainingToday: number;
+  thumbnailUrls: Record<string, string>;
   cooldownUntilUtc: string | null;
   incomingNudge: {
     id: string;
@@ -193,11 +184,11 @@ async function resolveThumbUrlSafe(thumbKey: string): Promise<string | null> {
   }
 }
 
-async function loadPersonTodaySummary(
+async function loadPersonTodayData(
   userId: string,
   bizDate: string,
   options: { sharePhotos: boolean; shareCalories: boolean },
-): Promise<BuddyPersonSummaryDto> {
+): Promise<Parameters<typeof summarizeBuddyPersonToday>[0]> {
   const [[owner], entries, photoRows, goals] = await Promise.all([
     db.select({ name: user.name }).from(user).where(eq(user.id, userId)),
     db
@@ -206,6 +197,7 @@ async function loadPersonTodaySummary(
         name: mealEntry.name,
         calories: mealEntry.calories,
         createdAt: mealEntry.createdAt,
+        mealTime: mealEntry.mealTime,
       })
       .from(mealEntry)
       .where(and(eq(mealEntry.userId, userId), eq(mealEntry.date, bizDate)))
@@ -215,6 +207,7 @@ async function loadPersonTodaySummary(
         mealType: mealPhoto.mealType,
         thumbKey: mealPhoto.thumbKey,
         createdAt: mealPhoto.createdAt,
+        mealTime: mealPhoto.mealTime,
       })
       .from(mealPhoto)
       .where(
@@ -231,6 +224,7 @@ async function loadPersonTodaySummary(
 
   const rawEntries: RawMealForBuddy[] = entries.map((e) => ({
     mealType: e.mealType,
+    mealTime: e.mealTime,
     name: e.name,
     calories: e.calories,
     createdAt: e.createdAt,
@@ -241,13 +235,14 @@ async function loadPersonTodaySummary(
       .filter((p): p is typeof p & { mealType: MealType } => p.mealType !== "body")
       .map(async (p) => ({
         mealType: p.mealType,
+        mealTime: p.mealTime,
         thumbKey: p.thumbKey,
         thumbUrl: options.sharePhotos ? await resolveThumbUrlSafe(p.thumbKey) : null,
         createdAt: p.createdAt,
       })),
   );
 
-  return summarizeBuddyPersonToday({
+  return {
     displayName: owner?.name ?? "食光好友",
     bizDate,
     entries: rawEntries,
@@ -255,7 +250,7 @@ async function loadPersonTodaySummary(
     goalCalories: goals.calories,
     sharePhotos: options.sharePhotos,
     shareCalories: options.shareCalories,
-  });
+  };
 }
 
 function formatBizDate(date: Date): string {
@@ -518,17 +513,20 @@ export async function updateBuddyPreferences(
     throw new BuddyServiceError(404, "尚未绑定饭搭子");
   }
 
-  const nextSharePhotos = patch.sharePhotos ?? member.sharePhotos;
-  const nextShareCalories = patch.shareCalories ?? member.shareCalories;
-
   await db
     .update(buddyMember)
     .set({
-      sharePhotos: nextSharePhotos,
-      shareCalories: nextShareCalories,
+      ...patch,
       updatedAt: now,
     })
-    .where(eq(buddyMember.userId, userId));
+    .where(and(eq(buddyMember.userId, userId), eq(buddyMember.linkId, member.linkId)));
+
+  const [saved] = await db.select({
+    sharePhotos: buddyMember.sharePhotos,
+    shareCalories: buddyMember.shareCalories,
+  }).from(buddyMember)
+    .where(and(eq(buddyMember.userId, userId), eq(buddyMember.linkId, member.linkId)));
+  if (!saved) throw new BuddyServiceError(404, "饭搭子绑定已变化");
 
   void dispatchApnsToUser(member.buddyUserId, {
     pushType: "background",
@@ -540,10 +538,7 @@ export async function updateBuddyPreferences(
     },
   }).catch(() => undefined);
 
-  return {
-    sharePhotos: nextSharePhotos,
-    shareCalories: nextShareCalories,
-  };
+  return saved;
 }
 
 /** 事务内解除用户全部搭子关系并吊销设备推送/小组件令牌（供账号注销/封存复用）。 */
@@ -636,12 +631,55 @@ export async function unbindBuddy(userId: string, now: Date = new Date()): Promi
   return { ok: true };
 }
 
-/** 发送一条温和预设提醒打卡（15 分钟冷却 + 每日 6 次上限 + requestId 幂等 + APNs 推送）。 */
+/** 一次联表读取两条互指的成员记录及有效关系，缺失任何一方都不能推断为允许共享。 */
+async function readActivePair(conn: Pick<typeof db, "select">, userId: string) {
+  const peer = alias(buddyMember, "peer");
+  const [pair] = await conn
+    .select({ mine: buddyMember, peer, link: buddyLink })
+    .from(buddyMember)
+    .innerJoin(peer, and(
+      eq(peer.userId, buddyMember.buddyUserId),
+      eq(peer.buddyUserId, buddyMember.userId),
+      eq(peer.linkId, buddyMember.linkId),
+    ))
+    .innerJoin(buddyLink, and(
+      eq(buddyLink.id, buddyMember.linkId),
+      eq(buddyLink.status, "active"),
+      or(
+        and(eq(buddyLink.userAId, buddyMember.userId), eq(buddyLink.userBId, peer.userId)),
+        and(eq(buddyLink.userBId, buddyMember.userId), eq(buddyLink.userAId, peer.userId)),
+      ),
+    ))
+    .where(eq(buddyMember.userId, userId));
+  return pair;
+}
+
+/** 发送前只查时段和时间，不读菜名、不签发餐照地址。 */
+async function hasMealInPeriod(tx: DbTransaction, userId: string, input: BuddyWidgetNudge) {
+  const entries = await tx
+    .select({ mealType: mealEntry.mealType, createdAt: mealEntry.createdAt, mealTime: mealEntry.mealTime })
+    .from(mealEntry)
+    .where(and(eq(mealEntry.userId, userId), eq(mealEntry.date, input.bizDate)));
+  const photos = await tx
+    .select({ mealType: mealPhoto.mealType, createdAt: mealPhoto.createdAt, mealTime: mealPhoto.mealTime })
+    .from(mealPhoto)
+    .where(and(
+      eq(mealPhoto.userId, userId), eq(mealPhoto.date, input.bizDate),
+      inArray(mealPhoto.mealType, MEAL_ORDER), isNull(mealPhoto.deletedAt),
+    ));
+  const dishes = photos.filter((row): row is typeof row & { mealType: MealType } => row.mealType !== "body");
+  return groupBuddyMeals(entries, dishes).some((group) => group.period === input.period);
+}
+
+function staleInvitation() {
+  return new BuddyServiceError(409, "搭子或这一餐已经变化，请刷新后再试");
+}
+
+/** 发送一条预设搭子消息（15 分钟冷却 + 每日 6 次上限 + requestId 幂等 + APNs 推送）。 */
 export async function sendBuddyNudge(
   userId: string,
-  input: z.infer<typeof buddyNudgeSchema>,
-  now: Date = new Date(),
-  bizDate: string = todayStr(),
+  input: z.infer<typeof buddyNudgeSchema> | BuddyWidgetNudge,
+  at?: Date,
 ): Promise<{
   nudge: BuddyNudgeDto;
   cooldownSeconds: number;
@@ -652,11 +690,25 @@ export async function sendBuddyNudge(
   const preset = BUDDY_NUDGE_PRESETS[input.presetKey];
 
   const txResult = await db.transaction(async (tx) => {
+    const invitation = "period" in input ? input : null;
+    if (invitation) {
+      // 与解绑保持同一加锁顺序。旧组件即使持有仍有效的设备令牌，也不能向新搭子发消息。
+      const [link] = await tx.select({ id: buddyLink.id }).from(buddyLink)
+        .where(and(
+          eq(buddyLink.id, invitation.linkId), eq(buddyLink.status, "active"),
+          or(eq(buddyLink.userAId, userId), eq(buddyLink.userBId, userId)),
+        )).for("update");
+      if (!link) throw staleInvitation();
+    }
+
     const [member] = await tx
       .select()
       .from(buddyMember)
       .where(eq(buddyMember.userId, userId))
       .for("update");
+    if (invitation && member?.linkId !== invitation.linkId) throw staleInvitation();
+    const now = at ?? new Date();
+    const bizDate = formatBizDate(now);
     if (!member) {
       throw new BuddyServiceError(404, "请先绑定一位饭搭子再发送提醒");
     }
@@ -679,8 +731,10 @@ export async function sendBuddyNudge(
           ),
         );
       if (existing) {
-        if (existing.presetKey !== preset.key) {
-          throw new BuddyServiceError(409, "请求编号已被其他提醒类型占用");
+        if (existing.linkId !== member.linkId || existing.presetKey !== preset.key ||
+            (invitation && (invitation.bizDate !== existing.bizDate ||
+              invitation.period !== currentBuddyMealPeriod(existing.createdAt)))) {
+          throw new BuddyServiceError(409, "请求编号已用于其他搭子消息");
         }
         const [{ totalToday }] = await tx
           .select({ totalToday: count() })
@@ -713,7 +767,17 @@ export async function sendBuddyNudge(
       }
     }
 
-    // 校验防打扰冷却（默认 0 关闭方便联调，可通过 BUDDY_NUDGE_COOLDOWN_SECONDS=900 开启）。
+    if (invitation) {
+      const pair = await readActivePair(tx, userId);
+      if (pair?.link.id !== invitation.linkId || invitation.bizDate !== bizDate ||
+          invitation.period !== currentBuddyMealPeriod(now) ||
+          !(await hasMealInPeriod(tx, userId, invitation)) ||
+          await hasMealInPeriod(tx, member.buddyUserId, invitation)) {
+        throw staleInvitation();
+      }
+    }
+
+    // 与 App 内主动捎话共用冷却和每日额度。
     const cooldownLimitSec = getBuddyNudgeCooldownSeconds();
     if (cooldownLimitSec > 0) {
       const [lastSent] = await tx
@@ -732,7 +796,6 @@ export async function sendBuddyNudge(
       }
     }
 
-    // 校验当日次数上限（默认放宽至 999 方便联调，可通过 BUDDY_NUDGE_DAILY_LIMIT=6 收紧）。
     const dailyLimit = getBuddyNudgeDailyLimit();
     const [{ totalToday }] = await tx
       .select({ totalToday: count() })
@@ -833,14 +896,9 @@ export async function getBuddyToday(
     message,
   }));
 
-  const [myMember] = await db
-    .select()
-    .from(buddyMember)
-    .where(eq(buddyMember.userId, userId));
-
-  if (!myMember) {
-    const [meSummary, [invite]] = await Promise.all([
-      loadPersonTodaySummary(userId, bizDate, { sharePhotos: true, shareCalories: true }),
+  async function unbound(): Promise<BuddyTodayResponse> {
+    const [myData, [invite]] = await Promise.all([
+      loadPersonTodayData(userId, bizDate, { sharePhotos: true, shareCalories: true }),
       db
         .select()
         .from(buddyInvite)
@@ -867,7 +925,7 @@ export async function getBuddyToday(
       activeInvite,
       myPreferences: { sharePhotos: true, shareCalories: true },
       buddy: null,
-      me: meSummary,
+      me: summarizeBuddyPersonToday(myData),
       latestReceivedNudge: null,
       latestSentNudge: null,
       unreadNudgeCount: 0,
@@ -878,26 +936,22 @@ export async function getBuddyToday(
     };
   }
 
-  const [[buddyMem], [linkRow]] = await Promise.all([
-    db.select().from(buddyMember).where(eq(buddyMember.userId, myMember.buddyUserId)),
-    db.select().from(buddyLink).where(eq(buddyLink.id, myMember.linkId)),
-  ]);
+  const pair = await readActivePair(db, userId);
+  if (!pair) return unbound();
+  const { mine: myMember, peer: buddyMem, link: linkRow } = pair;
 
-  const buddySharePhotos = buddyMem?.sharePhotos ?? true;
-  const buddyShareCalories = buddyMem?.shareCalories ?? true;
-
-  const [meSummary, buddySummary, streakDays, recentNudges, [unreadCountRow], [sentTodayRow]] =
+  const [myData, peerData, streakDays, recentNudges, [unreadCountRow], [sentTodayRow]] =
     await Promise.all([
-      loadPersonTodaySummary(userId, bizDate, { sharePhotos: true, shareCalories: true }),
-      loadPersonTodaySummary(myMember.buddyUserId, bizDate, {
-        sharePhotos: buddySharePhotos,
-        shareCalories: buddyShareCalories,
+      loadPersonTodayData(userId, bizDate, { sharePhotos: true, shareCalories: true }),
+      loadPersonTodayData(myMember.buddyUserId, bizDate, {
+        sharePhotos: buddyMem.sharePhotos,
+        shareCalories: buddyMem.shareCalories,
       }),
       computeActiveLinkStreak(
         userId,
         myMember.buddyUserId,
         bizDate,
-        linkRow?.createdAt ?? myMember.createdAt,
+        linkRow.createdAt,
       ),
       db
         .select()
@@ -932,6 +986,18 @@ export async function getBuddyToday(
         ),
     ]);
 
+  // 签名与统计期间可能发生解绑、换绑或撤回权限。返回前重新核对，丢弃过期结果。
+  const current = await readActivePair(db, userId);
+  if (!current || current.link.id !== pair.link.id || current.peer.userId !== buddyMem.userId) {
+    return unbound();
+  }
+  const meSummary = summarizeBuddyPersonToday(myData);
+  const buddySummary = summarizeBuddyPersonToday({
+    ...peerData,
+    sharePhotos: buddyMem.sharePhotos && current.peer.sharePhotos,
+    shareCalories: buddyMem.shareCalories && current.peer.shareCalories,
+  });
+
   const toNudgeDto = (row: typeof buddyNudge.$inferSelect): BuddyNudgeDto => {
     const isFromMe = row.senderUserId === userId;
     return {
@@ -961,12 +1027,12 @@ export async function getBuddyToday(
     isBound: true,
     bizDate,
     linkId: myMember.linkId,
-    boundAt: linkRow?.createdAt.toISOString() ?? myMember.createdAt.toISOString(),
+    boundAt: linkRow.createdAt.toISOString(),
     streakDays,
     activeInvite: null,
     myPreferences: {
-      sharePhotos: myMember.sharePhotos,
-      shareCalories: myMember.shareCalories,
+      sharePhotos: current.mine.sharePhotos,
+      shareCalories: current.mine.shareCalories,
     },
     buddy: buddySummary,
     me: meSummary,
@@ -980,45 +1046,27 @@ export async function getBuddyToday(
   };
 }
 
-function toWidgetPerson(person: BuddyPersonSummaryDto): BuddyWidgetPersonDto {
-  return {
-    displayName: person.displayName,
-    mealSlots: person.mealSlots,
-    mealsCount: person.mealsCount,
-    consumedKcal: person.consumedKcal,
-    goalKcal: person.goalKcal,
-    remainingKcal: person.remainingKcal,
-    caloriesShared: person.caloriesShared,
-    photosShared: person.photosShared,
-    latestMealType: person.latestMeal?.mealType ?? null,
-    latestMealLabel: person.latestMeal?.label ?? null,
-    latestFoodName: person.latestMeal?.foodName ?? null,
-    latestMealKcal: person.latestMeal?.calories ?? null,
-    latestTimeHHmm: person.latestMeal?.timeHHmm ?? null,
-    latestThumbUrl: person.latestMeal?.thumbUrl ?? null,
-    latestThumbKey: person.latestMeal?.thumbKey ?? null,
-  };
-}
-
 /** 构造面向 iOS WidgetKit `BodyTraceBuddyWidget` 的脱敏轻快照（供静默推送与定时刷新拉取）。 */
 export async function getBuddyWidgetSnapshot(
   userId: string,
   now: Date = new Date(),
 ): Promise<BuddyWidgetSnapshotDto> {
-  const today = todayStr();
+  const today = formatBizDate(now);
   const data = await getBuddyToday(userId, today, now);
   const cooldownUntilUtc =
     data.nudgeCooldownSeconds > 0
       ? new Date(now.getTime() + data.nudgeCooldownSeconds * 1000).toISOString()
       : null;
 
+  const thumbnailUrls: Record<string, string> = {};
   return {
-    version: 1,
+    version: 2,
+    linkId: data.linkId,
     isAuthenticated: true,
     isBound: data.isBound,
     bizDate: data.bizDate,
-    streakDays: data.streakDays,
-    needsRemindBuddy: data.needsRemindBuddy,
+    lastNudgePreset: data.latestSentNudge?.presetKey ?? null,
+    remainingToday: data.nudgeRemainingToday,
     cooldownUntilUtc,
     incomingNudge:
       data.latestReceivedNudge && data.latestReceivedNudge.readAt === null
@@ -1030,8 +1078,11 @@ export async function getBuddyWidgetSnapshot(
             createdAtUtc: data.latestReceivedNudge.createdAt,
           }
         : null,
-    buddy: data.buddy ? toWidgetPerson(data.buddy) : null,
-    me: toWidgetPerson(data.me),
+    buddy: data.buddy ? toBuddyWidgetPerson(data.buddy, thumbnailUrls) : null,
+    me: data.isBound
+      ? toBuddyWidgetPerson(data.me, thumbnailUrls)
+      : { displayName: "我", photosShared: false, meals: [] },
+    thumbnailUrls,
     updatedAtUtc: now.toISOString(),
   };
 }

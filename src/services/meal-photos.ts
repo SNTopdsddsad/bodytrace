@@ -23,7 +23,7 @@ import type { ProcessedMealPhoto } from "@/lib/meal-photo-image";
 import { MEAL_PHOTO_MAX, MEAL_PHOTO_MAX_BYTES } from "@/lib/meal-photo";
 import type { MealPhotoDto, MealSlot } from "@/lib/meal-photo";
 import { MEAL_ORDER, type MealType } from "@/lib/nutrition";
-import { mealSlotSchema } from "./meal-slot";
+import { mealWriteSlotSchema } from "./meal-slot";
 
 export type { MealPhotoDto } from "@/lib/meal-photo";
 
@@ -106,8 +106,14 @@ class PhotoAbort extends Error {
   }
 }
 
-function validateReplay(row: PhotoRow, slot?: MealSlot, contentHash?: string) {
-  if ((slot !== undefined && (row.date !== slot.date || row.mealType !== slot.mealType)) || (contentHash !== undefined && row.contentHash !== contentHash)) {
+type PhotoWriteSlot = MealSlot & { mealTime?: string };
+
+function validateReplay(row: PhotoRow, slot?: PhotoWriteSlot, contentHash?: string) {
+  const changedSlot = slot && (
+    row.date !== slot.date || row.mealType !== slot.mealType ||
+    (row.mealTime ?? null) !== (slot.mealTime ?? null)
+  );
+  if (changedSlot || (contentHash !== undefined && row.contentHash !== contentHash)) {
     throw new PhotoAbort("conflict", "本次上传编号已用于其他内容，请重新选择照片");
   }
   if (row.deletedAt) {
@@ -149,14 +155,14 @@ async function cleanupUnusedUpload(userId: string, keys: { objectKey: string; th
 
 export async function addMealPhoto(
   userId: string,
-  slot: MealSlot,
+  slot: PhotoWriteSlot,
   file: File,
   requestId?: string,
 ): Promise<AddMealPhotoResult> {
   if (file.size === 0 || file.size > MEAL_PHOTO_MAX_BYTES) {
     return { ok: false, reason: "invalid_image", message: file.size === 0 ? "请选择一张照片" : "照片不能超过 8 MB" };
   }
-  const parsed = mealSlotSchema.safeParse(slot);
+  const parsed = mealWriteSlotSchema.safeParse(slot);
   if (!parsed.success) {
     return { ok: false, reason: "invalid_slot", message: parsed.error.issues[0].message };
   }
@@ -229,7 +235,8 @@ export async function addMealPhoto(
         throw new PhotoAbort("limit", `每餐最多 ${MEAL_PHOTO_MAX} 张照片`);
       }
       const [{ id }] = await tx.insert(mealPhoto).values({
-        userId, date: slot.date, mealType: slot.mealType, requestId: requestId ?? null, contentHash,
+        userId, date: slot.date, mealType: slot.mealType, mealTime: slot.mealTime,
+        requestId: requestId ?? null, contentHash,
         objectKey: keys.objectKey, thumbKey: keys.thumbKey,
         mimeType: processed.mimeType, byteSize: processed.byteSize,
         width: processed.width, height: processed.height,

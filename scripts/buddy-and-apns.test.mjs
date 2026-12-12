@@ -19,6 +19,7 @@ const {
   sanitizeBuddyDisplayName,
   shouldPromptRemindBuddy,
   summarizeBuddyPersonToday,
+  toBuddyWidgetPerson,
 } = requireTs("../src/lib/buddy.ts", import.meta.url);
 
 const {
@@ -137,7 +138,7 @@ test("今日双人摘要聚合严格遵守餐照与热量隐私开关", () => {
   assert.equal(privateSummary.mealsCount, 2);
   assert.equal(privateSummary.latestMeal?.foodName, "炙烤三文鱼碗");
 
-  // 仅上传餐照且关闭 sharePhotos 时，兜底文案应为“已打卡”而非泄露“晒图/餐照”
+  // 仅上传餐照且关闭 sharePhotos 时，兜底文案应为“分享”而非泄露“晒图/餐照”
   const photoOnlyHidden = summarizeBuddyPersonToday({
     displayName: "林小满",
     bizDate: "2026-12-10",
@@ -147,10 +148,56 @@ test("今日双人摘要聚合严格遵守餐照与热量隐私开关", () => {
     sharePhotos: false,
     shareCalories: false,
   });
-  assert.equal(photoOnlyHidden.meals[0].foodSummary, "午餐已打卡");
-  assert.equal(photoOnlyHidden.latestMeal?.foodName, "午餐已打卡");
+  assert.equal(photoOnlyHidden.meals[0].foodSummary, "午餐分享");
+  assert.equal(photoOnlyHidden.latestMeal?.foodName, "午餐分享");
   assert.equal(photoOnlyHidden.latestMeal?.thumbUrl, null);
   assert.equal(photoOnlyHidden.latestMeal?.thumbKey, null);
+});
+
+test("桌面快照保留各餐摘要，签名地址单独下载，照片不跨餐", () => {
+  const at = (time) => new Date(`2026-12-10T${time}:00+08:00`);
+  const params = {
+    displayName: "小满",
+    bizDate: "2026-12-10",
+    entries: [
+      { mealType: "snack", name: "牛奶", calories: 80, createdAt: at("04:59") },
+      { mealType: "lunch", name: "寿司", calories: 210, createdAt: at("12:30") },
+      { mealType: "snack", name: "咖啡", calories: 70, createdAt: at("15:50") },
+      { mealType: "snack", name: "粥", calories: 110, createdAt: at("21:00") },
+    ],
+    photos: [
+      { mealType: "lunch", thumbKey: "lunch.jpg", thumbUrl: "https://cos.example/a", createdAt: at("12:35") },
+      { mealType: "snack", thumbKey: "tea.jpg", thumbUrl: "https://cos.example/b", createdAt: at("16:00") },
+    ],
+    goalCalories: 1800,
+    sharePhotos: true,
+    shareCalories: true,
+  };
+  const today = summarizeBuddyPersonToday(params);
+  assert.equal(today.latestMeal.thumbKey, null);
+  const urls = {};
+  const person = toBuddyWidgetPerson(today, urls);
+  assert.deepEqual(person.meals.map((m) => [m.foodSummary, m.timeHHmm]), [
+    ["牛奶", "04:59"], ["寿司", "12:35"], ["咖啡", "16:00"], ["粥", "21:00"],
+  ]);
+  assert.deepEqual(Object.keys(person).sort(), ["displayName", "meals", "photosShared"]);
+  assert.doesNotMatch(JSON.stringify(person), /calories|https:|\.jpg/);
+  assert.equal(Object.keys(urls).length, 2);
+  assert.match(person.meals[1].thumbKey, /^[a-f0-9]{64}$/);
+  assert.equal(urls[person.meals[1].thumbKey], params.photos[0].thumbUrl);
+  assert.equal(urls[person.meals[2].thumbKey], params.photos[1].thumbUrl);
+  assert.equal(person.meals[3].thumbKey, null);
+
+  const hidden = summarizeBuddyPersonToday({ ...params, sharePhotos: false, entries: [] });
+  const hiddenUrls = {};
+  const privatePerson = toBuddyWidgetPerson(hidden, hiddenUrls);
+  assert.deepEqual(hiddenUrls, {});
+  assert.ok(privatePerson.meals.every((meal) => meal.thumbKey === null && meal.foodSummary === ""));
+});
+
+test("空餐盘发送开饭邀请", () => {
+  assert.equal(BUDDY_NUDGE_PRESETS.remind_meal.pushTitleSuffix, "喊你吃饭");
+  assert.equal(BUDDY_NUDGE_PRESETS.remind_meal.message, "我开饭啦，你吃了吗？");
 });
 
 test("按上海时间段判断是否提示催打卡与 Zod 入参校验", () => {
@@ -337,4 +384,63 @@ test("MySQL 迁移守卫：drizzle/mysql/*.sql 中所有 CREATE TABLE 必须显�
       );
     }
   }
+});
+
+test("各时段分别计餐，餐次类型覆盖数和实际餐数互不混用", () => {
+  const { currentBuddyMealPeriod } = requireTs("../src/lib/buddy.ts", import.meta.url);
+  const at = (time) => new Date(`2026-12-12T${time}:00+08:00`);
+  const times = ["00:00", "05:00", "11:00", "15:00", "17:00", "21:00"];
+  assert.deepEqual(times.map((time) => currentBuddyMealPeriod(at(time))),
+    ["early", "breakfast", "lunch", "tea", "dinner", "late"]);
+  const summary = summarizeBuddyPersonToday({
+    displayName: "甲", bizDate: "2026-12-12", goalCalories: 1800, photos: [],
+    sharePhotos: true, shareCalories: true,
+    entries: ["snack", "breakfast", "lunch", "snack", "dinner", "snack"].map((mealType, i) => ({
+      mealType, name: "餐食", calories: 100, createdAt: at(times[i]),
+    })),
+  });
+  assert.equal(summary.mealsCount, 6);
+  assert.equal(summary.mealsCount, summary.meals.length);
+  assert.equal(summary.consumedKcal, 600);
+  assert.equal(Object.values(summary.mealSlots).filter(Boolean).length, 4);
+});
+
+test("同一份加餐跨界上传共用餐食时间，不合并明确指定的另一餐", () => {
+  const at = (time) => new Date(`2026-12-12T${time}+08:00`);
+  function summary(start, end, foodTime, photoTime) {
+    return summarizeBuddyPersonToday({
+      displayName: "甲", bizDate: "2026-12-12", goalCalories: 1800,
+      sharePhotos: true, shareCalories: true,
+      entries: [{ mealType: "snack", name: "米粥", calories: 90, mealTime: foodTime, createdAt: at(start) }],
+      photos: [{ mealType: "snack", thumbKey: "a", thumbUrl: "https://cos.invalid/a", mealTime: photoTime, createdAt: at(end) }],
+    });
+  }
+  for (const [start, end, time] of [
+    ["20:59:50", "21:00:04", "20:59"],
+    ["04:59:50", "05:00:00", "04:59"],
+  ]) {
+    const result = summary(start, end);
+    assert.equal(result.mealsCount, 1);
+    assert.equal(result.meals[0].timeHHmm, time);
+    assert.equal(result.meals[0].foodSummary, "米粥");
+    assert.equal(result.latestMeal.thumbUrl, "https://cos.invalid/a");
+  }
+  const explicit = summary("20:59:50", "21:12:20", "16:05", "16:05");
+  assert.equal(explicit.mealsCount, 1);
+  assert.equal(explicit.latestMeal.timeHHmm, "16:05");
+  assert.equal(summary("20:59:50", "21:00:04", "20:59", "21:00").mealsCount, 2);
+  assert.equal(summary("16:00:00", "21:00:04").mealsCount, 2);
+});
+
+test("后来记录夜宵不会把跨界上传的照片从原餐移走", () => {
+  const { groupBuddyMeals } = requireTs("../src/lib/buddy.ts", import.meta.url);
+  const snack = (time) => ({ mealType: "snack", createdAt: new Date(`2026-12-12T${time}+08:00`) });
+  const photo = snack("21:00:04");
+  const groups = groupBuddyMeals([snack("20:59:50"), snack("22:00:00")], [photo]);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].photo, photo);
+  assert.equal(groups[1].photo, undefined);
+  const independent = groupBuddyMeals([{ ...snack("20:59:50"), mealTime: "15:05" }], [photo]);
+  assert.equal(independent.length, 2);
+  assert.equal(independent[1].photo, photo);
 });

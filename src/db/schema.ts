@@ -148,6 +148,8 @@ export const mealEntry = mysqlTable(
       .references(() => user.id, { onDelete: "cascade" }),
     date: date("date", { mode: "string" }).notNull(),
     mealType: mysqlEnum("meal_type", mealTypes).notNull(),
+    /** 同一次记餐的业务时间，独立于写库、重试和照片处理时间。 */
+    mealTime: varchar("meal_time", { length: 5 }),
     foodId: varchar("food_id", { length: 36 }).references(() => food.id, { onDelete: "set null" }),
     name: varchar("name", { length: 255 }).notNull(),
     grams: double("grams").notNull(),
@@ -195,6 +197,7 @@ export const mealPhoto = mysqlTable(
       .references(() => user.id, { onDelete: "cascade" }),
     date: date("date", { mode: "string" }).notNull(),
     mealType: mysqlEnum("meal_type", [...mealTypes, "body"]).notNull(),
+    mealTime: varchar("meal_time", { length: 5 }),
     /** 同一用户的请求编号只能用于同一餐和同一份上传文件。 */
     requestId: varchar("request_id", { length: 36 }),
     contentHash: varchar("content_hash", { length: 64 }),

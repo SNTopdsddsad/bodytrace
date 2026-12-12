@@ -226,6 +226,8 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
 
 ### POST /api/v1/meals
 
+两种写入方式均可传 `mealTime`，格式为业务日期内的 24 小时时分 `HH:mm`。同一次记餐开始时取一次上海时间，所有食物、复用记录和餐照请求复用这个值，上传或重试时不要重新取时间。此值不改变业务日期或实际创建时间。未指定时按创建时间分组。
+
 记一笔饮食，支持两种请求形态（均拒绝未来日期）：
 
 **形态 1：从本人食物库记餐**
@@ -322,6 +324,8 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
 
 ### POST /api/v1/meals/copy
 
+可传目标餐次的 `mealTime`，复制出的所有条目共用这个时间。相同请求编号携带不同的目标时间返回 `409`。
+
 将某历史餐次的全部食物条目在单事务内原子复制到目标日期与餐次，沿用源记录当时的名称与营养基准（支持已删除食物、迁移前旧记录和 AI 一次性快照），不复制餐次照片。请求体拒绝多余字段，按当前用户内的 `requestId` 幂等：
 
 ```json
@@ -382,7 +386,8 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
 | --- | --- | --- |
 | `date` | 是 | 真实日历日期 `YYYY-MM-DD`，不能晚于 `APP_TIMEZONE`（默认 Asia/Shanghai）的今天 |
 | `mealType` | 是 | breakfast / lunch / dinner / snack |
-| `requestId` | 否，新客户端必传 | UUID；当前用户内唯一；重试复用编号和同一份实际上传文件字节 |
+| `mealTime` | 否 | 与食物记录共用的业务时间 `HH:mm`，重放时改变该字段返回 `409` |
+| `requestId` | 否，新客户端必传 | UUID，当前用户内唯一，重试复用编号和同一份实际上传文件字节 |
 | `file` | 是 | 单张非空文件，1 B–8 MiB |
 
 上传时省略顶层表单字段 `type`。只要提交该字段，即使值为空或同时提供有效的 `mealType`，接口也返回 400。文件部分可以照常声明 MIME 类型，如下例的 `type=image/png`。
@@ -818,9 +823,11 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 ## 饭搭子与推送设备（buddy / devices）
 
-1 对 1 专属饭搭子共享饮食与 iOS 桌面小组件（`BodyTraceBuddyWidget`）接口。仅共享当日（`Asia/Shanghai`）饮食摘要、4 餐打卡状态、最新餐食与受隐私开关控制的餐照缩略图/热量数值；**绝不共享体重、体脂率、血压、手机号或邮箱**。
+1 对 1 专属饭搭子共享饮食与 iOS 桌面小组件（同桌双盘、拍立得）接口。仅共享当日（`Asia/Shanghai`）饮食摘要与受隐私开关控制的餐照缩略图/热量数值；**绝不共享体重、体脂率、血压、手机号或邮箱**。
 
 ### GET /api/v1/buddy/today
+
+`mealsCount` 是实际摘要数量，等于 `meals.length`，每天最多六组。`mealSlots` 描述早、午、晚、加四种类型的覆盖情况。多次加餐可以有多个摘要，只占一个类型。双方必须仍处于同一有效绑定中，解除或更换绑定后不返回原搭子的内容。
 
 查询当前用户的绑定状态、当日双人饮食摘要、共同连续打卡天数、最新收发提醒、未读提醒数、15 分钟冷却剩余秒数与本人隐私偏好（`sharePhotos` / `shareCalories`）。未绑定时返回 `isBound: false` 及当前有效的 6 位邀请码（如有）。
 
@@ -844,6 +851,8 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 请求体：`{ "presetKey": "remind_meal" | "share_photo" | "remind_supplement" | "cheer", "requestId"?: "<uuid>" }`。服务端强制 15 分钟冷却与每日 6 次上限（超限返回 `429`），支持 `requestId` 幂等，并向对方发送 APNs 弹窗通知与静默小组件刷新；服务器未配置 `.p8` APNs 密钥时优雅返回 `pushStatus: "skipped_unconfigured"`。
 
+`remind_meal` 的推送标题为「昵称 喊你吃饭」，正文为「我开饭啦，你吃了吗？」。
+
 ### POST /api/v1/buddy/nudges/read
 
 将当前用户收到的全部未读提醒标记为已读。
@@ -856,3 +865,21 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 ### GET /api/v1/buddy/widget-snapshot & POST /api/v1/buddy/widget-nudge
 
 供 iOS 后台静默推送处理器与 WidgetKit `AppIntent` 使用的受限端点，通过请求头 `X-Widget-Token` 鉴权（`GET` 亦兼容登录会话），不可访问任何个人饮食写入、身体指标或账号接口。
+
+`snapshot.version = 2`。未绑定时 `linkId` 与 `buddy` 都为 `null`，餐食和照片地址为空。绑定后，`me` 与 `buddy` 均含 `displayName`、`photosShared` 和当日各餐的 `meals[]`（`mealType`、`foodSummary`、`timeHHmm`、`thumbKey`）。主餐按所选餐次归组，`snack` 按上海时间 05:00、21:00 分为凌晨、日间与夜间三个独立摘要。如果加餐照片未传 `mealTime`，按两分钟内最近的加餐判断是否跨界上传，距离相同时优先本时段。手动补记到其他时间的食物不参与推断。纯照片的菜名为空。关闭照片共享时不下发缩略图标识或地址。和 `/buddy/today` 一样，标识为对象键的 SHA-256 摘要。`thumbnailUrls` 按标识提供临时下载地址，客户端应在写入共享快照前移除。小组件按 `cooldownUntilUtc`、`lastNudgePreset` 和 `remainingToday` 显示邀请状态，不展示热量、连签或打卡进度。
+
+空餐盘邀请仅支持 `remind_meal`。请求示例
+
+```json
+{
+  "linkId": "1740a65d-0025-4fd1-b437-22be6743849b",
+  "bizDate": "2026-12-12",
+  "period": "lunch",
+  "presetKey": "remind_meal",
+  "requestId": "7f3a9c1e-3333-4d8a-b6f5-9e8d7c6b5a4f"
+}
+```
+
+使用桌面展示该入口时的 `linkId`、`bizDate` 与 `period`。按上海时间，00:00 起为 `early`，05:00 起为 `breakfast`，11:00 起为 `lunch`，15:00 起为 `tea`，17:00 起为 `dinner`，21:00 起为 `late`。两人均未分享、本人未分享、对方已分享、换绑、解绑或跨时段时返回 `409`，不发推送，不占额度。缺少参数返回 `400`。成功创建返回 `201`，原请求重放返回 `200`，不会重复推送。`409` 和 `429` 在可用时附带最新快照。App 主动捎话仍使用 `/api/v1/buddy/nudge`。
+
+升级时先应用 `0020_buddy_meal_time` 再启用后端。小组件必须采用新版邀请请求体。

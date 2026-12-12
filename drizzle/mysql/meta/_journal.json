@@ -141,6 +141,13 @@
       "when": 1796891076761,
       "tag": "0019_buddy_widget_and_apns",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "5",
+      "when": 1797077071367,
+      "tag": "0020_buddy_meal_time",
+      "breakpoints": true
     }
   ]
 }

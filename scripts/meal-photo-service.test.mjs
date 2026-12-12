@@ -191,3 +191,11 @@ test("提交未知且数据库不可读时保留对象；确认无引用才清�
   assert.equal((await missing.addMealPhoto("user-a", {date:row.date,mealType:row.mealType}, file, row.requestId)).reason, "storage_failed");
   assert.deepEqual(missing.removed, [row.objectKey,row.thumbKey]);
 });
+
+test("同一上传编号不能重放为另一时段", async () => {
+  const app = service([{ ...row, mealTime: "20:59", mealType: "snack" }]);
+  const slot = { date: row.date, mealType: "snack", mealTime: "20:59" };
+  assert.equal((await app.addMealPhoto("user-a", slot, file, "request-a")).created, false);
+  const conflict = await app.addMealPhoto("user-a", { ...slot, mealTime: "21:00" }, file, "request-a");
+  assert.equal(conflict.reason, "conflict");
+});

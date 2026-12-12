@@ -86,3 +86,21 @@ test("移动客户端契约保留号码约束、密码重置响应和可空字�
     new Set(["updatedAt", "operatorName", "contactEmail", "privacy", "terms"]),
   );
 });
+
+test("桌面未绑定快照可返回空搭子，邀请必须携带绑定、日期和时段", () => {
+  const { BuddyWidgetSnapshot, BuddyTodayResponse } = document.components.schemas;
+  for (const schema of [BuddyWidgetSnapshot, BuddyTodayResponse]) {
+    const alternatives = schema.properties.buddy.anyOf;
+    assert.ok(alternatives.some((item) => item.type === "null"));
+    assert.ok(alternatives.some((item) => item.$ref));
+    assert.ok(schema.properties.linkId.type.includes("null"));
+  }
+  const post = document.paths["/api/v1/buddy/widget-nudge"].post;
+  const request = post.requestBody.content["application/json"].schema;
+  assert.deepEqual(new Set(request.required), new Set(["bizDate", "linkId", "period", "requestId", "presetKey"]));
+  assert.deepEqual(request.properties.presetKey.enum, ["remind_meal"]);
+  for (const status of [200, 201, 409, 429]) {
+    const reply = post.responses[status].content["application/json"].schema;
+    assert.equal(reply.properties.snapshot.$ref, "#/components/schemas/BuddyWidgetSnapshot");
+  }
+});

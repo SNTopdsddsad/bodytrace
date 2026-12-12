@@ -8,8 +8,8 @@
  */
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import { z } from "zod";
-import { shiftDate } from "./date";
-import { MEAL_LABELS, MEAL_ORDER, type MealType } from "./nutrition";
+import { isValidDateStr, shiftDate } from "./date";
+import { MEAL_LABELS, type MealType } from "./nutrition";
 
 export const BUDDY_INVITE_TTL_HOURS = 24;
 /** 生产默认 15 分钟防打扰冷却；本地/联调可通过环境变量 `BUDDY_NUDGE_COOLDOWN_SECONDS=0` 关闭。 */
@@ -55,9 +55,9 @@ export type BuddyNudgePreset = {
 export const BUDDY_NUDGE_PRESETS: Record<BuddyNudgePresetKey, BuddyNudgePreset> = {
   remind_meal: {
     key: "remind_meal",
-    label: "提醒吃饭",
-    message: "记得按时吃饭，好好照顾自己呀 🥗",
-    pushTitleSuffix: "提醒你打卡",
+    label: "喊搭子吃饭",
+    message: "我开饭啦，你吃了吗？",
+    pushTitleSuffix: "喊你吃饭",
   },
   share_photo: {
     key: "share_photo",
@@ -237,6 +237,7 @@ export type BuddyMealSlotDetailDto = {
   calories: number | null;
   timeHHmm: string;
   thumbUrl: string | null;
+  thumbKey: string | null;
 };
 
 export type BuddyPersonSummaryDto = {
@@ -263,19 +264,120 @@ export type BuddyNudgeDto = {
   readAt: string | null;
 };
 
-export type RawMealForBuddy = {
+export type BuddyMealMoment = {
   mealType: MealType;
-  name: string;
-  calories: number;
+  mealTime?: string | null;
   createdAt: Date;
 };
 
-export type RawPhotoForBuddy = {
-  mealType: MealType;
+export type RawMealForBuddy = BuddyMealMoment & {
+  name: string;
+  calories: number;
+};
+
+export type RawPhotoForBuddy = BuddyMealMoment & {
   thumbUrl: string | null;
   thumbKey: string;
-  createdAt: Date;
 };
+
+export const BUDDY_MEAL_PERIODS = ["early", "breakfast", "lunch", "tea", "dinner", "late"] as const;
+export type BuddyMealPeriod = (typeof BUDDY_MEAL_PERIODS)[number];
+
+/** 桌面只允许对当前绑定、当日、当前餐次发开饭邀请。 */
+export const buddyWidgetNudgeSchema = z.object({
+  presetKey: z.literal("remind_meal"),
+  requestId: z.string().uuid(),
+  linkId: z.string().uuid(),
+  bizDate: z.string().refine(isValidDateStr, "无效的业务日期"),
+  period: z.enum(BUDDY_MEAL_PERIODS),
+}).strict();
+export type BuddyWidgetNudge = z.infer<typeof buddyWidgetNudgeSchema>;
+
+export function currentBuddyMealPeriod(now: Date): BuddyMealPeriod {
+  const time = formatShanghaiHHmm(now);
+  if (time < "05:00") return "early";
+  if (time < "11:00") return "breakfast";
+  if (time < "15:00") return "lunch";
+  if (time < "17:00") return "tea";
+  if (time < "21:00") return "dinner";
+  return "late";
+}
+
+function timedMeal<T extends BuddyMealMoment>(item: T) {
+  const time = item.mealTime ?? formatShanghaiHHmm(item.createdAt);
+  const period: BuddyMealPeriod = item.mealType !== "snack"
+    ? item.mealType
+    : time < "05:00" ? "early" : time < "21:00" ? "tea" : "late";
+  return { item, time, period };
+}
+
+/** 展示和发送邀请共用分组，主餐始终按用户选择的餐次归类。 */
+export function groupBuddyMeals<E extends BuddyMealMoment, P extends BuddyMealMoment>(
+  entries: E[], photos: P[],
+) {
+  const foods = entries.map(timedMeal);
+  const snacks = foods.filter(({ item }) => item.mealType === "snack");
+  const pictures = photos.map((photo) => {
+    const timed = timedMeal(photo);
+    if (photo.mealType !== "snack" || photo.mealTime) return timed;
+    // 无明确时间时，仅跟随两分钟内最近的加餐。距离相同优先本时段，避免之后的夜宵挪走旧照片。
+    let nearest: typeof snacks[number] | undefined;
+    let bestDistance = 120_000;
+    for (const food of snacks) {
+      const distance = Math.abs(food.item.createdAt.getTime() - photo.createdAt.getTime());
+      if (distance > bestDistance) continue;
+      if (food.item.mealTime && food.time !== formatShanghaiHHmm(food.item.createdAt)) continue;
+      if (distance === bestDistance && nearest?.period === timed.period) continue;
+      nearest = food;
+      bestDistance = distance;
+    }
+    if (nearest && nearest.period !== timed.period) {
+      timed.period = nearest.period;
+      timed.time = nearest.time;
+    }
+    return timed;
+  });
+  function newest<T extends { item: BuddyMealMoment }>(items: T[]): T | undefined {
+    return items.reduce<T | undefined>(
+      (best, row) => !best || row.item.createdAt >= best.item.createdAt ? row : best, undefined,
+    );
+  }
+
+  return BUDDY_MEAL_PERIODS.flatMap((period) => {
+    const items = foods.filter((food) => food.period === period);
+    const photo = newest(pictures.filter((picture) => picture.period === period));
+    const last = newest(items);
+    const latest = last && (!photo || last.item.createdAt >= photo.item.createdAt) ? last : photo;
+    if (!latest) return [];
+    return [{ period, latest, last, photo: photo?.item, entries: items.map(({ item }) => item) }];
+  });
+}
+
+function sharedThumb(photo: RawPhotoForBuddy | undefined, sharePhotos: boolean) {
+  if (!sharePhotos || !photo?.thumbUrl) return { thumbUrl: null, thumbKey: null };
+  return {
+    thumbUrl: photo.thumbUrl,
+    thumbKey: createHash("sha256").update(photo.thumbKey).digest("hex"),
+  };
+}
+
+/** 只保留各餐展示字段。签名地址单独供原生下载，避免写入共享快照。 */
+export function toBuddyWidgetPerson(person: BuddyPersonSummaryDto, thumbnailUrls: Record<string, string>) {
+  return {
+    displayName: person.displayName,
+    photosShared: person.photosShared,
+    meals: person.meals.map((meal) => {
+      const thumbKey = person.photosShared && meal.thumbUrl ? meal.thumbKey : null;
+      if (thumbKey && meal.thumbUrl) thumbnailUrls[thumbKey] = meal.thumbUrl;
+      return {
+        mealType: meal.mealType,
+        foodSummary: meal.itemCount > 0 ? meal.foodSummary : "",
+        timeHHmm: meal.timeHHmm,
+        thumbKey,
+      };
+    }),
+  };
+}
 
 /** 将单人当日饮食记录、餐照与目标按隐私开关聚合为双栏明信片摘要。 */
 export function summarizeBuddyPersonToday(params: {
@@ -295,106 +397,49 @@ export function summarizeBuddyPersonToday(params: {
     snack: false,
   };
 
-  const entriesBySlot = new Map<MealType, RawMealForBuddy[]>();
-  const latestPhotoBySlot = new Map<MealType, RawPhotoForBuddy>();
+  const meals: BuddyMealSlotDetailDto[] = [];
+  let latestMeal: BuddyLatestMealDto | null = null;
+  let latestAt = -Infinity;
   let totalCalories = 0;
 
-  for (const entry of entries) {
-    slots[entry.mealType] = true;
-    totalCalories += entry.calories;
-    const list = entriesBySlot.get(entry.mealType) ?? [];
-    list.push(entry);
-    entriesBySlot.set(entry.mealType, list);
-  }
-
-  for (const photo of photos) {
-    slots[photo.mealType] = true;
-    const prev = latestPhotoBySlot.get(photo.mealType);
-    if (!prev || photo.createdAt.getTime() >= prev.createdAt.getTime()) {
-      latestPhotoBySlot.set(photo.mealType, photo);
-    }
-  }
-
-  const meals: BuddyMealSlotDetailDto[] = [];
-  for (const mealType of MEAL_ORDER) {
-    const slotEntries = entriesBySlot.get(mealType) ?? [];
-    const slotPhoto = latestPhotoBySlot.get(mealType) ?? null;
-    if (slotEntries.length === 0 && !slotPhoto) continue;
-
-    const slotKcal = Math.round(slotEntries.reduce((sum, item) => sum + item.calories, 0));
-    const names = slotEntries.map((item) => item.name.trim()).filter(Boolean);
+  for (const group of groupBuddyMeals(entries, photos)) {
+    const { latest, last, photo, entries: foods } = group;
+    const mealType = latest.item.mealType;
+    const label = MEAL_LABELS[mealType];
+    slots[mealType] = true;
+    const calories = foods.reduce((sum, item) => sum + item.calories, 0);
+    totalCalories += calories;
+    const names = foods.map((item) => item.name.trim()).filter(Boolean);
     const foodSummary =
       names.length === 0
-        ? sharePhotos
-          ? `${MEAL_LABELS[mealType]}已晒图`
-          : `${MEAL_LABELS[mealType]}已打卡`
+        ? sharePhotos ? `${label}已晒图` : `${label}分享`
         : names.length <= 2
           ? names.join(" · ")
           : `${names[0]} 等 ${names.length} 项`;
-    const latestEntryTime = slotEntries.reduce<Date | null>(
-      (acc, item) => (!acc || item.createdAt > acc ? item.createdAt : acc),
-      null,
-    );
-    const latestTime =
-      latestEntryTime && slotPhoto
-        ? latestEntryTime >= slotPhoto.createdAt
-          ? latestEntryTime
-          : slotPhoto.createdAt
-        : (latestEntryTime ?? slotPhoto!.createdAt);
-
-    meals.push({
+    const common = {
       mealType,
-      label: MEAL_LABELS[mealType],
-      foodSummary,
-      itemCount: slotEntries.length,
-      calories: shareCalories ? slotKcal : null,
-      timeHHmm: formatShanghaiHHmm(latestTime),
-      thumbUrl: sharePhotos ? (slotPhoto?.thumbUrl ?? null) : null,
-    });
-  }
-
-  // 计算最新一餐（优先按最新录入时间；若有餐照优先展示该餐最新缩略图）。
-  let latestMeal: BuddyLatestMealDto | null = null;
-  let latestEntry: RawMealForBuddy | null = null;
-  for (const entry of entries) {
-    if (!latestEntry || entry.createdAt.getTime() >= latestEntry.createdAt.getTime()) {
-      latestEntry = entry;
-    }
-  }
-  let latestPhoto: RawPhotoForBuddy | null = null;
-  for (const photo of photos) {
-    if (!latestPhoto || photo.createdAt.getTime() >= latestPhoto.createdAt.getTime()) {
-      latestPhoto = photo;
-    }
-  }
-
-  if (latestEntry || latestPhoto) {
-    const usePhotoSlot =
-      latestPhoto && (!latestEntry || latestPhoto.createdAt.getTime() > latestEntry.createdAt.getTime());
-    const targetSlot = usePhotoSlot ? latestPhoto!.mealType : latestEntry!.mealType;
-    const slotEntries = entriesBySlot.get(targetSlot) ?? [];
-    const slotPhoto = latestPhotoBySlot.get(targetSlot) ?? (sharePhotos ? latestPhoto : null);
-    const slotCalories = Math.round(slotEntries.reduce((sum, item) => sum + item.calories, 0));
-    const primaryName =
-      slotEntries.length > 0
-        ? slotEntries[slotEntries.length - 1].name
-        : sharePhotos
-          ? `${MEAL_LABELS[targetSlot]}餐照`
-          : `${MEAL_LABELS[targetSlot]}已打卡`;
-    const latestAt = usePhotoSlot ? latestPhoto!.createdAt : latestEntry!.createdAt;
-
-    latestMeal = {
-      mealType: targetSlot,
-      label: MEAL_LABELS[targetSlot],
-      foodName: primaryName,
-      calories: shareCalories && slotEntries.length > 0 ? slotCalories : null,
-      timeHHmm: formatShanghaiHHmm(latestAt),
-      thumbUrl: sharePhotos ? (slotPhoto?.thumbUrl ?? null) : null,
-      thumbKey: sharePhotos ? (slotPhoto?.thumbKey ?? null) : null,
+      label,
+      timeHHmm: latest.time,
+      ...sharedThumb(photo, sharePhotos),
     };
+    meals.push({
+      ...common,
+      foodSummary,
+      itemCount: foods.length,
+      calories: shareCalories ? Math.round(calories) : null,
+    });
+
+    // 最近录入只决定看板的最新一餐，不改变所属时段或借用其他组的缩略图。
+    if (latest.item.createdAt.getTime() >= latestAt) {
+      latestAt = latest.item.createdAt.getTime();
+      latestMeal = {
+        ...common,
+        foodName: last?.item.name ?? (sharePhotos ? `${label}餐照` : `${label}分享`),
+        calories: shareCalories && foods.length > 0 ? Math.round(calories) : null,
+      };
+    }
   }
 
-  const mealsCount = MEAL_ORDER.filter((m) => slots[m]).length;
   const roundedConsumed = Math.max(0, Math.round(totalCalories));
   const safeGoal = Math.max(0, Math.round(goalCalories));
 
@@ -402,7 +447,7 @@ export function summarizeBuddyPersonToday(params: {
     displayName: sanitizeBuddyDisplayName(displayName),
     bizDate,
     mealSlots: slots,
-    mealsCount,
+    mealsCount: meals.length,
     consumedKcal: shareCalories ? roundedConsumed : null,
     goalKcal: shareCalories ? safeGoal : null,
     remainingKcal: shareCalories ? safeGoal - roundedConsumed : null,
