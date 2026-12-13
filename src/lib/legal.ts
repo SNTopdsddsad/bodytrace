@@ -13,7 +13,7 @@ export const LEGAL_OPERATOR_NAME = "BodyTrace（aigcwe.com）";
 export const LEGAL_CONTACT_EMAIL = "xuwudi404@outlook.com";
 
 export const LEGAL_EFFECTIVE_DATE = "2026-12-09";
-export const LEGAL_UPDATED_AT = "2026-12-10";
+export const LEGAL_UPDATED_AT = "2026-12-13";
 
 export type LegalDocKind = "privacy" | "terms";
 
@@ -67,7 +67,8 @@ const PRIVACY_SECTIONS: LegalSection[] = [
   {
     heading: "四、Apple HealthKit 健康同步（5.1.3 承诺）与桌面/锁屏小组件",
     paragraphs: [
-      "1. Apple HealthKit 只读健康数据接入：仅当您在 iOS 设备上主动开启健康同步并明确授予 Apple Health（HealthKit）读取权限后，本应用才会在设备端只读访问两类数据：（a）活动与能量消耗数据（活动能量消耗 Active Energy Burned、静息/基础能量消耗 Basal Energy Burned、步数 Step Count 与体能训练记录 Workouts），仅在设备本机结合您的饮食记录计算并展示每日热量收支（热量缺口/平衡/盈余）参考；（b）身体测量样本（体重 Weight、体脂率 Body Fat Percentage、收缩压与舒张压 Blood Pressure），仅在您主动查看待导入预览并点击确认导入后，才写入您本人的个人健康手账。您可随时在 iOS“系统设置 → 健康 → 数据访问与设备”中撤回授权，撤回后不影响任何手动记录功能。",
+      "1. Apple HealthKit 只读健康数据接入：仅当您在 iOS 设备上主动开启健康同步并明确授予 Apple Health（HealthKit）读取权限后，本应用才会在设备端只读访问两类数据：（a）活动与能量消耗数据（活动能量消耗 Active Energy Burned、静息/基础能量消耗 Basal Energy Burned、步数 Step Count 与体能训练记录 Workouts），默认仅在设备本机结合饮食记录计算热量收支；（b）身体测量样本（体重 Weight、体脂率 Body Fat Percentage、收缩压与舒张压 Blood Pressure），仅在您主动查看待导入预览并点击确认导入后，才写入您本人的个人健康手账。您可随时在 iOS“系统设置 → 健康 → 数据访问与设备”中撤回授权，撤回后不影响任何手动记录功能。",
+      "可选的能量云同步默认关闭。仅在您另行同意后，将所选时段及后续每天的活动能量、静息能量、估算基础代谢与步数汇总按日期保存到当前服务器的个人账号，结合饮食记录计算个人热量收支与周期统计。不上传原始样本或训练明细。长期汇总可能反映作息和活动规律。可在设置中暂停上传或删除云端能量汇总，暂停或撤销系统读取权限不会删除历史。汇总保留至主动删除、清空记录或注销冷静期满后执行账号封存时删除。申请注销立即停传，恢复后需重新同意。",
       "2. Apple App Store 审核指南 5.1.3 专项承诺：通过 Apple HealthKit 读取的所有健康与运动数据绝不用于广告宣传、精准营销或数据挖掘，绝不发送给第三方 AI 模型，也绝不出售或共享给任何第三方广告商及数据经纪商。",
       "3. iOS 桌面与锁屏小组件（WidgetKit & App Group）：为提供 iOS 桌面与锁屏小组件的当日进度速览，本应用仅在设备本机受系统沙盒保护的 App Group 本地共享存储中写入非敏感的每日摘要数字（如当日热量进度、宏量营养素克数、补剂打卡进度、最新体重与热量收支摘要），绝不在小组件存储中保存任何身份认证令牌（Bearer Token）或 AI API Key，且在您退出登录、会话失效、清空全部历史记录或提交账号注销申请时立即清空。",
       "4. 可选的 1 对 1「饭搭子」共享小组件与 Apple APNs 推送：当您主动通过 6 位邀请码绑定一位专属饭搭子后，双方仅在绑定期间互相共享当日饮食记录与餐次打卡状态，绝不共享体重、体脂率、血压、手机号、邮箱或 AI 密钥；您可随时单独关闭「餐照缩略图」或「具体热量数值」共享，或一键解除绑定。为实现「提醒打卡」通知横幅与桌面小组件静默刷新，服务端会通过苹果原生 APNs 通道向您已注册的 iOS 设备发送推送（不接入任何第三方商业推送画像 SDK），并向设备签发仅限搭子小组件使用的受限刷新凭证（加密存于 iOS Shared Keychain，绝不写入明文 UserDefaults）；在解绑、退出登录、会话失效或提交账号注销申请时，相关推送令牌、受限凭证与本机搭子缩略图缓存均会立即清空。",

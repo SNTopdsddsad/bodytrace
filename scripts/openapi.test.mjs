@@ -5,6 +5,8 @@ import { parse } from "yaml";
 
 const document = parse(readFileSync(new URL("../docs/openapi.yaml", import.meta.url), "utf8"));
 const requiredBodies = [
+  ["post", "/api/v1/energy"],
+  ["put", "/api/v1/energy"],
   ["post", "/api/auth/sign-up/email"],
   ["post", "/api/auth/sign-in/email"],
   ["post", "/api/auth/phone-number/send-otp"],
@@ -103,4 +105,18 @@ test("桌面未绑定快照可返回空搭子，邀请必须携带绑定、日�
     const reply = post.responses[status].content["application/json"].schema;
     assert.equal(reply.properties.snapshot.$ref, "#/components/schemas/BuddyWidgetSnapshot");
   }
+});
+
+test("能量授权须校验版本，完整区间上传和待校准状态在接口文档中可见", () => {
+  const energy = document.paths["/api/v1/energy"];
+  const [enable, pause] = energy.post.requestBody.content["application/json"].schema.oneOf;
+  assert.ok(enable.required.includes("expectedRevision"));
+  assert.ok(!pause.required.includes("expectedRevision"));
+  assert.ok(energy.post.responses["409"]);
+  const batch = energy.put.requestBody.content["application/json"].schema;
+  assert.deepEqual(batch.required, ["syncId", "from", "asOf", "days"]);
+  const [status, report] = energy.get.responses["200"].content["application/json"].schema.anyOf;
+  assert.ok(status.required.includes("revision"));
+  assert.ok(report.properties.days.items.required.includes("lastCompleteAt"));
+  assert.ok(report.properties.days.items.required.includes("pending"));
 });

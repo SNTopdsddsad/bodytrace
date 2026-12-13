@@ -27,7 +27,7 @@ export function ClearRecordsButton({ counts }: { counts: RecordCounts }) {
     counts.measurements +
     counts.mealPhotos +
     counts.supplementIntakes +
-    counts.workoutLogs;
+    counts.workoutLogs + counts.energyDays;
 
   async function clear() {
     if (busyRef.current) return;
@@ -40,7 +40,7 @@ export function ClearRecordsButton({ counts }: { counts: RecordCounts }) {
       );
       setOpen(false);
       toast.success(
-        `已清空 ${cleared.mealEntries} 条饮食记录、${cleared.measurements} 条身体指标、${cleared.mealPhotos} 张餐次照片、${cleared.supplementIntakes} 条补剂记录、${cleared.workoutLogs} 条训练记录`,
+        `已清空 ${cleared.mealEntries} 条饮食记录、${cleared.measurements} 条身体指标、${cleared.mealPhotos} 张餐次照片、${cleared.supplementIntakes} 条补剂记录、${cleared.workoutLogs} 条训练记录、${cleared.energyDays} 天能量汇总`,
       );
       router.refresh();
     } catch (err) {
@@ -75,7 +75,7 @@ export function ClearRecordsButton({ counts }: { counts: RecordCounts }) {
           <DialogHeader>
             <DialogTitle>清空全部业务记录？</DialogTitle>
             <DialogDescription>
-              将永久删除你的 {counts.mealEntries} 条饮食记录、{counts.measurements} 条身体指标、{counts.mealPhotos} 张餐次照片、{counts.supplementIntakes} 条补剂服用记录、{counts.workoutLogs} 条力量训练打卡记录，并清理此前已删除的记录，无法恢复。个人食物库、补剂库配置、训练动作清单、每日目标与资料将保留。
+              将永久删除你的 {counts.mealEntries} 条饮食记录、{counts.measurements} 条身体指标、{counts.mealPhotos} 张餐次照片、{counts.supplementIntakes} 条补剂服用记录、{counts.workoutLogs} 条力量训练打卡记录、{counts.energyDays} 天能量汇总，关闭能量云同步并清理此前已删除的记录，无法恢复。个人食物库、补剂库配置、训练动作清单、每日目标与资料将保留。
               请先停止其他设备的上传并取消待重试操作，避免清空后重新保存。
             </DialogDescription>
           </DialogHeader>

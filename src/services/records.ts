@@ -2,12 +2,14 @@
  * 记录清空服务：饮食、照片、身体指标、补剂服用日志与力量训练打卡日志的一键清空与计数。
  *
  * 清空只删除“用户记录的数据”，食物库、补剂库、训练动作清单、目标、计划和个人资料等配置不动；
- * 五类数据的删除放在同一事务里，避免清一半失败留下不一致状态。
+ * 各类数据的删除放在同一事务里，避免清一半失败留下不一致状态。
  */
 import { and, count, eq, inArray, isNull } from "drizzle-orm";
+import { setEnergyConsentInTx } from "./energy-consent";
 import { MEAL_ORDER } from "@/lib/nutrition";
 import { db } from "@/db";
 import {
+  dailyEnergy,
   mealCopyRequest,
   mealEntry,
   mealPhoto,
@@ -24,11 +26,12 @@ export type RecordCounts = {
   mealPhotos: number;
   supplementIntakes: number;
   workoutLogs: number;
+  energyDays: number;
 };
 
 /** 当前用户可见数量（排除指标、照片、补剂和训练记录删除标记），供清空确认展示。 */
 export async function getRecordCounts(userId: string): Promise<RecordCounts> {
-  const [meals, measurements, photos, supplements, workouts] = await Promise.all([
+  const [meals, measurements, photos, supplements, workouts, energy] = await Promise.all([
     db.select({ value: count() }).from(mealEntry).where(eq(mealEntry.userId, userId)),
     db
       .select({ value: count() })
@@ -44,12 +47,14 @@ export async function getRecordCounts(userId: string): Promise<RecordCounts> {
       .select({ value: count() })
       .from(workoutLog)
       .where(and(eq(workoutLog.userId, userId), isNull(workoutLog.deletedAt))),
+    db.select({ value: count() }).from(dailyEnergy).where(eq(dailyEnergy.userId, userId)),
   ]);
   return {
     mealEntries: meals[0]?.value ?? 0,
     measurements: measurements[0]?.value ?? 0,
     mealPhotos: photos[0]?.value ?? 0,
     supplementIntakes: supplements[0]?.value ?? 0,
+    energyDays: energy[0]?.value ?? 0,
     workoutLogs: workouts[0]?.value ?? 0,
   };
 }
@@ -71,6 +76,7 @@ export async function clearAllRecords(userId: string): Promise<RecordCounts> {
           mealPhotos: 0,
           supplementIntakes: 0,
           workoutLogs: 0,
+          energyDays: 0,
         },
         photoKeys: [],
       };
@@ -78,6 +84,8 @@ export async function clearAllRecords(userId: string): Promise<RecordCounts> {
     const mealPhotosForUser = and(eq(mealPhoto.userId, userId), inArray(mealPhoto.mealType, MEAL_ORDER));
     const photoKeys = await tx.select({ objectKey: mealPhoto.objectKey, thumbKey: mealPhoto.thumbKey })
       .from(mealPhoto).where(mealPhotosForUser).for("update");
+    await setEnergyConsentInTx(tx, userId, { enabled: false });
+    const [energyResult] = await tx.delete(dailyEnergy).where(eq(dailyEnergy.userId, userId));
     const [photosResult] = await tx.delete(mealPhoto).where(mealPhotosForUser);
     const [mealsResult] = await tx.delete(mealEntry).where(eq(mealEntry.userId, userId));
     await tx.delete(mealCopyRequest).where(eq(mealCopyRequest.userId, userId));
@@ -90,6 +98,7 @@ export async function clearAllRecords(userId: string): Promise<RecordCounts> {
         measurements: measurementsResult.affectedRows,
         mealPhotos: photosResult.affectedRows,
         supplementIntakes: supplementsResult.affectedRows,
+        energyDays: energyResult.affectedRows,
         workoutLogs: workoutsResult.affectedRows,
       },
       photoKeys,

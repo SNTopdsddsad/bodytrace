@@ -92,6 +92,40 @@ try {
     status: 201, date: today, calories: 200, protein: 20,
   });
   check("日期字符串及营养快照正确", recorded.status === 201 && entry.date === today && entry.calories === 200 && entry.protein === 20);
+  const energy = "/api/v1/energy";
+  const period = energy + "?from=" + today + "&to=" + today;
+  const revision = async () => (await api(a, energy)).json.revision;
+  const enable = expectedRevision => api(a, energy, "POST", { enabled: true, version: 1, expectedRevision });
+  const authorize = async () => (await enable(await revision())).json.syncId;
+  const sample = { date: today, activeKcal: 300, basalKcal: 900, estimatedBmr: 1400, steps: 4500 };
+  const writeEnergy = (owner, syncId, day = sample) =>
+    api(owner, energy, "PUT", { syncId, from: day.date, asOf: today, days: [day] });
+  check("匿名无法读写能量汇总", (await api(null, period)).status === 401 &&
+    (await writeEnergy(null, randomUUID())).status === 401);
+  check("授权默认关闭", (await api(a, energy)).json.syncId === null &&
+    (await writeEnergy(a, randomUUID())).status === 409);
+  const firstGrant = await authorize();
+  check("隔离不同账号的授权", (await writeEnergy(b, firstGrant)).status === 409);
+  check("拒绝传入其他账号或原始明细", (await writeEnergy(a, firstGrant, { ...sample, userId: b.id })).status === 400);
+  check("同日重复写入只更新一条", (await writeEnergy(a, firstGrant)).json.saved === 1 &&
+    (await writeEnergy(a, firstGrant, { ...sample, steps: null, activeKcal: 360 })).json.saved === 1);
+  const todayEnergy = (await api(a, period)).json.days[0];
+  check("读取今日估算值、重复同步保留读数且不泄露给另一账号",
+    todayEnergy.balanceKcal === -1560 && todayEnergy.steps === 4500 && !todayEnergy.included &&
+    (await api(b, period)).json.days[0].activeKcal === null);
+  const beforePause = await revision();
+  await api(a, energy, "POST", { enabled: false, version: 1 });
+  check("暂停后延迟到达的开启请求失效", (await enable(beforePause)).status === 409);
+  const beforeErase = await revision();
+  check("暂停阻止旧批次但保留历史", (await writeEnergy(a, firstGrant)).status === 409 &&
+    (await api(a, period)).json.days[0].activeKcal === 360);
+  check("单独删除能量保留饮食", (await api(a, energy, "DELETE")).status === 200 &&
+    (await api(a, period)).json.days[0].intakeKcal === 200 &&
+    (await api(a, period)).json.days[0].activeKcal === null);
+  check("删除后旧开启请求不能重新申请授权", (await enable(beforeErase)).status === 409);
+  const nextGrant = await authorize();
+  check("恢复时轮换授权，新批次可重传", nextGrant !== firstGrant &&
+    (await writeEnergy(a, firstGrant)).status === 409 && (await writeEnergy(a, nextGrant)).status === 200);
   check("日期时间按 UTC 返回", Math.abs(Date.parse(entry.createdAt) - Date.now()) < 60_000);
   check("食物记录不再附带照片", !("photos" in entry));
   check("当天照片独立返回空数组", (await api(a, `/api/v1/meals?date=${today}`)).json.photos.length === 0);
@@ -102,6 +136,8 @@ try {
   await api(a, `/api/v1/foods/${food.id}`, "DELETE");
   const resized = await api(a, `/api/v1/meals/${entry.id}`, "PATCH", { grams: 300 });
   check("删除食物保留快照并可改克数", resized.json.entry.foodId === null && resized.json.entry.calories === 300 && resized.json.entry.protein === 30);
+
+  check("改份量后热量差同步刷新", (await api(a, period)).json.days[0].balanceKcal === -1400);
 
   // 同一份食物经过小份量舍入后，改回原克数应得到原始营养值。
   const basis = { calories: 118, protein: 24.6, carbs: 0.6, fat: 1.9 };
@@ -237,6 +273,8 @@ try {
   check("删除记录成功", (await api(a, `/api/v1/meals/${entry.id}`, "DELETE")).status === 200);
   check("重复删除返回不存在", (await api(a, `/api/v1/meals/${entry.id}`, "DELETE")).status === 404);
 
+  check("删餐后热量差缺失", (await api(a, period)).json.days[0].balanceKcal === null);
+
   // 一键清空：重新记一笔餐和一条测量，验证清空范围、账号隔离与硬删除。
   assert.equal((await api(a, "/api/v1/measurements", "POST", { requestId: randomUUID(), measurement: { kind: "weight", date: today, value: "80.1" } })).status, 201);
   const presetFoodId = (await api(a, "/api/v1/foods")).json.foods[0].id;
@@ -250,10 +288,14 @@ try {
      VALUES (?, ?, '历史训练', ?, 'Asia/Shanghai', 'manual', 'completed', JSON_ARRAY(), ?)`,
     [trainingId, a.id, today, randomUUID()],
   );
+  const beforeClear = await revision();
   const cleared = (await api(a, "/api/v1/records", "DELETE")).json;
-  assert.deepEqual(cleared, { ok: true, cleared: { mealEntries: 1, measurements: 1, mealPhotos: 0, supplementIntakes: 0, workoutLogs: 0 } });
+  check("清空时也使在途的开启请求失效", (await enable(beforeClear)).status === 409);
+  assert.deepEqual(cleared, { ok: true, cleared: { mealEntries: 1, measurements: 1, mealPhotos: 0, supplementIntakes: 0, workoutLogs: 0, energyDays: 1 } });
+  check("清空后重放不能恢复健康汇总", (await writeEnergy(a, nextGrant)).status === 409 &&
+    (await api(a, period)).json.days[0].activeKcal === null);
   const [legacyTraining] = await pool.execute("SELECT id FROM bodytrace_training_record WHERE user_id = ? AND id = ?", [a.id, trainingId]);
-  check("清空返回五类计数且保留历史训练", legacyTraining.length === 1);
+  check("清空返回六类计数且保留历史训练", legacyTraining.length === 1);
   check("清空后当日饮食与全部指标为空", (await api(a, `/api/v1/meals?date=${today}`)).json.entries.length === 0 && (await api(a, "/api/v1/measurements?range=all")).json.entries.length === 0);
   check("清空保留目标与个人资料", (await api(a, "/api/v1/goals")).json.goals.calories === 2200 && (await api(a, "/api/v1/profile")).json.profile.heightCm === 175.5);
   check("清空只影响本人记录", (await api(b, "/api/v1/measurements?range=all")).json.entries.length === 1);

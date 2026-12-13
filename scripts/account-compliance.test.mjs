@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { existsSync, readFileSync } from "node:fs";
 import vm from "node:vm";
+import { randomUUID } from "node:crypto";
 import ts from "typescript";
 import { z } from "zod";
 import * as accountDeletionLib from "../src/lib/account-deletion.ts";
@@ -57,6 +58,8 @@ function createFakeAccountDb(initial = {}) {
       "deletionRestoredAt",
       "updatedAt",
     ]),
+    energyConsent: tableKey("energyConsent", ["userId", "revision", "syncId", "version"]),
+    dailyEnergy: tableKey("dailyEnergy", ["userId"]),
     session: tableKey("session", ["id", "userId", "token"]),
     account: tableKey("account", ["id", "userId", "providerId"]),
     verification: tableKey("verification", ["id", "identifier", "value"]),
@@ -64,6 +67,8 @@ function createFakeAccountDb(initial = {}) {
 
   const store = {
     user: (initial.users ?? []).map((u) => ({ ...u })),
+    energyConsent: initial.energyConsent ?? [],
+    dailyEnergy: initial.dailyEnergy ?? [],
     session: (initial.sessions ?? []).map((s) => ({ ...s })),
     account: (initial.accounts ?? []).map((a) => ({ ...a })),
     verification: (initial.verifications ?? []).map((v) => ({ ...v })),
@@ -119,6 +124,9 @@ function createFakeAccountDb(initial = {}) {
         };
         return query;
       },
+      insert(tbl) {
+        return { async values(row) { store[tbl.__table].push({ ...row }); } };
+      },
       update(tbl) {
         return {
           set(patch) {
@@ -153,7 +161,13 @@ function createFakeAccountDb(initial = {}) {
     },
   };
 
+  const consent = loadTs("../src/services/energy-consent.ts", {
+    "node:crypto": { randomUUID },
+    "drizzle-orm": drizzleStubs,
+    "@/db/schema": schema,
+  });
   const accountService = loadTs("../src/services/account.ts", {
+    "./energy-consent": consent,
     "drizzle-orm": drizzleStubs,
     "@/db": { db },
     "@/db/schema": schema,
@@ -161,7 +175,15 @@ function createFakeAccountDb(initial = {}) {
     "@/lib/phone-number": { normalizeMainlandPhoneNumber },
   });
 
-  return { store, schema, accountService, getLockCount: () => lockCount };
+  const energyService = loadTs("../src/services/energy.ts", {
+    "drizzle-orm": drizzleStubs,
+    "@/db": { db },
+    "@/db/schema": schema,
+    "@/lib/energy": {},
+    "./energy-consent": consent,
+    "./meals": {},
+  });
+  return { store, schema, accountService, energyService, getLockCount: () => lockCount };
 }
 
 test("7 天冷静期时间边界、手机号与邮箱脱敏释放满足列长度与唯一性约束", () => {
@@ -219,6 +241,8 @@ test("申请注销立即锁用户、吊销全部会话并保留所有业务记�
       { id: "vr-1", identifier: "reset-password:pending-tok", value: "user-1" },
       { id: "vr-other", identifier: "reset-password:other-tok", value: "user-2" },
     ],
+    energyConsent: [{ userId: "user-1", revision: 4, syncId: randomUUID() }, { userId: "user-2" }],
+    dailyEnergy: [{ userId: "user-1" }],
     mealEntries: [{ id: "meal-1", userId: "user-1", name: "鸡胸肉" }],
     mealPhotos: [{ id: "photo-1", userId: "user-1", objectKey: "cos/main.webp" }],
     measurements: [{ id: "m-1", userId: "user-1", kind: "weight", value: "68.50" }],
@@ -248,6 +272,10 @@ test("申请注销立即锁用户、吊销全部会话并保留所有业务记�
   assert.equal(store.business.measurements.length, 1);
   assert.equal(store.business.supplements.length, 1);
   assert.equal(store.business.workoutLogs.length, 1);
+  assert.equal(store.energyConsent[0].syncId, null);
+  assert.equal(store.energyConsent[0].revision, 6);
+  assert.deepEqual(store.energyConsent[1], { userId: "user-2" });
+  assert.equal(store.dailyEnergy.length, 1);
 
   // P1 #1 回归：若并发登录与注销竞态在 7 天冷静期内残留一条 session 行，isSessionUserActive 必须拒绝并清除该残留会话
   store.session.push({ id: "s-race", userId: "user-1", token: "tok-race" });
@@ -316,12 +344,14 @@ test("满 7 天未登录惰性封存：释放手机号与邮箱、清除认证�
       { id: "v-reset", identifier: "reset-password:abc", value: "old-email-user" },
       { id: "sms-login:active", identifier: "sms-login:active", value: "{\"codeHash\":\"aa\",\"attempts\":0}" },
     ],
+    dailyEnergy: [{ userId: "old-phone-user" }, { userId: "other" }],
     mealEntries: [{ id: "archived-meal", userId: "old-phone-user", name: "历史燕麦" }],
   });
 
   // 手机号入口惰性封存（支持 11 位与 +86 输入）
   const archivedByPhone = await accountService.archiveExpiredAccountByPhone(" 13900139000 ", tDay8, spyUnbind);
   assert.equal(archivedByPhone, true);
+  assert.deepEqual(store.dailyEnergy, [{ userId: "other" }]);
 
   const archivedPhoneUser = store.user.find((u) => u.id === "old-phone-user");
   assert.equal(archivedPhoneUser.deletedAt.toISOString(), tDay8.toISOString());
@@ -766,10 +796,10 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
   assert.ok(migrationSql.includes("user_deletion_lifecycle_idx"), "0018 迁移须包含用户注销生命周期索引");
   const payload = await response.json();
 
-  assert.equal(payload.updatedAt, "2026-12-10");
+  assert.equal(payload.updatedAt, "2026-12-13");
   assert.equal(payload.privacy.effectiveDate, "2026-12-09");
-  assert.equal(payload.privacy.updatedAt, "2026-12-10");
-  assert.equal(payload.terms.updatedAt, "2026-12-10");
+  assert.equal(payload.privacy.updatedAt, "2026-12-13");
+  assert.equal(payload.terms.updatedAt, "2026-12-13");
   assert.equal(payload.operatorName, "BodyTrace（aigcwe.com）");
   assert.equal(payload.contactEmail, "xuwudi404@outlook.com");
   assert.equal(payload.privacy.title, "BodyTrace 隐私政策");
@@ -815,4 +845,68 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
   assert.equal(termsHtml, legalLib.renderStandaloneLegalHtml("terms"), "terms.html 必须与单一数据源严格一致");
   assert.ok(privacyHtml.includes("#F9F8F6") && termsHtml.includes("#F9F8F6"), "独立 HTML 须采用暖米灰编辑画布样式");
   assert.ok(!/<script\b/i.test(privacyHtml) && !/<link\b[^>]*https?:/i.test(privacyHtml), "独立 HTML 必须零外部依赖");
+});
+
+test("暂停和删除都会使在途开启请求失效，首次未授权、已授权和重复提交均受保护", async () => {
+  const { store, energyService } = createFakeAccountDb({
+    users: [{ id: "a" }, { id: "b" }], dailyEnergy: [{ userId: "a" }, { userId: "b" }],
+  });
+  const status = () => energyService.energyStatus("a");
+  const change = action => energyService.changeEnergyConsent("a", action);
+  const enable = expectedRevision => change({ enabled: true, version: 1, expectedRevision });
+  const initial = await status();
+  assert.equal(initial.revision, 0);
+  await change("erase");
+  assert.equal(await enable(initial.revision), "conflict");
+  assert.equal((await status()).syncId, null);
+  assert.deepEqual(store.dailyEnergy, [{ userId: "b" }]);
+  const grant = await enable(1);
+  assert.ok(grant.syncId);
+  assert.equal(await enable(1), "conflict");
+  await change({ enabled: false, version: 1 });
+  assert.equal(await enable(grant.revision), "conflict");
+  assert.equal((await status()).syncId, null);
+  assert.equal(await energyService.syncEnergy("a", { syncId: grant.syncId }), null);
+  const renewed = await enable((await status()).revision);
+  assert.ok(renewed.syncId && renewed.syncId !== grant.syncId);
+  assert.equal((await energyService.energyStatus("b")).revision, 0);
+});
+
+test("无需再次登录，到期批处理只清除已满七天的账号授权和能量，重复运行安全", async () => {
+  const now = new Date("2026-12-13T10:00:00Z");
+  const cutoff = now.getTime() - accountDeletionLib.ACCOUNT_DELETION_GRACE_MS;
+  const users = [new Date(cutoff), new Date(cutoff + 1), null].map((deletionRequestedAt, i) => ({
+    id: String(i), email: "test" + i + "@example.org", deletedAt: null, deletionRequestedAt,
+  }));
+  const { store, accountService } = createFakeAccountDb({
+    users, energyConsent: users.map(u => ({ userId: u.id })), dailyEnergy: users.map(u => ({ userId: u.id })),
+  });
+  assert.equal(await accountService.archiveAllExpiredAccounts(now), 1);
+  assert.deepEqual(store.dailyEnergy.map(r => r.userId), ["1", "2"]);
+  assert.deepEqual(store.energyConsent.map(r => r.userId), ["1", "2"]);
+  assert.equal(await accountService.archiveAllExpiredAccounts(now), 0);
+});
+
+test("封存任务启动时立即检查，失败后定时重试并且不重叠", async () => {
+  const pending = [];
+  const schedule = loadTs("../src/lib/account-archive-schedule.ts", {}, {
+    setTimeout: (run, delay) => {
+      pending.push({ run, delay });
+      return { unref() {} };
+    },
+    console: { error() {} },
+  });
+  let calls = 0;
+  schedule.scheduleAccountArchive(async () => {
+    if (++calls === 1) throw new Error("临时故障");
+    return 0;
+  });
+  assert.equal(calls, 1);
+  assert.equal(pending.length, 0);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].delay, 3600000);
+  await pending.shift().run();
+  assert.equal(calls, 2);
+  assert.equal(pending.length, 1);
 });

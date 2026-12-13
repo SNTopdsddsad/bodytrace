@@ -789,3 +789,29 @@ export type BuddyLinkRow = typeof buddyLink.$inferSelect;
 export type BuddyMemberRow = typeof buddyMember.$inferSelect;
 export type BuddyNudgeRow = typeof buddyNudge.$inferSelect;
 export type DeviceTokenRow = typeof deviceToken.$inferSelect;
+
+/** 每次主动授权生成新编号。关闭、清空或注销后，旧批次不能恢复历史记录。 */
+export const energyConsent = mysqlTable("bodytrace_energy_consent", {
+  userId: varchar("user_id", { length: 255 }).primaryKey().references(() => user.id, { onDelete: "cascade" }),
+  syncId: varchar("sync_id", { length: 36 }),
+  revision: int("revision").notNull(),
+  version: int("version").notNull(),
+  grantedAt: datetime("granted_at", { mode: "date", fsp: 3 }),
+});
+
+/** 上海业务日的健康汇总。摄入来自饮食快照，按查询时的最新记录计算差值。 */
+export const dailyEnergy = mysqlTable(
+  "bodytrace_daily_energy",
+  {
+    userId: varchar("user_id", { length: 255 }).notNull().references(() => user.id, { onDelete: "cascade" }),
+    date: date("date", { mode: "string" }).notNull(),
+    activeKcal: int("active_kcal"),
+    basalKcal: int("basal_kcal"),
+    estimatedBmr: int("estimated_bmr"),
+    steps: int("steps"),
+    syncedAt: datetime("synced_at", { mode: "date", fsp: 3 }).notNull(),
+    lastCompleteAt: datetime("last_complete_at", { mode: "date", fsp: 3 }),
+    finalized: boolean("finalized").notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.date] })],
+);

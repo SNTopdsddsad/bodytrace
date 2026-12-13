@@ -120,6 +120,18 @@ RAM 最小发送权限为 `dysms:SendSms`（资源 `*`）；使用 STS 临时凭
 
 餐次照片迁移：`0006` 新增 `bodytrace_meal_photo`，`0007` 增加可空的上传编号、文件摘要、删除标记及用户/上传编号唯一约束，保留已有照片。新网页上传与重试使用固定编号；响应丢失时先核对结果，避免重复保存。单独删除照片后保留删除标记，旧上传请求不能重新创建照片。删除食物保留照片；一键清空会显式硬删除照片行（含删除标记）并尽力清理 COS 对象；对象清理失败不影响主结果，可用 `npm run db:cleanup-photos` 先 dry-run 检查孤儿对象，再加 `--apply` 删除超过 24 小时且数据库没有有效照片引用的对象（包括已删照片清理失败留下的文件）。
 
+### 每日能量云同步（0021）
+
+上线顺序为备份并核对目标库、应用已审查的迁移、发布后端和隐私政策、发布新版客户端。迁移 `0021_daily_energy.sql` 新增按账号和业务日唯一的能量表、按账号唯一的授权表，不修改旧饮食或测量数据。服务器需使用 HTTPS，数据库与备份限制访问并启用加密，勿在代理日志中记录请求体。发布前核对隐私申报与存储配置。
+
+通过 `GET /api/v1/energy?from=YYYY-MM-DD&to=YYYY-MM-DD` 查询个人逐日收支和区间汇总。详见 [API 参考](docs/BodyTrace_API_Reference.md)。运行 `npm run test:energy` 验证校准与缺失值规则，`npm run test:mysql` 在隔离库中验证授权、跨账号隔离、重放、改餐、暂停、删除与清空。
+
+### 注销到期清理
+
+上线时在一台常驻的 Node.js 生产实例上配置 `BODYTRACE_ARCHIVE_EXPIRED=1` 并重启。务必先备份目标库并应用 0021 迁移。该实例启动后立即检查，此后每轮结束一小时后再次检查。任务复用注销事务，只封存申请已满 168 小时且未恢复的账号，删除其能量汇总与授权记录，释放手机号和邮箱。单个账号清理失败会记录不含个人信息的错误，下一轮重试。多实例部署只在一台开启，确保该实例持续运行并监控失败日志。
+
+未配置此开关时仅在认证等操作触发时检查过期账号，长期不再登录的账号可能无法及时清理。开发服务器和构建阶段不启动定时任务。
+
 ### 按餐照片迁移与发布（0008）
 
 `0008_calm_xorn.sql` 从原食物记录回填日期与餐次，合并餐内排序，保留照片、对象 key、请求编号和删除标记；历史超过六张不删除。新接口与网页必须一起发布，旧照片路由移除。`/meals` 返回 `{ entries, photos }`，`summary.byMeal[].photos` 返回分餐照片，食物记录不再带照片字段。
@@ -283,7 +295,8 @@ npm run db:migrate     # 应用已审查的 MySQL 迁移
 
 # 用 pm2 守护进程（或写个 systemd unit / Dockerfile 都行）
 npm i -g pm2
-pm2 start "npm run start" --name bodytrace
+# 完成 0021 迁移后在指定的一台常驻实例上启用到期封存
+BODYTRACE_ARCHIVE_EXPIRED=1 pm2 start "npm run start" --name bodytrace
 ```
 
 换过 Node 大版本后要 `pm2 delete bodytrace` 再重新 `pm2 start`：pm2 记着旧解释器路径，直接 `pm2 restart` 可能还在用旧 node（核对：`pm2 describe bodytrace | grep -i interpreter`）。也不要在 macOS 上 `npm run build` 后把 `.next` 拷到服务器——`@next/swc-*` 原生二进制按平台区分，服务器要各自 `npm ci && npm run build`。

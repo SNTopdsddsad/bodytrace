@@ -120,10 +120,10 @@ export default async function ProfilePage() {
                   recordCounts.measurements +
                   recordCounts.mealPhotos +
                   recordCounts.supplementIntakes +
-                  recordCounts.workoutLogs ===
+                  recordCounts.workoutLogs + recordCounts.energyDays ===
                 0
                   ? "当前没有饮食记录、餐次照片、身体指标、补剂服用或力量训练记录。"
-                  : `当前有 ${recordCounts.mealEntries} 条饮食记录、${recordCounts.measurements} 条身体指标、${recordCounts.mealPhotos} 张餐次照片、${recordCounts.supplementIntakes} 条补剂记录、${recordCounts.workoutLogs} 条训练记录。清空后无法恢复（保留食物库、补剂库与训练动作清单）。`}
+                  : `当前有 ${recordCounts.mealEntries} 条饮食记录、${recordCounts.measurements} 条身体指标、${recordCounts.mealPhotos} 张餐次照片、${recordCounts.supplementIntakes} 条补剂记录、${recordCounts.workoutLogs} 条训练记录、${recordCounts.energyDays} 天能量汇总。清空后无法恢复（保留食物库、补剂库与训练动作清单）。`}
               </p>
               <div className="mt-4">
                 <ClearRecordsButton counts={recordCounts} />

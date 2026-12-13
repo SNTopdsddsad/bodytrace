@@ -474,6 +474,25 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 }
 ```
 
+### 每日能量与区间统计 /api/v1/energy
+
+仅限当前账号。读请求不缓存，写请求沿用 Bearer 或同源会话。默认不授权。授权编号仅用于防止旧设备或旧任务写入，不能代替登录。请求和返回值不得写入调试日志、饭搭子快照或 AI 请求。
+
+- `GET` 不带参数时返回 `{syncId, revision}`。初始值为 `{ "syncId": null, "revision": 0 }`。在向用户展示开启确认前读取版本。自动上传前比对本机授权编号，禁止使用查询结果在新设备上自动开启。
+- `POST` 开启需提交 `{"enabled":true,"version":1,"expectedRevision":0}`，其中 version 是同意条款版本，expectedRevision 是确认前取得的账号授权版本。成功后返回新 syncId 和递增的 revision，并使旧设备授权失效。版本不符返回 409，须重新确认，禁止自动换版本重试。
+- `POST` 暂停时提交 `{"enabled":false,"version":1}`，返回空 syncId 和新 revision。暂停保留已有健康汇总。暂停、删除汇总、清空所有记录、申请注销均会递增版本，即使从未开启也能阻止在途的旧授权请求。
+- `PUT` 提交按上海日期查询的完整区间，from 至 asOf 最多 90 天，asOf 必须为当前上海业务日。跨日后重新读取。days 包含该范围内有读数的日期，不得重复。能量按整数 kcal、步数按整数步，缺失字段使用 null，真实零值有效。每行至少有一项实测值。请将示例日期替换为实际读取的范围。
+
+```json
+{"syncId":"53346b3a-e7bd-49ec-90ae-ec32aa9426d3","from":"2026-12-12","asOf":"2026-12-13","days":[{"date":"2026-12-12","activeKcal":380,"basalKcal":1400,"estimatedBmr":null,"steps":7200}]}
+```
+
+- 只有成功读取完整区间才可提交，查询异常时跳过上传。成功读取但没有样本时允许 days 为空。区间内未出现或能量不全的历史日期保留上次完整快照，标为待校准，直到再次收到同一批次的活动能量和静息能量或基础代谢估算。步数独立更新，缺失时保留已有步数。
+- 写入成功返回 `{saved, syncedAt}`，saved 为收到的日期数。无效输入返回 400，未登录返回 401，授权过期返回 409，写入失败返回 503。
+- `GET ?from=2026-12-01&to=2026-12-07` 按闭区间返回 `{from,to,days,summary}`，最多 366 天。起止相同为单日。每天返回 date、intakeKcal、activeKcal、basalKcal、basalSource（healthkit / estimated / null）、totalBurnedKcal、balanceKcal、steps、syncedAt（最近同步）、lastCompleteAt（最近完整跨日校准）、pending 和 included。摄入按已保存的饮食快照现算，删餐和补记立即生效。热量差为摄入减静息和活动消耗之和。今日静息取估算与实测较大值，往日优先实测。缺项用 null 表示。
+- 过午夜后，未校准的历史记录返回 pending 为 true，静息、总消耗和热量差为 null。summary 含 validDays、estimatedDays、intakeKcal、totalBurnedKcal、balanceKcal、averageBalanceKcal。只计跨日校准、有饮食记录且消耗可计算的日期（included），不保证三餐全部记完。零个有效日时能量值均为 null。今日仅预览。
+- `DELETE` 撤销授权并永久删除本人的全部云端能量汇总，返回空 syncId 和新 revision，保留饮食与其他记录。清空全部记录也会关闭同步并删除这些汇总。申请注销立即停传，冷静期内恢复后需重新同意，期满执行封存时删除汇总和授权版本。
+
 ## 每日目标（goals）
 
 ### GET /api/v1/goals
@@ -764,12 +783,12 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 ### DELETE /api/v1/records
 
-一键清空当前用户的**全部饮食记录、餐次照片、身体指标、补剂服用记录与力量训练打卡记录**：同一事务内硬删除，包含此前软删除行。个人食物库、个人补剂库配置、训练动作清单、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时返回数量 0。清空与照片写入先锁同一用户行，在事务内取得对象 key 并删除记录，COS 对象在事务提交后批量清理；对象清理失败只记录日志，不影响清空结果。
+一键清空当前用户的**全部饮食记录、餐次照片、身体指标、补剂服用记录、力量训练打卡记录与能量汇总**：同一事务内硬删除，包含此前软删除行。个人食物库、个人补剂库配置、训练动作清单、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时返回数量 0。清空与照片写入先锁同一用户行，在事务内取得对象 key 并删除记录，COS 对象在事务提交后批量清理；对象清理失败只记录日志，不影响清空结果。
 
-返回的 `cleared.measurements` / `cleared.mealPhotos` / `cleared.supplementIntakes` / `cleared.workoutLogs` 包括各自已软删除的行，所以可能大于清空前界面可见的记录数。硬删除会清除测量、照片、补剂、训练记录和餐次复用的 `requestId` 占用与删除标记；清空后重放旧新增请求可能重新创建记录，客户端应停止上传、丢弃待重试的旧新增操作并刷新状态。用户行锁只保证事务串行，不会使尚在转码/上传或其他设备保留的旧请求失效；这些请求在清空后提交仍可能创建照片。跨设备阻止恢复需要另外的服务端失效机制。
+同时撤销能量云同步授权，`cleared.energyDays` 为删除的汇总天数。返回的 `cleared.measurements` / `cleared.mealPhotos` / `cleared.supplementIntakes` / `cleared.workoutLogs` 包括各自已软删除的行，所以可能大于清空前界面可见的记录数。硬删除会清除测量、照片、补剂、训练记录和餐次复用的 `requestId` 占用与删除标记；清空后重放旧新增请求可能重新创建记录，客户端应停止上传、丢弃待重试的旧新增操作并刷新状态。用户行锁只保证事务串行，不会使尚在转码/上传或其他设备保留的旧请求失效；这些请求在清空后提交仍可能创建照片。跨设备阻止恢复需要另外的服务端失效机制。
 
 ```json
-{ "ok": true, "cleared": { "mealEntries": 42, "measurements": 17, "mealPhotos": 8, "supplementIntakes": 35, "workoutLogs": 24 } }
+{ "ok": true, "cleared": { "mealEntries": 42, "measurements": 17, "mealPhotos": 8, "supplementIntakes": 35, "workoutLogs": 24, "energyDays": 30 } }
 ```
 
 ### DELETE /api/v1/account
@@ -799,13 +818,13 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 ```json
 {
-  "updatedAt": "2026-12-09",
+  "updatedAt": "2026-12-13",
   "operatorName": "BodyTrace（aigcwe.com）",
   "contactEmail": "xuwudi404@outlook.com",
   "privacy": {
     "title": "BodyTrace 隐私政策",
     "effectiveDate": "2026-12-09",
-    "updatedAt": "2026-12-09",
+    "updatedAt": "2026-12-13",
     "sections": [
       { "heading": "一、引言与适用范围", "paragraphs": ["..."] }
     ]
@@ -813,7 +832,7 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
   "terms": {
     "title": "BodyTrace 用户协议",
     "effectiveDate": "2026-12-09",
-    "updatedAt": "2026-12-09",
+    "updatedAt": "2026-12-13",
     "sections": [
       { "heading": "一、协议确认与服务说明", "paragraphs": ["..."] }
     ]

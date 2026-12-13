@@ -20,6 +20,8 @@ import {
   buddyInvite,
   buddyLink,
   buddyMember,
+  dailyEnergy,
+  energyConsent,
   deviceToken,
   session,
   user,
@@ -33,6 +35,7 @@ import {
   computeAccountDeletionEffectiveAt,
   isAccountDeletionExpired,
 } from "@/lib/account-deletion";
+import { setEnergyConsentInTx } from "./energy-consent";
 import { normalizeMainlandPhoneNumber } from "@/lib/phone-number";
 
 export {
@@ -158,6 +161,8 @@ async function archiveLockedUserInTx(
     .where(eq(user.id, row.id));
 
   await tx.delete(session).where(eq(session.userId, row.id));
+  await tx.delete(energyConsent).where(eq(energyConsent.userId, row.id));
+  await tx.delete(dailyEnergy).where(eq(dailyEnergy.userId, row.id));
   await tx.delete(account).where(eq(account.userId, row.id));
   // identifier 上建有 verification_identifier_idx，前缀范围扫描不会锁住 sms-login:* 验证码行。
   await tx
@@ -209,6 +214,8 @@ export async function requestAccountDeletion(
       })
       .where(eq(user.id, userId));
 
+    // 冷静期内允许恢复历史，恢复后须重新同意才能继续上传。
+    await setEnergyConsentInTx(tx, userId, { enabled: false });
     await tx.delete(session).where(eq(session.userId, userId));
     await tx
       .delete(verification)
@@ -366,11 +373,16 @@ export async function archiveAllExpiredAccounts(
     .where(and(isNull(user.deletedAt), isNotNull(user.deletionRequestedAt), lte(user.deletionRequestedAt, cutoff)));
 
   let count = 0;
+  let failures = 0;
   for (const row of expiredRows) {
-    if (await archiveExpiredAccountById(row.id, now, unbindSocial)) {
-      count++;
+    try {
+      if (await archiveExpiredAccountById(row.id, now, unbindSocial)) count++;
+    } catch {
+      // 每个账号独立事务，单个异常不能阻塞其他已到期账号的清理。
+      failures++;
     }
   }
+  if (failures) throw new Error(`有 ${failures} 个到期账号未完成封存`);
   return count;
 }
 

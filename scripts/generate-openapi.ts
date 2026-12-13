@@ -18,6 +18,7 @@ import {
   OpenApiGeneratorV31,
 } from "@asteasolutions/zod-to-openapi";
 import { z } from "zod";
+import { energyConsentSchema, energySchemas } from "@/lib/energy";
 import { todayStr } from "@/lib/date";
 import { RECENT_MEALS_DEFAULT_DAYS, RECENT_MEALS_MAX_DAYS } from "@/lib/meal-reuse";
 import { MEAL_ORDER } from "@/lib/nutrition";
@@ -935,6 +936,59 @@ registry.registerPath({
   },
 });
 
+const energyPath = "/api/v1/energy";
+const energy = energySchemas(todayStr());
+const nullableInt = z.number().int().nullable();
+const consentResult = z.object({ syncId: uuid.nullable(), revision: z.int().nonnegative() });
+const energyResult = z.object({
+  from: z.string(), to: z.string(),
+  days: z.array(z.object({
+    date: z.string(), intakeKcal: nullableInt, activeKcal: nullableInt, basalKcal: nullableInt,
+    basalSource: z.enum(["healthkit", "estimated"]).nullable(), totalBurnedKcal: nullableInt,
+    balanceKcal: nullableInt, steps: nullableInt, syncedAt: dateTime.nullable(),
+    lastCompleteAt: dateTime.nullable(), pending: z.boolean(), included: z.boolean(),
+  })),
+  summary: z.object({
+    validDays: z.int(), estimatedDays: z.int(), intakeKcal: nullableInt,
+    totalBurnedKcal: nullableInt, balanceKcal: nullableInt, averageBalanceKcal: nullableInt,
+  }),
+});
+const energyJson = (schema: z.ZodType) => ({ "application/json": { schema } });
+const energyErrors = {
+  "400": { description: "格式或日期无效", content: energyJson(ApiError) },
+  "401": { description: "未登录", content: energyJson(ApiError) },
+};
+registry.registerPath({
+  method: "get", path: energyPath, tags: ["汇总与趋势"], operationId: "getEnergy",
+  summary: "不传参数查询授权，或同时传入起止日期查询本人逐日收支和区间统计（最多 366 天）",
+  request: { query: z.object({ from: z.string().optional(), to: z.string().optional() }) },
+  responses: { "200": { description: "授权或区间统计", content: energyJson(z.union([consentResult, energyResult])) }, ...energyErrors },
+});
+registry.registerPath({
+  method: "post", path: energyPath, tags: ["汇总与趋势"], operationId: "changeEnergyConsent",
+  summary: "单独同意并切换授权设备，或关闭全部设备的能量云同步",
+  request: { body: { required: true, content: energyJson(energyConsentSchema) } },
+  responses: {
+    "200": { description: "当前授权编号与版本", content: energyJson(consentResult) },
+    "409": { description: "确认时的授权版本已过期，须重新确认", content: energyJson(ApiError) }, ...energyErrors,
+  },
+});
+registry.registerPath({
+  method: "put", path: energyPath, tags: ["汇总与趋势"], operationId: "syncEnergy",
+  summary: "按业务日更新不超过 90 条能量和步数汇总",
+  request: { body: { required: true, content: energyJson(energy.batch) } },
+  responses: {
+    "200": { description: "同步结果", content: energyJson(z.object({ saved: z.int(), syncedAt: dateTime })) },
+    "409": { description: "授权失效", content: energyJson(ApiError) },
+    "503": { description: "暂时无法保存", content: energyJson(ApiError) }, ...energyErrors,
+  },
+});
+registry.registerPath({
+  method: "delete", path: energyPath, tags: ["数据管理"], operationId: "clearEnergy",
+  summary: "关闭云同步并删除本人所有能量与步数汇总，保留饮食与身体指标",
+  responses: { "200": { description: "已删除", content: energyJson(consentResult) }, "401": energyErrors["401"] },
+});
+
 /* ───────────────────────────── 每日目标 ───────────────────────────── */
 
 registry.registerPath({
@@ -1671,7 +1725,7 @@ registry.registerPath({
   tags: ["数据管理"],
   summary: "一键清空本人全部业务记录",
   description:
-    "同一事务内硬删除全部饮食记录、餐次照片、身体指标、补剂服用记录与力量训练打卡记录（含此前软删除行）。个人食物库、个人补剂库配置、训练动作清单、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时数量为 0。cleared 含已软删除的行，可能大于界面可见数量。硬删除会清除幂等编号占用：清空后重放旧新增请求可能重新创建记录，客户端应停止上传并刷新状态。",
+    "同一事务内硬删除全部饮食记录、餐次照片、身体指标、补剂服用记录、力量训练打卡记录与能量汇总（含此前软删除行），并关闭能量云同步。个人食物库、个人补剂库配置、训练动作清单、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时数量为 0。cleared 含已软删除的行，可能大于界面可见数量。硬删除会清除幂等编号占用：清空后重放旧新增请求可能重新创建记录，客户端应停止上传并刷新状态。",
   responses: {
     "200": {
       description: "清空结果",
@@ -1685,6 +1739,7 @@ registry.registerPath({
               mealPhotos: z.number().int(),
               supplementIntakes: z.number().int(),
               workoutLogs: z.number().int(),
+              energyDays: z.number().int(),
             }),
           }),
         },

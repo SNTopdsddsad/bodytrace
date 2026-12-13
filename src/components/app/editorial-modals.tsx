@@ -904,7 +904,7 @@ function SettingsModalBody({
     recordCounts.measurements +
     recordCounts.mealPhotos +
     recordCounts.supplementIntakes +
-    recordCounts.workoutLogs;
+    recordCounts.workoutLogs + recordCounts.energyDays;
 
   return (
     <div className="grid gap-5 md:grid-cols-2">
@@ -1045,7 +1045,7 @@ function SettingsModalBody({
           <p className="leading-relaxed text-muted-foreground">
             同一事务内永久删除当前账号全部饮食记录（{recordCounts.mealEntries} 条）、餐次照片（
             {recordCounts.mealPhotos} 张）、身体指标（{recordCounts.measurements} 条）、补剂服用记录（
-            {recordCounts.supplementIntakes} 条）及力量训练打卡记录（{recordCounts.workoutLogs} 条），无法恢复。
+            {recordCounts.supplementIntakes} 条）、能量汇总（{recordCounts.energyDays} 天）及力量训练打卡记录（{recordCounts.workoutLogs} 条），同时关闭能量云同步，无法恢复。
           </p>
           <p className="text-muted-foreground">
             个人食物库、补剂库配置、训练动作清单、每日目标与个人资料会完好保留。
