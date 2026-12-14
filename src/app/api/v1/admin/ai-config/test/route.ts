@@ -11,7 +11,7 @@ import {
   aiConfigErrorToResponse,
   probeAiModelConnectivity,
 } from "@/services/ai-config";
-import { requireAdminAccess } from "@/services/foods";
+import { requireAdminAccess } from "@/lib/admin-auth";
 
 export const runtime = "nodejs";
 

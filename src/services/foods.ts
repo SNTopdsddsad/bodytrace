@@ -5,8 +5,9 @@
  * 3. 带品牌或条形码的包装食物创建时自动脱敏聚合至 bodytrace_food_submission 待审池；
  * 4. 提供受管理员鉴权保护的候选池查询、审核发布入公共库与驳回拉黑能力。
  */
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { and, asc, count, desc, eq, max, sql } from "drizzle-orm";
+import type { SQL } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
@@ -20,7 +21,7 @@ import {
   type FoodReferenceRow,
   type FoodSubmissionRow,
 } from "@/db/schema";
-import { getSession, requireSession } from "@/lib/api-auth";
+export { requireAdminAccess } from "@/lib/admin-auth";
 
 const MAX_QUERY_TOKENS = 4;
 
@@ -493,67 +494,15 @@ export async function searchFoodReference(q: string, limit = 20): Promise<FoodRe
     .limit(safeLimit);
 }
 
-/* ==================== Admin 众包食物审核预留服务与鉴权 ==================== */
-
-function safeSecretEquals(expected: string, actual: string): boolean {
-  const expectedBuf = Buffer.from(expected, "utf8");
-  const actualBuf = Buffer.from(actual, "utf8");
-  if (expectedBuf.length !== actualBuf.length) return false;
-  return timingSafeEqual(expectedBuf, actualBuf);
-}
-
-/**
- * 校验预留 Admin 管理接口访问权限：
- * 1. 支持独立后台管理服务携带 `Authorization: Bearer <ADMIN_SECRET>`；
- * 2. 支持环境变量 `ADMIN_USER_IDS`（逗号分隔 userId 白名单）中的已登录管理员会话。
- */
-export async function requireAdminAccess(
-  request: Request,
-  options?: { mutating?: boolean },
-): Promise<{ ok: true; actor: string } | { ok: false; response: Response }> {
-  const adminSecret = process.env.ADMIN_SECRET?.trim();
-  const authHeader = request.headers.get("authorization")?.trim() ?? "";
-  if (adminSecret && /^bearer\s+/i.test(authHeader)) {
-    const token = authHeader.replace(/^bearer\s+/i, "").trim();
-    if (token && safeSecretEquals(adminSecret, token)) {
-      return { ok: true, actor: "admin_secret" };
-    }
-  }
-
-  const adminUserIds = new Set(
-    (process.env.ADMIN_USER_IDS ?? "")
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean),
-  );
-
-  if (adminUserIds.size > 0) {
-    const session = options?.mutating ? await requireSession(request) : await getSession();
-    if (!session) {
-      return {
-        ok: false,
-        response: Response.json({ error: "未登录或管理员令牌无效" }, { status: 401 }),
-      };
-    }
-    if (adminUserIds.has(session.user.id)) {
-      return { ok: true, actor: session.user.id };
-    }
-    return {
-      ok: false,
-      response: Response.json({ error: "无管理员访问权限" }, { status: 403 }),
-    };
-  }
-
-  return {
-    ok: false,
-    response: Response.json({ error: "需要有效的管理员认证凭据" }, { status: 401 }),
-  };
-}
+/* ==================== Admin 众包食物审核服务 ==================== */
 
 export const adminListSubmissionsQuerySchema = z.object({
-  status: z.enum(foodSubmissionStatuses).optional().default("pending"),
+  status: z.enum(["all", ...foodSubmissionStatuses]).optional().default("pending"),
   sort: z.enum(["popular", "recent"]).optional().default("popular"),
-  limit: z.coerce.number().int().min(1).max(100).optional().default(50),
+  q: z.string().trim().max(120).optional().default(""),
+  page: z.coerce.number().int().min(1).max(10_000).optional().default(1),
+  pageSize: z.coerce.number().int().min(1).max(100).optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
 });
 
 export const adminApproveSubmissionSchema = z.object({
@@ -580,20 +529,84 @@ export const adminRejectSubmissionSchema = z.object({
   reviewNote: z.string().trim().max(255).optional().nullable(),
 });
 
-export async function listFoodSubmissions(
+export type AdminFoodSubmissionsPage = {
+  submissions: FoodSubmissionRow[];
+  total: number;
+  page: number;
+  pageSize: number;
+  counts: {
+    pending: number;
+    approved: number;
+    rejected: number;
+  };
+};
+
+export async function listFoodSubmissionsPage(
   query: z.infer<typeof adminListSubmissionsQuerySchema>,
-): Promise<FoodSubmissionRow[]> {
+): Promise<AdminFoodSubmissionsPage> {
+  const effectivePageSize = query.pageSize ?? query.limit ?? 50;
+  const offset = (query.page - 1) * effectivePageSize;
   const orderClauses =
     query.sort === "popular"
       ? [desc(foodSubmission.submitCount), desc(foodSubmission.updatedAt)]
       : [desc(foodSubmission.updatedAt), desc(foodSubmission.submitCount)];
 
-  return db
-    .select()
-    .from(foodSubmission)
-    .where(eq(foodSubmission.status, query.status))
-    .orderBy(...orderClauses)
-    .limit(query.limit);
+  const conditions: SQL[] = [];
+  if (query.status !== "all") {
+    conditions.push(eq(foodSubmission.status, query.status));
+  }
+  if (query.q) {
+    const pattern = `%${escapeLikePattern(query.q.toLowerCase())}%`;
+    conditions.push(
+      sql`(
+        LOWER(${foodSubmission.name}) LIKE ${pattern} ESCAPE ${"\\"}
+        OR LOWER(COALESCE(${foodSubmission.brand}, '')) LIKE ${pattern} ESCAPE ${"\\"}
+        OR LOWER(COALESCE(${foodSubmission.barcode}, '')) LIKE ${pattern} ESCAPE ${"\\"}
+        OR LOWER(${foodSubmission.dedupeKey}) LIKE ${pattern} ESCAPE ${"\\"}
+      )`,
+    );
+  }
+  const whereExpr = conditions.length > 0 ? and(...conditions) : undefined;
+
+  const [countRows, statusRows, submissions] = await Promise.all([
+    db.select({ total: count() }).from(foodSubmission).where(whereExpr),
+    db
+      .select({
+        status: foodSubmission.status,
+        total: count(),
+      })
+      .from(foodSubmission)
+      .groupBy(foodSubmission.status),
+    db
+      .select()
+      .from(foodSubmission)
+      .where(whereExpr)
+      .orderBy(...orderClauses)
+      .limit(effectivePageSize)
+      .offset(offset),
+  ]);
+
+  const counts = { pending: 0, approved: 0, rejected: 0 };
+  for (const row of statusRows) {
+    if (row.status === "pending") counts.pending = Number(row.total);
+    else if (row.status === "approved") counts.approved = Number(row.total);
+    else if (row.status === "rejected") counts.rejected = Number(row.total);
+  }
+
+  return {
+    submissions,
+    total: Number(countRows[0]?.total ?? 0),
+    page: query.page,
+    pageSize: effectivePageSize,
+    counts,
+  };
+}
+
+export async function listFoodSubmissions(
+  query: z.infer<typeof adminListSubmissionsQuerySchema>,
+): Promise<FoodSubmissionRow[]> {
+  const result = await listFoodSubmissionsPage(query);
+  return result.submissions;
 }
 
 /** 管理员审核通过：微调后发布入公共 bodytrace_food_reference（source = 'community'）。 */

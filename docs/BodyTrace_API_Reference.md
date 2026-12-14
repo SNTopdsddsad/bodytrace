@@ -21,7 +21,7 @@
 - [数据管理与账号注销（records / account）](#数据管理与账号注销records--account)
 - [合规与协议（legal）](#合规与协议legal)
 - [饭搭子与推送设备（buddy / devices）](#饭搭子与推送设备buddy--devices)
-- [预留后台管理接口（admin）](#预留后台管理接口admin)
+- [后台管理接口（admin）](#后台管理接口admin)
 
 ## 通用约定
 
@@ -1211,27 +1211,137 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 升级时先应用 `0020_buddy_meal_time` 再启用后端。小组件必须采用新版邀请请求体。
 
-## 预留后台管理接口（admin）
+## 后台管理接口（admin）
 
-供后台管理系统审阅众包包装食品候选池（`bodytrace_food_submission`）、一键发布至公共参考库（`bodytrace_food_reference`），以及动态热配置云端托管 AI 模型网关与配额（`bodytrace_ai_runtime_config`）。
+供后台管理系统（如独立前端 `bodytrace-admin`）执行身份校验、运营总览、用户查询、BodyTrace Pro 人工授权与兑换码管理、订阅审计流水、众包包装食品审核、公共食物参考库维护，以及云端托管 AI 模型网关与配额热配置。
 
 **管理员鉴权（二选一）**：
-1. 独立管理端携带 `Authorization: Bearer <ADMIN_SECRET>`（常量时间比对服务端环境变量 `ADMIN_SECRET`）；
+1. 服务间或内部工具携带 `Authorization: Bearer <ADMIN_SECRET>`（常量时间比对服务端环境变量 `ADMIN_SECRET`；切勿打包进浏览器前端）；
 2. 已登录管理员会话（`session.user.id` 位于环境变量 `ADMIN_USER_IDS` 逗号分隔白名单内，写操作沿用同源 `Origin` 校验）。
 
-未提供有效凭据返回 `401`，已登录但不在管理员白名单内返回 `403`。
+未提供有效凭据返回 `401`，已登录但不在管理员白名单内返回 `403`。全部管理接口响应均携带 `Cache-Control: no-store`。
 
-### GET /api/v1/admin/food-submissions
+**隐私边界**：后台允许查看用户账号资料（含完整手机号、邮箱、注销冷静期状态）、Pro 权益、当日 AI 剩余配额与聚合活跃计数；**严禁暴露单用户的饮食明细、餐照、身体指标、补剂、力量训练与 Apple HealthKit 能量数据**。
 
-查询众包包装食品候选列表。查询参数：
+### GET /api/v1/admin/me
+
+探测当前会话或令牌是否具有管理员访问权限，供后台路由守卫与侧边栏头像展示使用。成功返回 `200`：
+
+```json
+{
+  "admin": {
+    "actor": "user_id_or_admin_secret",
+    "authMode": "session",
+    "user": {
+      "id": "user_id",
+      "name": "管理员",
+      "email": "admin@example.com",
+      "phoneNumber": "+8613800138000"
+    }
+  }
+}
+```
+
+### GET /api/v1/admin/overview
+
+查询首页 Dashboard KPI 与近 N 天按业务日（`APP_TIMEZONE`，默认 `Asia/Shanghai`）聚合趋势。查询参数：`days`（`7–90` 整数，默认 `30`）。
+
+成功返回 `200 { overview }`：
+- `overview.kpis`：`totalUsers`（未归档总数）、`pendingDeletionUsers`、`archivedUsers`、`newUsers7d`、`newUsers30d`、`activeProUsers`、`pendingFoodSubmissions`、`activePromoCodes`、`foodReferences: { total, cfcd, curated, community }`、`aiEnabled`。
+- `overview.dailySeries`：连续 `days` 天的 `[{ date, newUsers, activeMealUsers }]`（缺失日期补零）。
+
+### GET /api/v1/admin/users
+
+分页检索用户列表（含完整手机号与实时 Pro 权益视图）。查询参数：
 
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
-| `status` | 否 | `pending`（默认）/ `approved` / `rejected` |
-| `sort` | 否 | `popular`（默认，按 `submitCount DESC, updatedAt DESC` 优先展示高热度爆款食品）/ `recent`（按 `updatedAt DESC`） |
-| `limit` | 否 | `1–100` 的整数，默认 `50` |
+| `q` | 否 | 按 `id` / `name` / `email` / `phoneNumber` 模糊搜索 |
+| `accountStatus` | 否 | `all`（默认）/ `active` / `pending_deletion` / `archived` |
+| `tier` | 否 | `all`（默认）/ `free`（未开通过 Pro）/ `pro`（当前有效 Pro）/ `expired`（已过期或已撤销） |
+| `page` | 否 | 正整数，默认 `1` |
+| `pageSize` | 否 | `1–100` 整数，默认 `20` |
 
-成功返回 `200 { submissions }`（每项含 `id`, `dedupeKey`, `name`, `brand`, `barcode`, `calories`, `protein`, `carbs`, `fat`, `sodiumMg`, `dietaryFiber`, `sugar`, `servingGrams`, `servingUnit`, `ingredients`, `captureSource`, `submitCount`, `status`, `publishedFoodCode`, `reviewedAt`, `reviewNote`, `createdAt`, `updatedAt`）。
+成功返回 `200 { items, total, page, pageSize }`。每项包含 `id`, `name`, `email`, `emailVerified`, `phoneNumber`, `phoneNumberVerified`, `accountStatus`, `deletionRequestedAt`, `deletionEffectiveAt`, `deletedAt`, `deletionRestoredAt`, `createdAt`, `updatedAt`, `entitlement`。
+
+### GET /api/v1/admin/users/:id
+
+查询单用户运营档案（不含个人健康明细）。成功返回 `200 { user, entitlement, aiQuotas, aiConsent, activeSessionCount, deviceCount, recentSubscriptionEvents }`；不存在返回 `404`。
+
+### POST /api/v1/admin/users/:id/entitlement
+
+行锁事务内人工发放、顺延或撤销用户 Pro 会员，同步写入 `bodytrace_subscription_event` 审计账本（`source = "admin_grant"`）。已归档封存账号返回 `409`。
+
+* **发放 / 顺延**：
+  ```json
+  {
+    "action": "grant",
+    "plan": "pro_monthly",
+    "durationDays": 30,
+    "extendFromCurrent": true,
+    "reason": "内测体验补偿"
+  }
+  ```
+  - `plan`：`pro_monthly` / `pro_yearly` / `pro_lifetime`。非终身档位必须在 `durationDays`（`1–3650`）与 `expiresAt`（晚于当前时间的 ISO datetime）中二选一。
+  - `extendFromCurrent`：默认 `true`；使用 `durationDays` 且当前为未过期周期 Pro 时在原到期时间上顺延。
+* **撤销**：
+  ```json
+  {
+    "action": "revoke",
+    "reason": "误操作回退"
+  }
+  ```
+
+成功返回 `200 { entitlement, quotas, event }`。
+
+### GET /api/v1/admin/promo-codes
+
+分页查询兑换码列表。查询参数：`q`（兑换码模糊搜索）、`status`（`all` / `active` / `depleted` / `expired`）、`grantPlan`（`all` / `pro_monthly` / `pro_yearly` / `pro_lifetime`）、`page`（默认 `1`）、`pageSize`（`1–100`，默认 `20`）。
+
+成功返回 `200 { items, total, page, pageSize }`，每项附带派生字段 `remainingRedemptions` 与 `state`。
+
+### POST /api/v1/admin/promo-codes
+
+单张自定义或批量随机生成兑换码（事务内去重，随机码排除 `0/O/1/I/L` 易混淆字符）。请求体：
+
+```json
+{
+  "prefix": "BT26",
+  "count": 10,
+  "grantPlan": "pro_monthly",
+  "durationDays": 30,
+  "maxRedemptions": 1,
+  "expiresAt": "2027-01-31T15:59:59.000Z"
+}
+```
+
+- 自定义单码可传 `code`（`4–64` 位，自动转大写，不允许同时传 `prefix` 或 `count > 1`，已存在返回 `409`）。
+- `grantPlan === "pro_lifetime"` 时忽略 `durationDays` 并落库 `null`；非终身档位必填正整数 `durationDays`（`1–3650`）。
+- 成功返回 `201 { promoCodes }`。
+
+### PATCH /api/v1/admin/promo-codes/:code
+
+修改兑换码核销上限（不得低于已核销次数 `redeemedCount`）、到期时间，或传 `{ "revoke": true }` 立即作废停用。成功返回 `200 { promoCode }`；不存在返回 `404`。
+
+### GET /api/v1/admin/subscription-events
+
+分页查询全局订阅、兑换码核销、Apple Webhook 与人工授权审计流水。查询参数：`userId`、`source`（`all` / `app_store` / `wechat` / `alipay` / `promo_code` / `admin_grant`）、`eventType`、`q`（匹配事件编号、事件类型、用户 ID/昵称/手机号/邮箱）、`page`、`pageSize`。
+
+成功返回 `200 { items, total, page, pageSize }`，每项附带关联用户快照 `user`（账号删除时为 `null`）。
+
+### GET /api/v1/admin/food-submissions
+
+分页查询众包包装食品候选列表并返回各状态角标计数。查询参数：
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `status` | 否 | `pending`（默认）/ `approved` / `rejected` / `all` |
+| `sort` | 否 | `popular`（默认，按 `submitCount DESC, updatedAt DESC` 优先展示高热度爆款食品）/ `recent`（按 `updatedAt DESC`） |
+| `q` | 否 | 按食物名、品牌、条码或 `dedupeKey` 模糊搜索 |
+| `page` | 否 | 正整数，默认 `1` |
+| `pageSize` / `limit` | 否 | `1–100` 的整数，默认 `50`（`pageSize` 优先，保留 `limit` 兼容旧调用） |
+
+成功返回 `200 { submissions, total, page, pageSize, counts: { pending, approved, rejected } }`（每项含 `id`, `dedupeKey`, `name`, `brand`, `barcode`, `calories`, `protein`, `carbs`, `fat`, `sodiumMg`, `dietaryFiber`, `sugar`, `servingGrams`, `servingUnit`, `ingredients`, `captureSource`, `submitCount`, `status`, `publishedFoodCode`, `reviewedAt`, `reviewNote`, `createdAt`, `updatedAt`）。
 
 ### POST /api/v1/admin/food-submissions/:id/approve
 
@@ -1255,6 +1365,22 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 ### POST /api/v1/admin/food-submissions/:id/reject
 
 驳回脏数据并保留其 `dedupeKey` 为 `rejected` 状态，阻止后续同款重复投递再次进入待审队列。请求体 `{ "reviewNote"?: "营养数值异常" }`（可选）。成功返回 `200 { submission }`；不存在返回 `404`。
+
+### GET /api/v1/admin/food-references
+
+分页检索公共食物参考库（`bodytrace_food_reference`）。查询参数：`q`（多词匹配名称/别名/编号/条码/分类）、`source`（`all` / `cfcd` / `curated` / `community`）、`category`、`sort`（`recent` / `boost` / `name`）、`page`（默认 `1`）、`pageSize`（`1–100`，默认 `20`）。
+
+成功返回 `200 { items, total, page, pageSize, counts: { cfcd, curated, community } }`。
+
+### POST /api/v1/admin/food-references
+
+运营直接新增公共参考库食物（默认 `source = "curated"`，省略 `foodCode` 时自动生成 `CUR_<12位十六进制>`；编号冲突返回 `409`）。成功返回 `201 { referenceFood }`。
+
+### GET / PATCH / DELETE /api/v1/admin/food-references/:id
+
+- `GET`：读取单条公共参考库详情，返回 `200 { referenceFood }`（非法 ID 返回 `400`，不存在返回 `404`）。
+- `PATCH`：局部纠错名称、别名、营养值、每份克数、条码、来源或 `searchBoost` 搜索权重（`foodCode` 冲突返回 `409`），返回 `200 { referenceFood }`。
+- `DELETE`：删除参考库条目，返回 `200 { ok: true, deletedId, foodCode }`。为防误删，官方 `cfcd` 条目默认拒绝删除（返回 `400 CFCD_DELETE_REQUIRES_FORCE`），确需删除须显式传 `?force=1`。历史饮食记录已存快照不受影响。
 
 ### GET /api/v1/admin/ai-config
 

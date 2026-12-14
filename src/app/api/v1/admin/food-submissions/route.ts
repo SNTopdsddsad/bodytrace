@@ -1,13 +1,15 @@
 /**
- * GET /api/v1/admin/food-submissions?status=pending&sort=popular&limit=50
- * 预留后台管理接口：按提交热度或时间查看待审核的众包包装食品候选池。
+ * GET /api/v1/admin/food-submissions?status=pending&sort=popular&q=&page=1&pageSize=50
+ * 后台管理接口：按提交热度或时间分页检索待审核众包包装食品候选池，同时返回各状态计数。
  */
+import { adminJsonResponse, requireAdminAccess } from "@/lib/admin-auth";
 import { invalidBody } from "@/lib/api-auth";
 import {
   adminListSubmissionsQuerySchema,
-  listFoodSubmissions,
-  requireAdminAccess,
+  listFoodSubmissionsPage,
 } from "@/services/foods";
+
+export const runtime = "nodejs";
 
 export async function GET(request: Request) {
   const auth = await requireAdminAccess(request);
@@ -17,10 +19,13 @@ export async function GET(request: Request) {
   const parsed = adminListSubmissionsQuerySchema.safeParse({
     status: params.get("status") ?? undefined,
     sort: params.get("sort") ?? undefined,
+    q: params.get("q") ?? undefined,
+    page: params.get("page") ?? undefined,
+    pageSize: params.get("pageSize") ?? undefined,
     limit: params.get("limit") ?? undefined,
   });
   if (!parsed.success) return invalidBody(parsed.error);
 
-  const submissions = await listFoodSubmissions(parsed.data);
-  return Response.json({ submissions });
+  const result = await listFoodSubmissionsPage(parsed.data);
+  return adminJsonResponse(result);
 }

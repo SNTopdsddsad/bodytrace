@@ -11,6 +11,7 @@
     "start": "next start",
     "lint": "eslint",
     "test:energy": "node --test scripts/energy.test.mjs",
+    "test:admin": "node --test scripts/admin-api.test.mjs",
     "test:date": "node --test scripts/date.test.mjs",
     "test:ai": "node --test scripts/deepseek-client.test.mjs",
     "test:openapi": "node --test scripts/openapi.test.mjs",
