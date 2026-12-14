@@ -1,10 +1,12 @@
 # BodyTrace 后台管理系统产品文档（一期）
 
-> 版本：v1.0（一期已开发功能基线）  
-> 适用范围：BodyTrace 运营、客服与研发团队  
-> 关联代码库：
-> - 后端与核心业务服务：`bodytrace`（`/api/v1/admin/*` 与 Better Auth）
-> - 独立后台前端：`bodytrace-admin`（基于 `satnaing/shadcn-admin` 定制，独立部署）
+> 版本：v1.1（同仓内嵌 Next.js `/admin` 已交付基线）
+>
+> 适用范围：BodyTrace 运营、客服与研发团队
+>
+> 关联代码路径（同仓 `bodytrace` 单体工程）：
+> - 内嵌后台页面与交互组件：`src/app/admin/*`（Server Components）与 `src/components/admin/*`（Client / Server UI）
+> - 后台业务接口与核心服务：`src/app/api/v1/admin/*`、`src/lib/admin-auth.ts`、`src/services/{admin,admin-food-references,ai-config,foods}.ts`
 
 ---
 
@@ -23,25 +25,28 @@
 
 ## 2. 总体架构与安全红线
 
-### 2.1 双仓库前后端分离 + 同域部署架构
+### 2.1 同仓内嵌 Next.js App Router 架构（路由与包体积物理隔离）
 
-后台采用**代码仓库分离、线上同域挂载**方案，既保留独立前端模板的开箱即用与部署隔离，又不破坏主站现有的 Cookie 与 CSRF 安全策略。
+后台直接内嵌在 `bodytrace` Next.js 16 App Router 工程的 `/admin` 路由段下（独立于 C 端业务路由组 `src/app/(app)/` 与认证路由组 `src/app/(auth)/`），无需维护独立前端仓库或配置额外 Nginx 子路径静态分流，同时由 Next.js 按路由段自动完成 JS 代码分割（普通用户零后台代码体积负担）。
 
 ```mermaid
-flowchart LR
-  AdminUser["管理员浏览器"] --> Nginx["同域 Nginx / 本地 Vite Proxy"]
-  Nginx -->|"/admin/*"| SPA["bodytrace-admin 静态产物 (Vite + React 19 + shadcn/ui)"]
-  Nginx -->|"/api/auth/* 与 /api/v1/admin/*"| API["bodytrace 后端 (Next.js 16 + Better Auth + Drizzle)"]
-  API --> MySQL["MySQL 8.4 业务库"]
-  API --> AIUpstream["上游视觉 / 文本大模型网关 (仅连通探测)"]
+flowchart TD
+  AdminUser["管理员浏览器"] -->|"/login?redirect=/admin"| AuthPage["主站登录页 (手机号验证码 / 邮箱密码 + 站内安全回跳)"]
+  AdminUser -->|"/admin/*"| AdminPages["src/app/admin/* (Layout + 各 Page 双层 requireAdminPageSession 守卫)"]
+  AdminPages -->|"未配置白名单 / 未登录 / 非白名单"| Stealth404["服务端直接 notFound() 返回 HTTP 404"]
+  AdminPages -->|"Server Components 首屏与筛选直读"| Services["src/services/{admin,admin-food-references,ai-config,foods}.ts"]
+  AdminUser -->|"客户端抽屉/弹窗写操作 (同源 Cookie + Origin 校验)"| AdminAPI["src/app/api/v1/admin/* (requireAdminAccess + no-store)"]
+  AdminAPI --> Services
+  Services --> MySQL["MySQL 8.4 业务库"]
+  Services --> AIUpstream["上游视觉 / 文本大模型网关 (仅连通探测)"]
 ```
 
 ### 2.2 四条产品与合规红线
 
-1. **个人健康隐私物理隔离**：后台允许查看用户账号基础信息（含完整手机号、邮箱、注销状态）以支撑客服与运营；**严禁向后台暴露单用户的饮食明细、餐照原图、体重/体脂/血压、补剂、力量训练及 Apple HealthKit 能量明细**。首页趋势仅统计匿名去重聚合人数。
-2. **零前端静态密钥**：`ADMIN_SECRET` 仅限受控服务端脚本或内部系统间调用，绝不写入浏览器端代码或前端环境变量；浏览器端后台统一走 Better Auth 登录态 + 服务端 `ADMIN_USER_IDS` 白名单。
+1. **个人健康隐私物理隔离**：后台允许查看用户账号基础信息（含完整手机号、邮箱、注销状态）以支撑客服与运营；**严禁向后台暴露单用户的饮食明细、餐照原图、体重/体脂/血压、补剂、力量训练及 Apple HealthKit 能量明细**。首页趋势仅统计匿名去重聚合人数；`scripts/admin-api.test.mjs` 对 `src/app/admin/**`、`src/components/admin/**`、`src/app/api/v1/admin/**` 及后台服务执行静态导入扫描，禁止引入上述个人健康或文件存储模块。
+2. **零前端静态密钥与 C 端零入口**：`ADMIN_SECRET` 仅限受控服务端脚本或内部系统间调用，绝不写入浏览器端代码或 `NEXT_PUBLIC_*` 变量；浏览器端后台统一走 Better Auth 登录态 + 服务端 `ADMIN_USER_IDS` 白名单。C 端导航与页面对普通用户完全不展示任何后台字样或入口。
 3. **写操作事务与审计闭环**：人工 Pro 授权/撤销、兑换码批量生成、众包审核入库与驳回均在数据库行锁事务内完成；涉及权益变动一律写入 `bodytrace_subscription_event` 幂等审计账本，记录操作人、变更前后快照与操作原因。
-4. **响应禁缓存与密钥零明文**：全部 `/api/v1/admin/*` 接口统一返回 `Cache-Control: no-store`；云端 AI API Key 以 `AES-256-GCM` 密文持久化，管理端任何接口与日志绝不回显明文密钥或密文内容。
+4. **响应禁缓存与密钥零明文**：`next.config.ts` 为 `/admin`、`/admin/:path*` 与 `/api/v1/admin/:path*` 统一配置 `Cache-Control: private, no-store`，全部 `/api/v1/admin/*` 接口亦返回 `Cache-Control: no-store`；云端 AI API Key 以 `AES-256-GCM` 密文持久化，管理端任何接口与日志绝不回显明文密钥或密文内容。
 
 ---
 
@@ -51,33 +56,32 @@ flowchart LR
 
 | 鉴权模式 | 配置方式 | 适用场景 | 权限说明 |
 | --- | --- | --- | --- |
-| **管理员会话白名单（主力）** | 服务端环境变量 `ADMIN_USER_IDS`（逗号分隔 `bodytrace_user.id`） | 管理员通过浏览器访问 `bodytrace-admin` | 复用主站 Better Auth 会话 Cookie；所有写接口强制执行同源 `Origin` 与 `Sec-Fetch-Site` CSRF 校验 |
-| **服务间令牌** | 服务端环境变量 `ADMIN_SECRET`（`Authorization: Bearer <token>`） | 内部脚本、受控自动化工具 | 常量时间比对；不面向浏览器端 |
+| **管理员会话白名单（主力）** | 服务端环境变量 `ADMIN_USER_IDS`（逗号分隔 `bodytrace_user.id`） | 管理员通过浏览器访问 `/admin` | 复用主站 Better Auth 会话 Cookie；所有写接口强制执行同源 `Origin` 与 `Sec-Fetch-Site` CSRF 校验 |
+| **服务间令牌** | 服务端环境变量 `ADMIN_SECRET`（`Authorization: Bearer <token>`） | 内部脚本、受控自动化工具访问 `/api/v1/admin/*` | 常量时间比对；不面向浏览器端，亦不开放 `/admin` 页面渲染 |
 
-### 3.2 登录与路由守卫规则
+### 3.2 全隐蔽 `404` 路由守卫与管理员登录流程
 
-* **登录入口**：`/admin/sign-in`，支持**邮箱 + 密码**与**中国大陆手机号 + 短信验证码**两种方式（复用主站 Better Auth 认证与短信频控）。
-* **准入探测**：进入后台任一受保护页面时，前端先请求 `GET /api/v1/admin/me`：
-  * `401 未登录`：自动跳转至 `/admin/sign-in`；
-  * `403 无权限`：已登录但不在 `ADMIN_USER_IDS` 白名单内，展示中文「无管理员访问权限（403）」提示页，并提供「重新核验」和「切换账号（退出并重新登录）」按钮；
-  * `200 通过`：放行渲染侧边栏与业务页，左下角与右上角展示当前管理员信息与退出入口。
+* **全隐蔽模式（防路径扫描探测）**：`/admin/layout.tsx` 与每个 `/admin/*/page.tsx`（含 `/admin/sign-in`）均在服务端首行调用 `requireAdminPageSession()`（内部先执行 `await connection()` 禁用构建期静态预渲染）：
+  * 当服务端未配置 `ADMIN_USER_IDS`、当前请求**未登录**、或已登录账号**不在 `ADMIN_USER_IDS` 白名单内**时，服务端一律直接调用 `notFound()` 返回标准 HTTP `404`（不发生 `307` 登录重定向，不暴露 `/admin` 路由存在性）。
+  * 当数据库尚未执行最新迁移（MySQL `1146` / `1054`）时，已通过白名单校验的管理员会看到结构化的「数据库待迁移提示卡」（提示执行 `npm run db:migrate`），不会因裸 `500` 白屏。
+* **管理员登录入口**：管理员先通过主站 `/login`（或收藏书签 `/login?redirect=/admin`）完成**手机号 + 短信验证码**或**原邮箱 + 密码**登录，登录页通过 `sanitizeInternalRedirect()` 严格过滤站内单斜杠相对路径（拦截 `//`、外部协议与 `/login` 自循环），认证成功后自动跳入 `/admin`。
 
 ---
 
 ## 4. 信息架构与页面地图
 
-| 导航分组 | 页面名称 | 前端路由（`base: /admin/`） | 对应后端接口 |
+| 导航分组 | 页面名称 | App Router 路由 | 服务端首屏直读 / 客户端交互调用 API |
 | --- | --- | --- | --- |
-| 认证 | 管理员登录 | `/admin/sign-in` | `/api/auth/*`、`GET /api/v1/admin/me` |
-| 运营总览 | 数据总览 | `/admin/` | `GET /api/v1/admin/overview` |
-| 运营总览 | 用户与会员 | `/admin/users` | `GET /api/v1/admin/users`、`GET /api/v1/admin/users/:id`、`POST /api/v1/admin/users/:id/entitlement` |
-| 商业化与审计 | Pro 兑换码 | `/admin/promo-codes` | `GET / POST /api/v1/admin/promo-codes`、`PATCH /api/v1/admin/promo-codes/:code` |
-| 商业化与审计 | 订阅与授权流水 | `/admin/subscription-events` | `GET /api/v1/admin/subscription-events` |
-| 食物库与 AI | 众包食物审核 | `/admin/food-submissions` | `GET /api/v1/admin/food-submissions`、`POST .../:id/approve`、`POST .../:id/reject` |
-| 食物库与 AI | 公共食物参考库 | `/admin/food-references` | `GET / POST /api/v1/admin/food-references`、`GET / PATCH / DELETE /api/v1/admin/food-references/:id` |
-| 食物库与 AI | 云端 AI 配置 | `/admin/ai-config` | `GET / PUT /api/v1/admin/ai-config`、`POST /api/v1/admin/ai-config/test` |
+| 兼容入口 | 管理员入口重定向 | `/admin/sign-in` | 仅白名单管理员重定向 `/admin`，其余一律 `404` |
+| 运营总览 | 数据总览 | `/admin` | 服务端 `getAdminOverview` / URL `?days=7\|30\|90` |
+| 运营总览 | 用户与会员 | `/admin/users` | 服务端 `listAdminUsers` / `GET /api/v1/admin/users/:id`、`POST .../:id/entitlement` |
+| 商业化与审计 | Pro 兑换码 | `/admin/promo-codes` | 服务端 `listAdminPromoCodes` / `POST /api/v1/admin/promo-codes`、`PATCH .../promo-codes/:code` |
+| 商业化与审计 | 订阅与授权流水 | `/admin/subscription-events` | 服务端 `listAdminSubscriptionEvents` / 本地 JSON 审计快照查看弹窗 |
+| 食物库与 AI | 众包食物审核 | `/admin/food-submissions` | 服务端 `listFoodSubmissionsPage` / `POST .../:id/approve`、`POST .../:id/reject` |
+| 食物库与 AI | 公共食物参考库 | `/admin/food-references` | 服务端 `listAdminFoodReferences` / `POST /api/v1/admin/food-references`、`PATCH / DELETE .../:id` |
+| 食物库与 AI | 云端 AI 配置 | `/admin/ai-config` | 服务端 `getAdminAiConfig({ strictMigrationCheck: true })` / `PUT /api/v1/admin/ai-config`、`POST .../ai-config/test` |
 
-全局能力：支持深色/浅色/跟随系统主题切换、侧边栏折叠、以及 `⌘K` 全局快捷页面搜索。
+全局能力：桌面端可折叠侧边栏与移动端抽屉导航（窗口拉宽自动释放焦点锁）、待审核众包食物实时徽章计数、深色/浅色主题切换、`⌘K` / `Ctrl+K` 全局快捷命令面板（支持中文输入法合成防误触与键盘上下键导航）、当前管理员身份展示、退出登录与「返回主站」快捷入口。
 
 ---
 
@@ -133,8 +137,8 @@ flowchart LR
 * **审核队列与角标**：顶部 Tab 实时显示「待审核」「已发布」「已驳回」「全部」及各状态计数；支持按「热度优先（聚合提交次数降序）」或「最近更新」排序，以及按食物名/品牌/条码搜索。
 * **审核并发布入库（弹窗）**：
   * 展示聚合提交次数、原始配料表与采集来源（拍营养表 / 配料表估算 / 手动录入）。
-  * 运营可微调规范名称、品牌、检索别名（逗号分隔）、分类、每 100g 热量/蛋白/碳水/脂肪、单份克数与自然量词、商品条码、搜索排序加权（`-100` 至 `200`）和审核备注。
-  * 提交后事务内原子发布/更新至 `bodytrace_food_reference`（`source = community`），并回填 `publishedFoodCode`。
+  * 运营可微调规范名称、品牌、检索别名（逗号分隔）、分类、每 100g 热量/蛋白/碳水/脂肪、单份克数与自然量词（填写量词时强制校验配对克数）、商品条码、搜索排序加权（`-100` 至 `200`）和审核备注。
+  * **冲突保护与更新回填**：提交后事务内原子发布/更新至 `bodytrace_food_reference`（`source = community`），并回填 `publishedFoodCode`；若目标 `foodCode` 已被其他 `cfcd`/`curated`/`community` 条目占用则返回 `409 FOOD_CODE_EXISTS`，绝不静默覆盖既有官方或精选数据；对已发布记录点击「更新发布」时自动同步参考库当前真实字段回填，避免冲掉既有精修别名与加权。
 * **驳回脏数据（弹窗）**：填写驳回原因后标记 `rejected` 并**保留去重键 `dedupeKey`**，防止同款异常包装食品反复刷入待审队列。
 
 ### 5.6 公共食物参考库维护（`/admin/food-references`）
@@ -154,7 +158,7 @@ flowchart LR
 * **视觉模型 & 文本模型分区配置**：
   * 分别支持覆盖 Base URL（后端强制执行防 SSRF 校验：仅允许 `https://` 公网域名，拦截内网 IP、环回、云元数据地址与路径穿越）、Free/Pro 分档模型名、视觉思考链开关与文本联网搜索开关。
   * API Key 留空保存即保持库内原密文不变；填入新明文经 `AES-256-GCM` 加密落库；支持一键标记「清空库内密钥并回退 `.env`」；若主密钥轮换导致解密异常，顶部自动展示告警条并安全降级。
-* **一键连通性探测**：支持分别对视觉或文本通道发送极轻量探测请求（未填新密钥时自动复用当前生效密钥，方便直接测试新模型名），页面即时反馈耗时（ms）、请求端点或脱敏后的中文错误原因。
+* **一键双档位连通性探测**：视觉与文本通道均支持独立点击 **「探测免费」** 或 **「探测 Pro」** 发送极轻量探测请求；未填新密钥时自动复用当前生效密钥，清空表单覆盖项或勾选清空数据库密钥时按落库后的 `.env`/默认回退值实时模拟验证（“所测即所存”），页面即时反馈档位、模型名、耗时（ms）、请求端点或脱敏后的中文错误原因。
 * **每日分层配额与防刷热更新**：支持动态覆盖 Free/Pro 每日识图次数、每日文本次数与单人每分钟突发上限，实时反映在客户端剩余额度展示与扣费行锁桶中。
 
 ---
@@ -183,26 +187,23 @@ flowchart LR
 
 ---
 
-## 7. 当前已定位的待办与上线前置项
+## 7. 上线启用前置检查清单
 
-在联调准备阶段已排查出以下 3 个实际问题，建议按优先级逐项处理后再正式启用：
+原独立仓库方案下的跨仓回跳竞态与 Nginx 子路径部署复杂度已通过同仓内嵌 `/admin` 架构彻底消除。正式在生产或联调环境启用后台前，请核对以下 3 项：
 
-1. **【阻塞 · 上线前置】目标数据库尚有 2 份迁移未应用**
-   * 当前云库 `body` 已执行到 `0021_daily_energy.sql`，尚未应用：
-     * `drizzle/mysql/0022_food_ai_pro_entitlement.sql`（新增众包食物审核池、Pro 会员权益、订阅审计、兑换码、AI 知情同意表及参考库扩展列）
-     * `drizzle/mysql/0023_ai_runtime_config.sql`（新增云端 AI 动态配置表）
-   * **影响**：在迁移应用前，登录认证正常，但进入总览、用户 Pro 状态、兑换码、审核、参考库与 AI 配置接口均会因缺表报错。
-   * **建议动作**：备份目标库并核对无误后，执行 `npm run db:migrate`。
+1. **应用最新数据库迁移（必做）**
+   * 后台依赖 `drizzle/mysql/0022_food_ai_pro_entitlement.sql`（众包食物审核池、Pro 会员权益、订阅审计、兑换码、AI 知情同意表及参考库扩展列）与 `drizzle/mysql/0023_ai_runtime_config.sql`（云端 AI 动态配置表）。
+   * 备份并确认目标库无误后，执行 `npm run db:migrate`（未迁移前访问 `/admin` 各模块会自动展示迁移提示卡，写接口返回 `503 SCHEMA_NOT_MIGRATED`）。
 
-2. **【体验缺陷 · 待修】管理后台登录回跳路径边界问题**
-   * `bodytrace-admin` 在 `base: '/admin/'` 子路径下存在两处跳转细节问题：
-     * `src/main.tsx` 全局 401 捕获使用了含 `/admin` 前缀的 `router.history.location.pathname` 作为 `redirect`，登录后可能与 `basepath` 重复拼接；
-     * `authenticated-layout.tsx` 跳转到 `/sign-in` 时 `useEffect` 依赖 `location.pathname` 会触发二次改写为 `?redirect=%2Fsign-in`；
-     * `user-auth-form.tsx` 未对 `redirectTo` 做合法路由白名单过滤，且默认登录 Tab 目前为「邮箱密码」而非「手机验证码」。
-   * **建议动作**：收口回跳参数白名单并剥离 `/admin` 前缀、去除 `useEffect` 竞态依赖、增加 `/admin/login` 与 `/admin/sign` 自动重定向到 `/admin/sign-in`，并将默认 Tab 设为「手机验证码」。
+2. **配置服务端管理员白名单 `ADMIN_USER_IDS`（必做）**
+   * 在服务端 `.env`（切勿添加 `NEXT_PUBLIC_` 前缀）中配置管理员对应的 `bodytrace_user.id`（多个 ID 以英文逗号分隔）：
+     ```dotenv
+     ADMIN_USER_IDS=<管理员的 bodytrace_user.id>
+     ```
+   * 未配置 `ADMIN_USER_IDS` 时，所有 `/admin/*` 页面默认保持 `404` 隐蔽关闭状态。
 
-3. **【环境一致 · 提醒】Node.js 主版本对齐**
-   * 主项目固定要求 Node 24 LTS（`>=24.22.1 <25`）；当前开发机全局为 Node 26，会导致 Next.js 16 默认 Turbopack 构建异常（暂用 `--webpack` 编译通过）。服务器构建与生产部署需统一使用 Node 24 LTS。
+3. **Node.js 24 LTS 运行时对齐**
+   * 本地开发、构建机与生产服务器统一使用 `.nvmrc` / `package.json` 约定的 Node.js 24 LTS（`>=24.22.1 <25`）；服务器切换 Node 版本后需 `pm2 delete` 再 `pm2 start`。
 
 ---
 

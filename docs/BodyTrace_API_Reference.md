@@ -1213,7 +1213,7 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 ## 后台管理接口（admin）
 
-供后台管理系统（如独立前端 `bodytrace-admin`）执行身份校验、运营总览、用户查询、BodyTrace Pro 人工授权与兑换码管理、订阅审计流水、众包包装食品审核、公共食物参考库维护，以及云端托管 AI 模型网关与配额热配置。
+供同仓内嵌管理后台（`/admin`，未配置白名单、未登录或非白名单访问页面均隐蔽返回 `404`）及受控内部工具执行身份校验、运营总览、用户查询、BodyTrace Pro 人工授权与兑换码管理、订阅审计流水、众包包装食品审核、公共食物参考库维护，以及云端托管 AI 模型网关与配额热配置。
 
 **管理员鉴权（二选一）**：
 1. 服务间或内部工具携带 `Authorization: Bearer <ADMIN_SECRET>`（常量时间比对服务端环境变量 `ADMIN_SECRET`；切勿打包进浏览器前端）；
@@ -1360,7 +1360,7 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 }
 ```
 
-成功返回 `200 { submission, referenceFood }`；候选记录不存在返回 `404`。
+成功返回 `200 { submission, referenceFood }`；候选记录不存在返回 `404`；指定 `foodCode` 与其他既有参考库条目冲突返回 `409 { error, code: "FOOD_CODE_EXISTS" }`（保护官方 `cfcd` 与精选条目不被覆盖）；填写 `servingUnit` 但 `servingGrams` 为空或 `foodCode` 格式非法返回 `400`。
 
 ### POST /api/v1/admin/food-submissions/:id/reject
 
@@ -1457,13 +1457,16 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 ```json
 {
   "target": "vision",
+  "tier": "pro",
   "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
   "model": "qwen3-vl-plus"
 }
 ```
 
 - `target`：必填，`"vision"` 或 `"text"`；
-- `baseUrl`、`model`、`apiKey`：均可选。未传 `apiKey` 时自动复用当前已生效的数据库或 `.env` 密钥，支持后台「不重填密钥直接测试新模型名」；`baseUrl` 同样强制执行防 SSRF 校验。
+- `tier`：可选，`"free"`（默认）或 `"pro"`，未显式指定 `model` 时按对应会员档位解析生效模型；
+- `baseUrl`、`model`、`apiKey`：均可选（支持 `string | null`）。省略（`undefined`）时沿用当前数据库 > `.env` > 默认值；显式传 `null` 或 `""` 时模拟“清空数据库覆盖项回退 `.env` / 默认值”的待保存状态；`baseUrl` 强制执行防 SSRF 校验；
+- `fallbackFreeModel`（可选 `string | null`）与 `clearCrossChannelDbKey`（可选 `boolean`）：供后台表单在未保存状态下模拟文本 Pro 模型回退与跨通道密钥清空。
 
 探测成功返回 `200`：
 
