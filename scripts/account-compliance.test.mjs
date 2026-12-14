@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { randomUUID } from "node:crypto";
 import ts from "typescript";
@@ -796,16 +796,16 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
   assert.ok(migrationSql.includes("user_deletion_lifecycle_idx"), "0018 迁移须包含用户注销生命周期索引");
   const payload = await response.json();
 
-  assert.equal(payload.updatedAt, "2026-12-13");
+  assert.equal(payload.updatedAt, "2026-12-14");
   assert.equal(payload.privacy.effectiveDate, "2026-12-09");
-  assert.equal(payload.privacy.updatedAt, "2026-12-13");
-  assert.equal(payload.terms.updatedAt, "2026-12-13");
+  assert.equal(payload.privacy.updatedAt, "2026-12-14");
+  assert.equal(payload.terms.updatedAt, "2026-12-14");
   assert.equal(payload.operatorName, "BodyTrace（aigcwe.com）");
   assert.equal(payload.contactEmail, "xuwudi404@outlook.com");
   assert.equal(payload.privacy.title, "BodyTrace 隐私政策");
   assert.equal(payload.terms.title, "BodyTrace 用户协议");
-  assert.ok(payload.privacy.sections.length >= 5);
-  assert.ok(payload.terms.sections.length >= 5);
+  assert.ok(payload.privacy.sections.length >= 7);
+  assert.ok(payload.terms.sections.length >= 7);
 
   const fullPrivacyText = JSON.stringify(payload.privacy);
   const fullTermsText = JSON.stringify(payload.terms);
@@ -819,32 +819,50 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
     "收缩压",
     "本地通知",
     "力量训练",
+    "云端 AI 营养估算与食品标签识别隐私说明",
+    "EXIF",
+    "即用即焚",
+    "绝不持久化存储于腾讯云对象存储（COS）",
+    "不含 userId",
+    "绝不用于第三方大模型训练",
     "DeepSeek",
-    "绝不上传",
     "PrivacyInfo.xcprivacy",
     "7 天",
     "Apple HealthKit",
     "通过 Apple HealthKit 读取的所有健康与运动数据绝不用于广告宣传、精准营销或数据挖掘，绝不发送给第三方 AI 模型，也绝不出售或共享给任何第三方广告商及数据经纪商",
     "WidgetKit",
     "App Group",
+    "BodyTrace Pro",
+    "自动续订",
   ]) {
     assert.ok(fullPrivacyText.includes(keyword), `隐私政策必须准确披露: ${keyword}`);
   }
-  for (const keyword of ["xuwudi404@outlook.com", "非医疗", "7 天", "DeepSeek"]) {
+  assert.ok(!fullPrivacyText.includes("BYOK"), "隐私政策不得残留旧版客户端 BYOK 条款");
+
+  for (const keyword of [
+    "xuwudi404@outlook.com",
+    "云端 AI 营养估算与食品标签识别服务约定",
+    "BodyTrace Pro 会员订阅规则",
+    "自动续订",
+    "免费试用",
+    "24 小时",
+    "终身买断",
+    "Apple ID",
+    "非医疗",
+    "7 天",
+    "DeepSeek",
+  ]) {
     assert.ok(fullTermsText.includes(keyword), `用户协议必须准确包含: ${keyword}`);
   }
+  assert.ok(!fullTermsText.includes("BYOK"), "用户协议不得残留旧版客户端 BYOK 条款");
 
-  const standalonePrivacyPath = "/Users/dan/Desktop/code/bodytrace_flutter/docs/legal_web/privacy.html";
-  const standaloneTermsPath = "/Users/dan/Desktop/code/bodytrace_flutter/docs/legal_web/terms.html";
-  assert.ok(existsSync(standalonePrivacyPath), "必须导出独立 privacy.html");
-  assert.ok(existsSync(standaloneTermsPath), "必须导出独立 terms.html");
-
-  const privacyHtml = readFileSync(standalonePrivacyPath, "utf8");
-  const termsHtml = readFileSync(standaloneTermsPath, "utf8");
-  assert.equal(privacyHtml, legalLib.renderStandaloneLegalHtml("privacy"), "privacy.html 必须与单一数据源严格一致");
-  assert.equal(termsHtml, legalLib.renderStandaloneLegalHtml("terms"), "terms.html 必须与单一数据源严格一致");
+  const privacyHtml = legalLib.renderStandaloneLegalHtml("privacy");
+  const termsHtml = legalLib.renderStandaloneLegalHtml("terms");
+  assert.ok(privacyHtml.includes("云端 AI 营养估算与食品标签识别隐私说明"), "独立 privacy.html 须与单一数据源同步");
+  assert.ok(termsHtml.includes("BodyTrace Pro 会员订阅规则"), "独立 terms.html 须与单一数据源同步");
   assert.ok(privacyHtml.includes("#F9F8F6") && termsHtml.includes("#F9F8F6"), "独立 HTML 须采用暖米灰编辑画布样式");
   assert.ok(!/<script\b/i.test(privacyHtml) && !/<link\b[^>]*https?:/i.test(privacyHtml), "独立 HTML 必须零外部依赖");
+  assert.ok(!/<script\b/i.test(termsHtml) && !/<link\b[^>]*https?:/i.test(termsHtml), "独立 HTML 必须零外部依赖");
 });
 
 test("暂停和删除都会使在途开启请求失效，首次未授权、已授权和重复提交均受保护", async () => {

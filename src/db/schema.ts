@@ -113,7 +113,7 @@ const mealTypes = [
   "snack",
 ] as const;
 
-/** 食物库：营养值统一按每 100g 记录，servingGrams 定义“一份”的克数便于快捷录入。 */
+/** 食物库：营养值统一按每 100g 记录，servingGrams 与 servingUnit 定义“一份”的自然量词与克数便于快捷录入。 */
 export const food = mysqlTable(
   "bodytrace_food",
   {
@@ -122,22 +122,45 @@ export const food = mysqlTable(
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
     name: varchar("name", { length: 255 }).notNull(),
-    brand: text("brand"),
+    brand: varchar("brand", { length: 100 }),
     calories: double("calories").notNull(),
     protein: double("protein").notNull().default(0),
     carbs: double("carbs").notNull().default(0),
     fat: double("fat").notNull().default(0),
     servingGrams: double("serving_grams"),
+    servingUnit: varchar("serving_unit", { length: 16 }),
+    sodiumMg: double("sodium_mg"),
+    dietaryFiber: double("dietary_fiber"),
+    sugar: double("sugar"),
+    ingredients: varchar("ingredients", { length: 1000 }),
+    barcode: varchar("barcode", { length: 32 }),
     isFavorite: boolean("is_favorite").notNull().default(false),
     createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
     updatedAt: datetime("updated_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
   },
-  (t) => [index("food_user_idx").on(t.userId)],
+  (t) => [
+    index("food_user_idx").on(t.userId),
+    index("food_user_name_brand_idx").on(t.userId, t.name, t.brand),
+    index("food_user_barcode_idx").on(t.userId, t.barcode),
+    check(
+      "food_values_valid",
+      sql`
+        ${t.calories} >= 0 AND ${t.calories} <= 2000
+        AND ${t.protein} >= 0 AND ${t.protein} <= 200
+        AND ${t.carbs} >= 0 AND ${t.carbs} <= 200
+        AND ${t.fat} >= 0 AND ${t.fat} <= 200
+        AND (${t.servingGrams} IS NULL OR (${t.servingGrams} >= 1 AND ${t.servingGrams} <= 5000))
+        AND (${t.sodiumMg} IS NULL OR (${t.sodiumMg} >= 0 AND ${t.sodiumMg} <= 100000))
+        AND (${t.dietaryFiber} IS NULL OR (${t.dietaryFiber} >= 0 AND ${t.dietaryFiber} <= 100))
+        AND (${t.sugar} IS NULL OR (${t.sugar} >= 0 AND ${t.sugar} <= 200))
+      `,
+    ),
+  ],
 );
 
 /**
  * 饮食记录：营养值为写入时刻的快照（按实际克数折算），
- * 之后修改/删除食物库不影响历史记录。
+ * 之后修改/删除食物库不影响历史记录；公共参考库直记使用 referenceCode 关联，不克隆个人库。
  */
 export const mealEntry = mysqlTable(
   "bodytrace_meal_entry",
@@ -151,6 +174,8 @@ export const mealEntry = mysqlTable(
     /** 同一次记餐的业务时间，独立于写库、重试和照片处理时间。 */
     mealTime: varchar("meal_time", { length: 5 }),
     foodId: varchar("food_id", { length: 36 }).references(() => food.id, { onDelete: "set null" }),
+    /** 命中公共食物参考库直记时的 food_code，不往个人库克隆冗余副本。 */
+    referenceCode: varchar("reference_code", { length: 32 }),
     name: varchar("name", { length: 255 }).notNull(),
     grams: double("grams").notNull(),
     nutritionBasis: json("nutrition_basis").$type<MacroLike & { grams: number }>(),
@@ -160,7 +185,10 @@ export const mealEntry = mysqlTable(
     fat: double("fat").notNull().default(0),
     createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
   },
-  (t) => [index("meal_entry_user_date_idx").on(t.userId, t.date)],
+  (t) => [
+    index("meal_entry_user_date_idx").on(t.userId, t.date),
+    index("meal_entry_user_ref_idx").on(t.userId, t.referenceCode),
+  ],
 );
 
 /** 餐次复用幂等记录：按 (userId, requestId) 防止弱网重试重复写入同一餐。 */
@@ -382,10 +410,13 @@ export const dietPlanItem = mysqlTable(
   (t) => [index("diet_plan_item_plan_weekday_idx").on(t.planId, t.weekday)],
 );
 
+export const foodReferenceSources = ["cfcd", "curated", "community"] as const;
+export const foodCaptureSources = ["nutrition_table", "ingredients_estimate", "manual"] as const;
+export const foodSubmissionStatuses = ["pending", "approved", "rejected"] as const;
+
 /**
- * 食物参考库：官方《中国食物成分表（标准版第6版）》的 1677 种食物，
- * 全体用户共享、只读。用户从这里“抄”数据到自己的 food 表。
- * 数据来源：github.com/Sanotsu/china-food-composition-data（个人学习研究用途）。
+ * 食物参考库：包含官方《中国食物成分表（标准版第6版）》1677 种食物、精选条目与经人工审核入库的社区食物。
+ * 全体用户共享、只读；支持 POST /api/v1/meals 传 referenceCode 直接记餐，不再污染个人食物库。
  */
 export const foodReference = mysqlTable(
   "bodytrace_food_reference",
@@ -393,6 +424,7 @@ export const foodReference = mysqlTable(
     id: int("id").primaryKey().autoincrement(),
     foodCode: varchar("food_code", { length: 32 }).notNull().unique(),
     name: varchar("name", { length: 255 }).notNull(),
+    aliases: varchar("aliases", { length: 255 }),
     englishName: text("english_name"),
     category: text("category"),
     /** 以下营养值均为每 100g 可食部 */
@@ -401,9 +433,70 @@ export const foodReference = mysqlTable(
     carbs: double("carbs"),
     fat: double("fat"),
     dietaryFiber: double("dietary_fiber"),
+    sodiumMg: double("sodium_mg"),
+    sugar: double("sugar"),
+    servingGrams: double("serving_grams"),
+    servingUnit: varchar("serving_unit", { length: 16 }),
+    barcode: varchar("barcode", { length: 32 }),
+    source: mysqlEnum("source", foodReferenceSources).notNull().default("cfcd"),
+    searchBoost: int("search_boost").notNull().default(0),
     edible: double("edible"),
   },
-  (t) => [index("food_reference_name_idx").on(t.name)],
+  (t) => [
+    index("food_reference_name_idx").on(t.name),
+    index("food_reference_barcode_idx").on(t.barcode),
+  ],
+);
+
+/**
+ * 待审核众包食物候选池：拍配料表或新建带品牌/条码的包装食物时静默脱敏聚合（不含提交者身份），
+ * 仅在管理员审核通过后发布入公共 bodytrace_food_reference。
+ */
+export const foodSubmission = mysqlTable(
+  "bodytrace_food_submission",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().$defaultFn(randomUUID),
+    /** 归一化聚合键：优先取 "barcode:<ean>"，无条码时取 "bn:<lower(brand)>|<lower(name)>" */
+    dedupeKey: varchar("dedupe_key", { length: 191 }).notNull(),
+    name: varchar("name", { length: 100 }).notNull(),
+    brand: varchar("brand", { length: 100 }),
+    barcode: varchar("barcode", { length: 32 }),
+    calories: double("calories").notNull(),
+    protein: double("protein").notNull().default(0),
+    carbs: double("carbs").notNull().default(0),
+    fat: double("fat").notNull().default(0),
+    sodiumMg: double("sodium_mg"),
+    dietaryFiber: double("dietary_fiber"),
+    sugar: double("sugar"),
+    servingGrams: double("serving_grams"),
+    servingUnit: varchar("serving_unit", { length: 16 }),
+    ingredients: varchar("ingredients", { length: 1000 }),
+    captureSource: mysqlEnum("capture_source", foodCaptureSources).notNull(),
+    submitCount: int("submit_count").notNull().default(1),
+    status: mysqlEnum("status", foodSubmissionStatuses).notNull().default("pending"),
+    publishedFoodCode: varchar("published_food_code", { length: 32 }),
+    reviewedAt: datetime("reviewed_at", { mode: "date", fsp: 3 }),
+    reviewNote: varchar("review_note", { length: 255 }),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+    updatedAt: datetime("updated_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [
+    unique("food_sub_dedupe_key_unique").on(t.dedupeKey),
+    index("food_sub_status_hot_idx").on(t.status, t.submitCount, t.updatedAt),
+    index("food_sub_barcode_idx").on(t.barcode),
+    check(
+      "food_submission_values_valid",
+      sql`
+        ${t.calories} >= 0 AND ${t.calories} <= 2000
+        AND ${t.protein} >= 0 AND ${t.protein} <= 200
+        AND ${t.carbs} >= 0 AND ${t.carbs} <= 200
+        AND ${t.fat} >= 0 AND ${t.fat} <= 200
+        AND ${t.submitCount} >= 1
+        AND (${t.servingGrams} IS NULL OR (${t.servingGrams} >= 1 AND ${t.servingGrams} <= 5000))
+        AND (${t.sodiumMg} IS NULL OR (${t.sodiumMg} >= 0 AND ${t.sodiumMg} <= 100000))
+      `,
+    ),
+  ],
 );
 
 export const supplement = mysqlTable(
@@ -776,6 +869,8 @@ export const deviceToken = mysqlTable(
 );
 
 export type Food = typeof food.$inferSelect;
+export type FoodReferenceRow = typeof foodReference.$inferSelect;
+export type FoodSubmissionRow = typeof foodSubmission.$inferSelect;
 export type MealEntry = Omit<typeof mealEntry.$inferSelect, "nutritionBasis">;
 export type DailyGoal = typeof dailyGoal.$inferSelect;
 export type DietPlanItem = typeof dietPlanItem.$inferSelect;
@@ -789,6 +884,159 @@ export type BuddyLinkRow = typeof buddyLink.$inferSelect;
 export type BuddyMemberRow = typeof buddyMember.$inferSelect;
 export type BuddyNudgeRow = typeof buddyNudge.$inferSelect;
 export type DeviceTokenRow = typeof deviceToken.$inferSelect;
+
+/* ---------------- 云端托管 AI 知情同意与 BodyTrace Pro 会员权益底座 ---------------- */
+
+/** 用户同意云端 AI 匿名处理告知记录（满足 Apple Guideline 5.1.2(i)），跨设备同步。 */
+export const aiConsent = mysqlTable("bodytrace_ai_consent", {
+  userId: varchar("user_id", { length: 255 })
+    .primaryKey()
+    .references(() => user.id, { onDelete: "cascade" }),
+  version: int("version").notNull().default(1),
+  grantedAt: datetime("granted_at", { mode: "date", fsp: 3 })
+    .notNull()
+    .default(sql`CURRENT_TIMESTAMP(3)`),
+});
+
+export const entitlementPlans = ["free", "pro_monthly", "pro_yearly", "pro_lifetime"] as const;
+export const promoGrantPlans = ["pro_monthly", "pro_yearly", "pro_lifetime"] as const;
+export const entitlementStatuses = [
+  "none",
+  "trialing",
+  "active",
+  "grace_period",
+  "expired",
+  "revoked",
+] as const;
+export const entitlementSources = [
+  "app_store",
+  "wechat",
+  "alipay",
+  "promo_code",
+  "admin_grant",
+] as const;
+
+/** 用户当前会员权益 1:1 极速鉴权快照表（解耦具体支付渠道）。 */
+export const userEntitlement = mysqlTable(
+  "bodytrace_user_entitlement",
+  {
+    userId: varchar("user_id", { length: 255 })
+      .primaryKey()
+      .references(() => user.id, { onDelete: "cascade" }),
+    plan: mysqlEnum("plan", entitlementPlans).notNull().default("free"),
+    status: mysqlEnum("status", entitlementStatuses).notNull().default("none"),
+    source: mysqlEnum("source", entitlementSources),
+    /** 外部订阅主标识（如 Apple originalTransactionId），防单份订阅绑定多账号刷额度。 */
+    externalSubId: varchar("external_sub_id", { length: 191 }),
+    trialUsedAt: datetime("trial_used_at", { mode: "date", fsp: 3 }),
+    currentPeriodEnd: datetime("current_period_end", { mode: "date", fsp: 3 }),
+    autoRenew: boolean("auto_renew").notNull().default(false),
+    updatedAt: datetime("updated_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [unique("user_entitlement_ext_sub_unique").on(t.externalSubId)],
+);
+
+/** 订阅交易、Webhook 与兑换码核销幂等审计账本（externalEventId 全局唯一防重放）。 */
+export const subscriptionEvent = mysqlTable(
+  "bodytrace_subscription_event",
+  {
+    id: varchar("id", { length: 36 }).primaryKey().$defaultFn(randomUUID),
+    userId: varchar("user_id", { length: 255 }).references(() => user.id, {
+      onDelete: "set null",
+    }),
+    source: mysqlEnum("source", entitlementSources).notNull(),
+    externalEventId: varchar("external_event_id", { length: 191 }).notNull(),
+    eventType: varchar("event_type", { length: 64 }).notNull(),
+    rawSummary: json("raw_summary").$type<Record<string, unknown> | null>(),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [
+    unique("sub_event_external_id_unique").on(t.externalEventId),
+    index("sub_event_user_created_idx").on(t.userId, t.createdAt),
+  ],
+);
+
+/** BodyTrace Pro 兑换码表（支持内测联调、早期种子用户与博主发放）。 */
+export const promoCode = mysqlTable(
+  "bodytrace_promo_code",
+  {
+    code: varchar("code", { length: 64 }).primaryKey(),
+    grantPlan: mysqlEnum("grant_plan", promoGrantPlans).notNull(),
+    durationDays: int("duration_days"),
+    maxRedemptions: int("max_redemptions").notNull().default(1),
+    redeemedCount: int("redeemed_count").notNull().default(0),
+    expiresAt: datetime("expires_at", { mode: "date", fsp: 3 }),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [
+    check(
+      "promo_code_values_valid",
+      sql`
+        ${t.maxRedemptions} >= 1
+        AND ${t.redeemedCount} >= 0
+        AND ${t.redeemedCount} <= ${t.maxRedemptions}
+        AND (${t.grantPlan} = 'pro_lifetime' OR (${t.durationDays} IS NOT NULL AND ${t.durationDays} > 0))
+      `,
+    ),
+  ],
+);
+
+export type AiConsentRow = typeof aiConsent.$inferSelect;
+export type UserEntitlementRow = typeof userEntitlement.$inferSelect;
+export type SubscriptionEventRow = typeof subscriptionEvent.$inferSelect;
+export type PromoCodeRow = typeof promoCode.$inferSelect;
+
+/**
+ * 云端托管 AI 运行时动态配置单行表（固定主键 id = 'default'）：
+ * - 支持后台管理系统热更新全局熔断开关、视觉/文本模型地址与名称、思考/联网开关及 Free/Pro 动态配额；
+ * - API Key 仅以 AES-256-GCM 密文（v1:<ivHex>:<tagHex>:<cipherHex>）落库，绝不明文持久化。
+ */
+export const aiRuntimeConfig = mysqlTable(
+  "bodytrace_ai_runtime_config",
+  {
+    id: varchar("id", { length: 32 }).primaryKey().notNull(),
+    aiEnabled: boolean("ai_enabled").notNull().default(true),
+    visionBaseUrl: varchar("vision_base_url", { length: 512 }),
+    visionApiKeyCipher: text("vision_api_key_cipher"),
+    visionModel: varchar("vision_model", { length: 128 }),
+    proVisionModel: varchar("pro_vision_model", { length: 128 }),
+    visionEnableThinking: boolean("vision_enable_thinking").notNull().default(false),
+    textBaseUrl: varchar("text_base_url", { length: 512 }),
+    textApiKeyCipher: text("text_api_key_cipher"),
+    textModel: varchar("text_model", { length: 128 }),
+    proTextModel: varchar("pro_text_model", { length: 128 }),
+    enableWebSearch: boolean("enable_web_search").notNull().default(true),
+    freeDailyVisionLimit: int("free_daily_vision_limit"),
+    freeDailyTextLimit: int("free_daily_text_limit"),
+    proDailyVisionLimit: int("pro_daily_vision_limit"),
+    proDailyTextLimit: int("pro_daily_text_limit"),
+    perMinuteLimit: int("per_minute_limit"),
+    updatedBy: varchar("updated_by", { length: 255 }),
+    updatedAt: datetime("updated_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [
+    check(
+      "ai_runtime_config_limits_valid",
+      sql`
+        (${t.freeDailyVisionLimit} IS NULL OR (${t.freeDailyVisionLimit} >= 1 AND ${t.freeDailyVisionLimit} <= 100000))
+        AND (${t.freeDailyTextLimit} IS NULL OR (${t.freeDailyTextLimit} >= 1 AND ${t.freeDailyTextLimit} <= 100000))
+        AND (${t.proDailyVisionLimit} IS NULL OR (${t.proDailyVisionLimit} >= 1 AND ${t.proDailyVisionLimit} <= 100000))
+        AND (${t.proDailyTextLimit} IS NULL OR (${t.proDailyTextLimit} >= 1 AND ${t.proDailyTextLimit} <= 100000))
+        AND (${t.perMinuteLimit} IS NULL OR (${t.perMinuteLimit} >= 1 AND ${t.perMinuteLimit} <= 10000))
+      `,
+    ),
+  ],
+);
+
+export type AiRuntimeConfigRow = typeof aiRuntimeConfig.$inferSelect;
 
 /** 每次主动授权生成新编号。关闭、清空或注销后，旧批次不能恢复历史记录。 */
 export const energyConsent = mysqlTable("bodytrace_energy_consent", {

@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, asc, desc, eq, getTableColumns, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
-import { food, mealCopyRequest, mealEntry, mealPhoto, user } from "@/db/schema";
+import { food, foodReference, mealCopyRequest, mealEntry, mealPhoto, user } from "@/db/schema";
 import { shiftDate } from "@/lib/date";
 import {
   RECENT_MEALS_DEFAULT_DAYS,
@@ -36,9 +36,16 @@ const mealCreateByFoodSchema = mealWriteSlotSchema.extend({
   grams: z.number().min(1).max(5000),
 });
 
+/** 公共食物参考库直记（模式 3）：按 referenceCode 读取公共库营养基准并保存快照，绝不往个人库克隆副本。 */
+const mealCreateByReferenceSchema = mealWriteSlotSchema.extend({
+  referenceCode: z.string().trim().min(1).max(32),
+  grams: z.number().min(1).max(5000),
+});
+
 /** 一次性快照记餐：不先写入个人食物库，按每 100g 营养基准折算并保存快照。 */
 const mealCreateSnapshotSchema = mealWriteSlotSchema.extend({
   foodId: z.null().optional(),
+  referenceCode: z.null().optional(),
   name: z.string().trim().min(1).max(100),
   grams: z.number().min(1).max(5000),
   calories: z.number().min(0).max(2000),
@@ -47,9 +54,10 @@ const mealCreateSnapshotSchema = mealWriteSlotSchema.extend({
   fat: z.number().min(0).max(200).default(0),
 });
 
-/** API 入参校验：支持按个人食物库 foodId 记餐，或直接提交一次性每 100g 营养快照。 */
+/** API 入参校验：支持按个人食物库 foodId、公共参考库 referenceCode 或一次性每 100g 营养快照记餐。 */
 export const mealCreateSchema = z.union([
   mealCreateByFoodSchema,
+  mealCreateByReferenceSchema,
   mealCreateSnapshotSchema,
 ]);
 
@@ -80,17 +88,18 @@ function mealCopyPayloadHash(input: z.infer<typeof mealCopySchema>): string {
     .digest("hex");
 }
 
-/** 添加一条饮食记录：按食物库或一次性每 100g 营养基准折算 → 存快照。 */
+/** 添加一条饮食记录：按个人食物库、公共参考库或一次性每 100g 营养基准折算 → 存快照。 */
 export async function addEntry(
   userId: string,
   input: z.infer<typeof mealCreateSchema>,
 ): Promise<MealEntry | null> {
   let foodId: string | null = null;
+  let referenceCode: string | null = null;
   let name: string;
   let basis: MacroLike;
 
-  if (typeof input.foodId === "string") {
-    // 只能吃自己食物库里的东西（同时校验归属和数据存在）
+  if ("foodId" in input && typeof input.foodId === "string") {
+    // 模式 1：只能吃自己食物库里的东西（同时校验归属和数据存在）
     const [f] = await db
       .select()
       .from(food)
@@ -99,7 +108,25 @@ export async function addEntry(
     foodId = f.id;
     name = f.name;
     basis = f;
-  } else {
+  } else if ("referenceCode" in input && typeof input.referenceCode === "string") {
+    // 模式 3：直接读取公共食物参考库计算快照，绝不往个人食物库插入克隆记录
+    const [ref] = await db
+      .select()
+      .from(foodReference)
+      .where(eq(foodReference.foodCode, input.referenceCode));
+    if (!ref || ref.calories == null || !Number.isFinite(ref.calories)) {
+      return null;
+    }
+    referenceCode = ref.foodCode;
+    name = ref.name;
+    basis = {
+      calories: ref.calories,
+      protein: ref.protein ?? 0,
+      carbs: ref.carbs ?? 0,
+      fat: ref.fat ?? 0,
+    };
+  } else if ("name" in input) {
+    // 模式 2：一次性每 100g 营养快照
     name = input.name;
     basis = {
       calories: input.calories,
@@ -107,6 +134,8 @@ export async function addEntry(
       carbs: input.carbs,
       fat: input.fat,
     };
+  } else {
+    return null;
   }
 
   const macro = scaleMacro(basis, input.grams);
@@ -121,6 +150,7 @@ export async function addEntry(
         mealType: input.mealType,
         mealTime: input.mealTime,
         foodId,
+        referenceCode,
         name,
         grams: input.grams,
         nutritionBasis: snapshot(basis, 100),
@@ -364,6 +394,7 @@ export async function copyMealEntries(
         mealType: input.mealType,
         mealTime: input.mealTime,
         foodId: source.foodId && aliveFoodIds.has(source.foodId) ? source.foodId : null,
+        referenceCode: source.referenceCode ?? null,
         name: source.name,
         grams: source.grams,
         nutritionBasis: basis,

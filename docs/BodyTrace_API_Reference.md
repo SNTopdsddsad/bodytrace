@@ -13,11 +13,15 @@
 - [饮食照片接口](#饮食照片接口)
 - [每日目标（goals）](#每日目标goals)
 - [身体指标（measurements）](#身体指标measurements)
-- [力量训练（workouts）](#力量训练workouts)
 - [个人资料（profile）](#个人资料profile)
+- [补剂记录（supplements）](#补剂记录supplements)
+- [力量训练（workouts）](#力量训练workouts)
+- [云端托管 AI 与配料表识别（ai）](#云端托管-ai-与配料表识别ai)
+- [会员权益与订阅核验（entitlement / webhooks）](#会员权益与订阅核验entitlement--webhooks)
 - [数据管理与账号注销（records / account）](#数据管理与账号注销records--account)
 - [合规与协议（legal）](#合规与协议legal)
 - [饭搭子与推送设备（buddy / devices）](#饭搭子与推送设备buddy--devices)
+- [预留后台管理接口（admin）](#预留后台管理接口admin)
 
 ## 通用约定
 
@@ -78,20 +82,20 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
 
 ## 食物库（foods）
 
-个人食物库按用户隔离；`/reference` 为全体用户共享的官方只读参考库。
+个人食物库按用户隔离；`/reference` 为全体用户共享的只读公共参考库（包含《中国食物成分表》官方数据、精选条目与经管理员审核通过的社区包装食品）。所有营养值严格按**每 100g** 为基准存储。
 
 ### GET /api/v1/foods
 
-搜索自己的食物库。查询参数：
+搜索自己的个人食物库。查询参数：
 
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
-| `q` | 否 | 去除首尾空白后按名称做不区分大小写的 SQL LIKE 包含匹配；省略或空白返回全部，`%` / `_` 保留 LIKE 通配符含义 |
+| `q` | 否 | 先转义 SQL LIKE 通配符（`\`、`%`、`_` 按字面字符处理），去除首尾空白后按空白拆分为最多 4 个关键词（`AND` 同时命中），每个词做不区分大小写的 `name` 或 `brand` 包含匹配；省略或空白返回全部 |
 | `favorite` | 否 | 只有字符串 `true` 启用收藏筛选；省略或其他值不筛选，不返回参数错误 |
 
-排序：收藏优先，再按名称升序。
+排序优先级：收藏优先（`isFavorite DESC`）→ 名称完全相等 → 名称或品牌前缀匹配 → 名称字数更短优先 → 名称字典序升序。
 
-例如 `GET /api/v1/foods?q=鸡胸`：
+例如 `GET /api/v1/foods?q=盒马 荞麦`：
 
 ```json
 {
@@ -99,13 +103,19 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
     {
       "id": "0b6b2c6e-6d61-4b0f-9e6f-0b9e6f0b9e6f",
       "userId": "3RglEM0eLzPXnXkm8jKYJptuY",
-      "name": "鸡胸肉",
-      "brand": null,
-      "calories": 118,
-      "protein": 24.6,
-      "carbs": 0.6,
-      "fat": 1.9,
-      "servingGrams": 150,
+      "name": "高蛋白鸡胸肉荞麦面包",
+      "brand": "盒马",
+      "calories": 236.6,
+      "protein": 14.8,
+      "carbs": 35.2,
+      "fat": 4.1,
+      "servingGrams": 65,
+      "servingUnit": "袋",
+      "sodiumMg": 285,
+      "dietaryFiber": 4.2,
+      "sugar": 1.5,
+      "ingredients": "全麦粉、鸡胸肉、饮用水、荞麦粉、鸡蛋、赤藓糖醇",
+      "barcode": "6970000000001",
       "isFavorite": true,
       "createdAt": "2026-10-01T08:00:00.000Z",
       "updatedAt": "2026-10-01T08:00:00.000Z"
@@ -116,33 +126,57 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
 
 ### POST /api/v1/foods
 
-新增食物。营养值按每 100g 填写。
+新增个人食物。营养值统一按**每 100g** 填写；通过「拍配料表 / 营养成分表」创建的包装食品可一并静默提交自然量词（`servingUnit`）及钠、膳食纤维、糖、配料表与条形码等扩展字段。
 
 ```json
-{ "name": "鸡胸肉", "brand": "某品牌", "calories": 118, "protein": 24.6, "carbs": 0.6, "fat": 1.9, "servingGrams": 150 }
+{
+  "name": "高蛋白鸡胸肉荞麦面包",
+  "brand": "盒马",
+  "calories": 236.6,
+  "protein": 14.8,
+  "carbs": 35.2,
+  "fat": 4.1,
+  "servingGrams": 65,
+  "servingUnit": "袋",
+  "sodiumMg": 285,
+  "dietaryFiber": 4.2,
+  "sugar": 1.5,
+  "ingredients": "全麦粉、鸡胸肉、饮用水、荞麦粉",
+  "barcode": "6970000000001",
+  "captureSource": "nutrition_table"
+}
 ```
 
-| 字段 | 类型 | 校验 |
+| 字段 | 类型 | 校验与说明 |
 | --- | --- | --- |
 | `name` | string | 必填，去空格后 1–100 字 |
-| `brand` | string \| null | 可选，≤50 字 |
-| `calories` | number | 必填，0–2000 |
-| `protein` / `carbs` / `fat` | number | 可选，默认 0，0–200 |
-| `servingGrams` | number \| null | 可选，1–5000，"一份"的克数 |
+| `brand` | string \| null | 可选，去空格后 ≤100 字（空白字符串自动转为 `null`） |
+| `calories` | number | 必填，0–2000（每 100g 千卡） |
+| `protein` / `carbs` / `fat` | number | 可选，默认 0，0–200（每 100g 克） |
+| `servingGrams` | number \| null | 可选，1–5000，单份克数 |
+| `servingUnit` | string \| null | 可选，≤16 字，自然量词标签（如 `"袋"`、`"颗"`、`"片"`）；省略或 `null` 时客户端默认展示“一份” |
+| `sodiumMg` | number \| null | 可选，0–100000（每 100g 钠毫克数） |
+| `dietaryFiber` | number \| null | 可选，0–100（每 100g 膳食纤维克数） |
+| `sugar` | number \| null | 可选，0–200（每 100g 糖克数） |
+| `ingredients` | string \| null | 可选，≤1000 字，配料表摘要原文 |
+| `barcode` | string \| null | 可选，≤32 字，商品条形码 |
+| `captureSource` | enum \| null | 可选，`nutrition_table` / `ingredients_estimate` / `manual`，仅用于标记采集来源 |
 
-成功 `201`，返回 `{ food }`（结构同上）。
+- **防连点幂等保护**：同一用户下若已存在 `LOWER(TRIM(name))` + `LOWER(TRIM(COALESCE(brand, '')))` 完全一致且四项基础宏量（`calories`、`protein`、`carbs`、`fat`）相同的食物，直接幂等返回已有条目，避免弱网重复点击产生双胞胎记录。
+- **众包候选池静默脱敏投递**：当提交的食物携带非空 `brand` 或 `barcode` 时，服务端在写入本人食物库的同时，按 `barcode:<lower(barcode)>` 或 `bn:<lower(brand)>|<lower(name)>` 聚合键脱敏写入 `bodytrace_food_submission` 待审核池（重复命中累加 `submitCount` 热度，不记录提交者 `userId` 或手机号，且不覆写已 `approved` 或 `rejected` 的条目）。
+- 成功返回 `201 { food }`（幂等命中既有条目时亦返回 `{ food }`）。
 
 ### PATCH /api/v1/foods/:id
 
 部分更新，未提交的字段保持原值；`isFavorite` 用于收藏开关。
 
 ```json
-{ "isFavorite": true }
+{ "isFavorite": true, "servingGrams": 65, "servingUnit": "袋" }
 ```
 
 | 字段 | 类型 | 校验 |
 | --- | --- | --- |
-| 同 POST 的全部字段 | — | 均可选；`protein`/`carbs`/`fat` 不再默认 0，省略即保持原值 |
+| 同 POST 的字段（不含 `captureSource`） | — | 均可选；`protein`/`carbs`/`fat` 不再默认 0，省略即保持原值 |
 | `isFavorite` | boolean | 可选 |
 
 成功返回 `{ food }`；食物不存在或不属于当前用户返回 `404 {"error":"食物不存在"}`。
@@ -157,7 +191,10 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
 
 ### GET /api/v1/foods/reference?q=
 
-搜索官方参考库《中国食物成分表（标准版第6版）》1677 种食物（数据来自 [Sanotsu/china-food-composition-data](https://github.com/Sanotsu/china-food-composition-data)）。`q` 省略或去除首尾空白后为空时返回空数组；名称匹配方式同个人食物搜索（含 LIKE 通配符），按名称排序，最多 20 条。营养值为每 100g 可食部，个别字段可能为 `null`。
+搜索公共食物参考库（《中国食物成分表（标准版第6版）》1677 种基础食物 + 经审核发布的精选/社区包装食品）。响应携带 `Cache-Control: private, max-age=300`（5 分钟客户端缓存）。
+
+- `q` 省略或去除首尾空白后为空时返回空数组。
+- **分词与相关性排序**：先转义 SQL LIKE 通配符，再按空白拆分为最多 4 个关键词（`AND` 同时命中），联合匹配 `name` 与 `aliases`（俗称别名，如 `"白米饭,熟米饭"`、`"西红柿"`）。按多级相关性得分降序排列（精确命中 `name` `+100`、精确命中 `alias` `+85`、前缀命中 `name` `+60`、前缀命中 `alias` `+35`、`+ searchBoost - CHAR_LENGTH(name)`），使高频基础熟食排在最前，最多返回 20 条。
 
 ```json
 {
@@ -166,6 +203,7 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
       "id": 810,
       "foodCode": "08-1-101",
       "name": "鸡蛋（红皮）",
+      "aliases": "鸡蛋,水煮蛋",
       "englishName": "Egg, red shell",
       "category": "蛋类及制品",
       "calories": 156,
@@ -173,7 +211,14 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
       "carbs": 2.4,
       "fat": 11.1,
       "dietaryFiber": 0,
-      "edible": 88
+      "sodiumMg": 131.5,
+      "sugar": null,
+      "edible": 88,
+      "servingGrams": 50,
+      "servingUnit": "颗",
+      "barcode": null,
+      "source": "cfcd",
+      "searchBoost": 30
     }
   ]
 }
@@ -196,6 +241,7 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
       "date": "2026-10-18",
       "mealType": "breakfast",
       "foodId": "0b6b2c6e-6d61-4b0f-9e6f-0b9e6f0b9e6f",
+      "referenceCode": null,
       "name": "鸡胸肉",
       "grams": 200,
       "calories": 236,
@@ -226,9 +272,9 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
 
 ### POST /api/v1/meals
 
-两种写入方式均可传 `mealTime`，格式为业务日期内的 24 小时时分 `HH:mm`。同一次记餐开始时取一次上海时间，所有食物、复用记录和餐照请求复用这个值，上传或重试时不要重新取时间。此值不改变业务日期或实际创建时间。未指定时按创建时间分组。
+三种写入方式均可传 `mealTime`，格式为业务日期内的 24 小时时分 `HH:mm`。同一次记餐开始时取一次上海时间，所有食物、复用记录和餐照请求复用这个值，上传或重试时不要重新取时间。此值不改变业务日期或实际创建时间。未指定时按创建时间分组。
 
-记一笔饮食，支持两种请求形态（均拒绝未来日期）：
+记一笔饮食，支持三种请求形态（均拒绝未来日期）：
 
 **形态 1：从本人食物库记餐**
 
@@ -252,6 +298,7 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
   "date": "2026-10-18",
   "mealType": "lunch",
   "foodId": null,
+  "referenceCode": null,
   "name": "兰州牛肉面（普通碗）",
   "grams": 450,
   "calories": 116,
@@ -265,13 +312,29 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
 | --- | --- | --- |
 | `date` | string | 合法日历日期，且不能是未来日期 |
 | `mealType` | enum | `breakfast` / `lunch` / `dinner` / `snack` |
-| `foodId` | `null`（可选） | 省略或 `null`；传非空字符串会触发食物库分支校验 |
+| `foodId` | `null`（可选） | 省略或 `null`；传非空字符串会触发形态 1 食物库校验 |
+| `referenceCode` | `null`（可选） | 省略或 `null`；传非空字符串会触发形态 3 公共库校验 |
 | `name` | string | 1–100 字符（自动 trim） |
 | `grams` | number | 1–5000 |
 | `calories` | number | 0–2000（每 100g 千卡） |
 | `protein` / `carbs` / `fat` | number（可选，默认 0） | 0–200（每 100g 克） |
 
-成功 `201` 返回 `{ entry }`（营养按克数折算后的快照，不含 `photos`；一次性快照记餐的 `foodId` 为 `null`）；使用形态 1 且食物不存在或非本人返回 `404 {"error":"食物不存在"}`。
+**形态 3：从公共食物参考库直记（`referenceCode`，不克隆进个人食物库）**
+
+适用于直接从 `GET /api/v1/foods/reference` 结果记餐。服务端按 `referenceCode`（对应 `bodytrace_food_reference.foodCode`）读取每 100g 营养基准并折算写入饮食快照，记录 `entry.referenceCode`（`entry.foodId` 为 `null`），**绝不向用户个人 `bodytrace_food` 插入系统克隆副本**。
+
+```json
+{ "date": "2026-10-18", "mealType": "breakfast", "mealTime": "08:10", "referenceCode": "08-1-101", "grams": 100 }
+```
+
+| 字段 | 类型 | 校验 |
+| --- | --- | --- |
+| `date` | string | 合法日历日期，且不能是未来日期 |
+| `mealType` | enum | `breakfast` / `lunch` / `dinner` / `snack` |
+| `referenceCode` | string | 必填，1–32 字符，必须命中 `bodytrace_food_reference.foodCode` 且具有有效热量值 |
+| `grams` | number | 1–5000 |
+
+成功 `201` 返回 `{ entry }`（营养按克数折算后的快照，不含 `photos`）；使用形态 1 但食物不存在或非本人、或使用形态 3 但 `referenceCode` 不存在/无有效热量时返回 `404 {"error":"食物不存在"}`。
 
 ### PATCH /api/v1/meals/:id
 
@@ -779,6 +842,251 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 软删除单条打卡记录，请求体 `{ "version": 1 }`。保留删除标记阻止旧 `requestId` 重放，并释放该动作当天可重新打卡；同 `version` 重试幂等返回 `200`，版本冲突返回 `409`。
 
+## 云端托管 AI 与配料表识别（ai）
+
+所有 AI 能力均由后端 `/api/v1/ai/*` 托管网关统一提供，客户端与网页端均不再保存或传输任何第三方模型 API Key（无 BYOK）。
+
+**隐私、安全与配额通用规则**：
+
+1. **首次知情同意门控（Apple Guideline 5.1.2(i)）**：调用 `/api/v1/ai/food-label`、`/api/v1/ai/estimate` 或 `/api/v1/ai/prefill-food` 前，当前账号必须已记录 `bodytrace_ai_consent` 授权；未授权时统一返回 `403`：
+   ```json
+   { "code": "AI_CONSENT_REQUIRED", "error": "请先阅读并同意云端 AI 数据处理说明" }
+   ```
+2. **图片内存即焚与 EXIF 物理剥离**：上传至 AI 网关的配料表或餐次参考图片经 `sharp` 安全解码（`limitInputPixels: 40_000_000`，缩放长边至 `1600px` 以内，重编码 JPEG 彻底剥离 EXIF/GPS 元数据）后，**仅在当前请求内存中流式转发至中国大陆境内合规商业视觉大模型（显式携带 `enable_thinking: false` 禁用推理思考链），请求结束即刻释放，0 调用腾讯云 COS、0 写临时文件、0 打印 Base64 日志**。
+3. **匿名转发与 HealthKit 5.1.3 物理隔离**：发往上游商业模型（阿里云百炼视觉模型与 DeepSeek 官方文本模型）的载荷不含 `userId`、手机号或电子邮箱，商业 API 零训练留存；AI 服务模块在代码层严禁读取或拼接 `energy`、`measurements`、`profile` 等任何健康与身体测量数据。
+4. **分层每日配额与突发防刷（`Asia/Shanghai` 自然日 `00:00` 重置）**：基于 MySQL `FOR UPDATE` 行锁与 `UTC_TIMESTAMP(3)` 先占额度（仅上游 `502/503/504` 网关故障时回退）：
+   - **Free 免费档**：默认每日 **10 次识图**（`AI_FREE_DAILY_VISION_LIMIT`）、**20 次文本**（`AI_FREE_DAILY_TEXT_LIMIT`）；
+   - **Pro 会员档**：默认每日 **80 次识图**（`AI_PRO_DAILY_VISION_LIMIT`，自动升档高精视觉模型 `AI_PRO_VISION_MODEL`）、**150 次文本**（`AI_PRO_DAILY_TEXT_LIMIT`）；
+   - **短时突发桶**：每用户每分钟最多 **6 次**（`AI_PER_MINUTE_LIMIT`），超频返回 `429 {"code":"AI_RATE_LIMITED","error":"AI 请求过于频繁，请稍后再试"}`（带 `Retry-After`）；
+   - **日配额耗尽**：返回 `429` 及当前桶配额快照：
+     ```json
+     {
+       "code": "AI_QUOTA_EXCEEDED",
+       "error": "今日免费识图次数已用完（10/10），明日 00:00 自动恢复，您仍可手动填写",
+       "quota": { "tier": "free", "dailyLimit": 10, "usedToday": 10, "remaining": 0 }
+     }
+     ```
+5. **动态热配置与全局紧急熔断**：视觉/文本模型 Base URL、API Key（数据库 AES-256-GCM 密文存储）、Free/Pro 模型名称、思考/联网开关及每日配额均按「`数据库动态配置 > .env 环境变量 > 内置默认值`」三级优先级实时生效（15 秒内存短缓存，管理端修改立即刷新）；当后台将 `aiEnabled` 置为 `false` 时，`/api/v1/ai/{food-label,estimate,prefill-food}` 在扣减用户配额前统一返回 `503`：
+   ```json
+   { "code": "AI_UNCONFIGURED", "error": "云端 AI 服务正在维护中，请稍后再试或使用手动录入" }
+   ```
+
+### POST /api/v1/ai/consent
+
+记录当前登录用户已阅读并同意云端 AI 匿名数据处理告知，跨设备同步生效。
+
+请求体：
+
+```json
+{ "accepted": true, "version": 1 }
+```
+
+成功返回 `200`：
+
+```json
+{ "ok": true, "accepted": true, "version": 1, "grantedAt": "2026-12-14T08:00:00.000Z" }
+```
+
+### POST /api/v1/ai/food-label
+
+拍摄或上传包装食品「营养成分表 + 配料表」图片（支持背面营养表 + 正面商品名 1–2 张照片或网购详情页截图），自动识别并由服务端 TypeScript 纯函数确定性折算为**每 100g 营养草稿**（扣减 `vision` 识图配额 1 次）。
+
+请求类型为 `multipart/form-data`：
+
+| 字段 | 必填 | 校验与说明 |
+| --- | --- | --- |
+| `images`（或 `files`） | 是 | `1–2` 张非空图像文件（JPEG / PNG / WebP / AVIF），单张 `≤ 4 MiB`，像素 `≤ 40,000,000` |
+| `hint` | 否 | 用户补充提示文本，去空格后 `≤ 100` 字 |
+
+服务端国标归一化规则：
+- 标签能量单位为 `kJ` 时按 `kcal = round1(kJ / 4.184)` 换算；若模型误标 `kcal` 但满足 Atwater 交叉防呆（`E_raw > 1.8 * (4P+4C+9F)` 且 `E_raw / 4.184` 与宏量理论热量偏差在 `±25%` 内），自动按千焦纠偏并在 `warnings` 提示核对。
+- `per_serving`（每份 `basisGrams` 克）自动按 `100 / basisGrams` 折算为每 100g 数值，同时填入 `servingGrams` 与可选自然量词 `servingUnit`（如 `"袋"`、`"片"`）；`per_100ml` 液态饮品按 `100mL ≈ 100g` 对齐。
+- 校验 `protein + carbs + fat <= 103g` 质量守恒，超界写入 `warnings` 并安全夹紧至合法区间。
+- 若图片仅有配料表而无营养成分表，按 GB 7718 配料递减顺序估算每 100g 营养，标记 `source = "ingredients_estimate"`。
+- 按清洗后的 `name + brand` 在当前用户 `bodytrace_food` 中精确查重，命中时返回 `existingFoodId` 供客户端一键切换更新已有食物。
+
+成功返回 `200`：
+
+```json
+{
+  "draft": {
+    "name": "高蛋白鸡胸肉荞麦面包",
+    "brand": "盒马",
+    "calories": 236.6,
+    "protein": 14.8,
+    "carbs": 35.2,
+    "fat": 4.1,
+    "servingGrams": 65,
+    "servingUnit": "袋",
+    "sodiumMg": 285,
+    "dietaryFiber": 4.2,
+    "sugar": 1.5,
+    "ingredients": "全麦粉、鸡胸肉、饮用水、荞麦粉、鸡蛋、赤藓糖醇",
+    "barcode": null,
+    "source": "nutrition_table",
+    "basisNote": "营养成分表提取 · 已由每份 65g（643 kJ）折算为每 100g 基准",
+    "warnings": [],
+    "existingFoodId": null
+  },
+  "quota": {
+    "tier": "free",
+    "dailyLimit": 10,
+    "usedToday": 1,
+    "remaining": 9
+  }
+}
+```
+
+### POST /api/v1/ai/estimate
+
+多轮对话或餐照辅助饮食营养估算：服务端内聚直查当前用户的 `bodytrace_food` 与公共 `bodytrace_food_reference` 上下文。纯文本请求扣减 `text` 配额 1 次；携带餐照时路由至视觉多模态模型并扣减 `vision` 配额 1 次。
+
+支持 `application/json`（纯文本/追问）或 `multipart/form-data`（文本 + 最多 `3` 张压缩餐照 `images`，单张 `≤ 4 MiB`）：
+
+```json
+{
+  "message": "午饭吃了2个水煮蛋和半碗米饭",
+  "previousDrafts": [],
+  "history": []
+}
+```
+
+成功返回 `200`：
+
+```json
+{
+  "reply": "已按2颗水煮蛋（约100g）和半碗熟米饭（约120g）为你拆分营养草稿。",
+  "items": [
+    {
+      "name": "鸡蛋（红皮）",
+      "source": "reference",
+      "matchedFoodId": null,
+      "matchedReferenceCode": "08-1-101",
+      "assumption": "2颗水煮蛋约 100g",
+      "grams": 100,
+      "servingGrams": 50,
+      "per100g": { "calories": 156, "protein": 12.8, "carbs": 2.4, "fat": 11.1 },
+      "suggestSaveToLibrary": false
+    }
+  ],
+  "quickReplies": ["只吃了1个蛋", "米饭是一整碗"],
+  "webSources": [],
+  "quota": {
+    "tier": "free",
+    "dailyLimit": 20,
+    "usedToday": 3,
+    "remaining": 17
+  }
+}
+```
+
+### POST /api/v1/ai/prefill-food
+
+新建/编辑自定义食物时按「食物名称 + 可选品牌」联网检索并预填每 100g 参考营养值与常见单份克数（扣减 `text` 配额 1 次）。
+
+请求体：
+
+```json
+{ "name": "原味瑞士卷", "brand": "山姆" }
+```
+
+成功返回 `200`：
+
+```json
+{
+  "draft": {
+    "name": "原味瑞士卷",
+    "brand": "山姆",
+    "calories": 342,
+    "protein": 7.8,
+    "carbs": 39.5,
+    "fat": 16.8,
+    "servingGrams": 85,
+    "assumption": "按山姆原味伯爵瑞士卷常见单块约 85g 估算，保存前请对照包装核对"
+  },
+  "webSources": [],
+  "quota": {
+    "tier": "free",
+    "dailyLimit": 20,
+    "usedToday": 4,
+    "remaining": 16
+  }
+}
+```
+
+## 会员权益与订阅核验（entitlement / webhooks）
+
+采用「支付渠道」与「权益快照」解耦设计：所有业务鉴权直接点查 `bodytrace_user_entitlement` 单行快照，交易流水与通知幂等记录于 `bodytrace_subscription_event`。
+
+- `plan`：`free` / `pro_monthly` / `pro_yearly` / `pro_lifetime`
+- `status`：`none` / `trialing` / `active` / `grace_period` / `expired` / `revoked`
+- `source`：`app_store` / `wechat` / `alipay` / `promo_code` / `admin_grant` / `null`
+- `isPro` 判定：`status` 属于 `["trialing", "active", "grace_period"]` 且（`plan === "pro_lifetime"` 或 `currentPeriodEnd > now`）。
+
+### GET /api/v1/entitlement
+
+读取当前登录用户的会员权益快照、今日 AI 识图/文本实时配额、功能软门控参数及云端 AI 知情同意状态。
+
+```json
+{
+  "entitlement": {
+    "isPro": false,
+    "plan": "free",
+    "status": "none",
+    "expiresAt": null,
+    "autoRenew": false,
+    "source": null
+  },
+  "quotas": {
+    "vision": { "dailyLimit": 10, "usedToday": 2, "remaining": 8 },
+    "text": { "dailyLimit": 20, "usedToday": 4, "remaining": 16 }
+  },
+  "limits": {
+    "maxFreeTrendDays": 30,
+    "allowDataExport": false,
+    "allowProThemes": false
+  },
+  "aiConsentGranted": true
+}
+```
+
+### POST /api/v1/entitlement/redeem
+
+核销官方兑换码（`bodytrace_promo_code`）升级或顺延 BodyTrace Pro 会员权益。
+
+请求体：
+
+```json
+{ "code": "BTPRO-2026-ABCD" }
+```
+
+- 单事务 `FOR UPDATE` 行锁校验兑换码存在、未过期且 `redeemedCount < maxRedemptions`，防止同一账号重复核销同一兑换码。
+- 若当前账号已有未到期的周期 Pro 权益，新增天数从现有 `currentPeriodEnd` 起顺延叠加；终身码直接升级为 `pro_lifetime`（`expiresAt: null`）。
+- 成功返回 `200`（结构同 `GET /api/v1/entitlement`）；兑换码无效、已过期、名额已满或已核销过返回 `400` / `409`。
+
+### POST /api/v1/entitlement/apple-verify
+
+校验 iOS 客户端 StoreKit 2 购买或恢复购买提交的签名交易凭证（JWS），幂等写入订阅账本并激活/更新 Pro 权益。
+
+请求体：
+
+```json
+{
+  "signedTransactionInfo": "<Apple StoreKit 2 JWS>",
+  "productId": "com.bodytrace.pro.yearly"
+}
+```
+
+- 服务端验证 Apple JWS 签名与 `bundleId` / 商品映射，按 `originalTransactionId`（`externalSubId` 唯一约束）绑定当前 `userId`：若同一 Apple 订阅已绑定至其他 BodyTrace 账号，返回 `409` 阻止跨账号刷取配额。
+- 按 `transactionId`（`externalEventId`）幂等记录 `bodytrace_subscription_event`，重复提交安全返回最新权益快照 `200`。
+
+### POST /api/v1/webhooks/apple
+
+免登录公开 Webhook 端点，供 Apple App Store Server Notifications V2 异步回调使用。请求体为 `{ "signedPayload": "<Apple JWS>" }`：
+
+- 验签后按 `notificationUUID` 幂等落入 `bodytrace_subscription_event`；
+- 自动同步续期（`DID_RENEW` / `SUBSCRIBED`）、扣款失败账单宽限期（`DID_FAIL_TO_RENEW` → `grace_period`）、到期（`EXPIRED` → `expired`）、关闭/开启自动续订（`DID_CHANGE_RENEWAL_STATUS`）以及退款/撤销回收（`REFUND` / `REVOKE` → `revoked`）。
+
 ## 数据管理与账号注销（records / account）
 
 ### DELETE /api/v1/records
@@ -902,3 +1210,145 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 使用桌面展示该入口时的 `linkId`、`bizDate` 与 `period`。按上海时间，00:00 起为 `early`，05:00 起为 `breakfast`，11:00 起为 `lunch`，15:00 起为 `tea`，17:00 起为 `dinner`，21:00 起为 `late`。两人均未分享、本人未分享、对方已分享、换绑、解绑或跨时段时返回 `409`，不发推送，不占额度。缺少参数返回 `400`。成功创建返回 `201`，原请求重放返回 `200`，不会重复推送。`409` 和 `429` 在可用时附带最新快照。App 主动捎话仍使用 `/api/v1/buddy/nudge`。
 
 升级时先应用 `0020_buddy_meal_time` 再启用后端。小组件必须采用新版邀请请求体。
+
+## 预留后台管理接口（admin）
+
+供后台管理系统审阅众包包装食品候选池（`bodytrace_food_submission`）、一键发布至公共参考库（`bodytrace_food_reference`），以及动态热配置云端托管 AI 模型网关与配额（`bodytrace_ai_runtime_config`）。
+
+**管理员鉴权（二选一）**：
+1. 独立管理端携带 `Authorization: Bearer <ADMIN_SECRET>`（常量时间比对服务端环境变量 `ADMIN_SECRET`）；
+2. 已登录管理员会话（`session.user.id` 位于环境变量 `ADMIN_USER_IDS` 逗号分隔白名单内，写操作沿用同源 `Origin` 校验）。
+
+未提供有效凭据返回 `401`，已登录但不在管理员白名单内返回 `403`。
+
+### GET /api/v1/admin/food-submissions
+
+查询众包包装食品候选列表。查询参数：
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `status` | 否 | `pending`（默认）/ `approved` / `rejected` |
+| `sort` | 否 | `popular`（默认，按 `submitCount DESC, updatedAt DESC` 优先展示高热度爆款食品）/ `recent`（按 `updatedAt DESC`） |
+| `limit` | 否 | `1–100` 的整数，默认 `50` |
+
+成功返回 `200 { submissions }`（每项含 `id`, `dedupeKey`, `name`, `brand`, `barcode`, `calories`, `protein`, `carbs`, `fat`, `sodiumMg`, `dietaryFiber`, `sugar`, `servingGrams`, `servingUnit`, `ingredients`, `captureSource`, `submitCount`, `status`, `publishedFoodCode`, `reviewedAt`, `reviewNote`, `createdAt`, `updatedAt`）。
+
+### POST /api/v1/admin/food-submissions/:id/approve
+
+审核通过一条候选记录，支持在请求体中微调规范化字段后原子写入/更新 `bodytrace_food_reference`（`source = "community"`）。所有覆写字段均可选：
+
+```json
+{
+  "name": "高蛋白鸡胸肉荞麦面包",
+  "brand": "盒马",
+  "aliases": "盒马荞麦鸡胸包",
+  "category": "包装烘焙（社区精选）",
+  "servingGrams": 65,
+  "servingUnit": "袋",
+  "searchBoost": 15,
+  "reviewNote": "已核对实物营养成分表"
+}
+```
+
+成功返回 `200 { submission, referenceFood }`；候选记录不存在返回 `404`。
+
+### POST /api/v1/admin/food-submissions/:id/reject
+
+驳回脏数据并保留其 `dedupeKey` 为 `rejected` 状态，阻止后续同款重复投递再次进入待审队列。请求体 `{ "reviewNote"?: "营养数值异常" }`（可选）。成功返回 `200 { submission }`；不存在返回 `404`。
+
+### GET /api/v1/admin/ai-config
+
+读取当前生效的云端托管 AI 运行时配置（`bodytrace_ai_runtime_config` 单行 `id = "default"` + `process.env` 环境变量 + 内置默认值三级融合结果）。
+
+**安全脱敏约定**：响应头携带 `Cache-Control: no-store`，**绝不在任何响应或日志中回显明文 API Key 或数据库密文**，密钥仅返回布尔配置状态、脱敏掩码与来源标识（`"db"` / `"env"` / `"none"`）。
+
+成功返回 `200`：
+
+```json
+{
+  "config": {
+    "aiEnabled": true,
+    "visionBaseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "visionBaseUrlOverride": null,
+    "visionApiKeyConfigured": true,
+    "visionApiKeyMasked": "sk-••••••9a2f",
+    "visionApiKeySource": "db",
+    "visionModel": "qwen3-vl-flash",
+    "visionModelOverride": null,
+    "proVisionModel": "qwen3-vl-plus",
+    "proVisionModelOverride": null,
+    "visionEnableThinking": false,
+    "textBaseUrl": "https://api.deepseek.com",
+    "textBaseUrlOverride": null,
+    "textApiKeyConfigured": true,
+    "textApiKeyMasked": "sk-••••••3c1b",
+    "textApiKeySource": "env",
+    "textModel": "deepseek-flash",
+    "textModelOverride": null,
+    "proTextModel": "deepseek-flash",
+    "proTextModelOverride": null,
+    "enableWebSearch": true,
+    "freeDailyVisionLimit": 10,
+    "freeDailyVisionLimitOverride": null,
+    "freeDailyTextLimit": 20,
+    "freeDailyTextLimitOverride": null,
+    "proDailyVisionLimit": 80,
+    "proDailyVisionLimitOverride": null,
+    "proDailyTextLimit": 150,
+    "proDailyTextLimitOverride": null,
+    "perMinuteLimit": 6,
+    "perMinuteLimitOverride": null,
+    "configSource": "db",
+    "updatedBy": "admin_secret",
+    "updatedAt": "2026-12-14T16:10:00.000Z"
+  }
+}
+```
+
+### PUT /api/v1/admin/ai-config
+
+局部热更新云端 AI 运行时配置（行锁事务写入 `bodytrace_ai_runtime_config`，写库成功后立即刷新本进程 15 秒内存缓存，其他工作进程在 ≤15 秒内自动同步）。所有字段均可选（未知多余字段返回 `400`）：
+
+| 字段 | 类型与校验 | 局部更新与回退语义 |
+| --- | --- | --- |
+| `aiEnabled` | `boolean` | 全局紧急熔断开关；设为 `false` 时 `/api/v1/ai/{food-label,estimate,prefill-food}` 在扣配额前返回 `503 AI_UNCONFIGURED` |
+| `visionBaseUrl` / `textBaseUrl` | `string \| null`（`≤ 512`） | 非空时执行严格防 SSRF 校验（必须 `https://`，禁凭据、`?`、`#`、`..` 及一切 `localhost`/`*.local`/私网/环回/`169.254.169.254` 云元数据与 IPv6 映射内网段）；传 `null` 或 `""` 清空数据库覆盖并回退 `.env` |
+| `visionApiKey` / `textApiKey` | `string \| null`（`≤ 512`） | 省略（`undefined`）保持原库内密文不变；传非空明文则经 `AI_CONFIG_ENCRYPTION_KEY \|\| BETTER_AUTH_SECRET` 派生的 32 字节密钥以 `AES-256-GCM`（`v1:<ivHex>:<tagHex>:<cipherHex>`）加密落库；传 `null` 或 `""` 清空数据库密钥并自动回退 `.env`；禁止误传含 `••` 的脱敏掩码 |
+| `visionModel` / `proVisionModel` / `textModel` / `proTextModel` | `string \| null`（`≤ 128`） | 非空更新模型标识；传 `null` 或 `""` 清空数据库覆盖并回退 `.env` / 内置默认模型 |
+| `visionEnableThinking` | `boolean` | 视觉多模态推理思考链开关（默认 `false`） |
+| `enableWebSearch` | `boolean` | 文本估算与食物帮填联网检索开关（默认 `true`） |
+| `freeDailyVisionLimit` / `freeDailyTextLimit` / `proDailyVisionLimit` / `proDailyTextLimit` | `int \| null`（`1–100000`） | 非空时动态覆盖对应档位每日配额（同步反映在 `GET /api/v1/entitlement` 与扣费行锁桶）；传 `null` 回退 `.env` |
+| `perMinuteLimit` | `int \| null`（`1–10000`） | 非空时动态覆盖单用户每分钟突发防刷上限；传 `null` 回退 `.env`（默认 `6`） |
+
+成功返回 `200 { config }`（脱敏结构同 `GET /api/v1/admin/ai-config`）。
+
+### POST /api/v1/admin/ai-config/test
+
+向目标视觉或文本模型的 OpenAI 兼容 `chat/completions` 接口发送一次极轻量连通性探测（`max_tokens: 16`, `messages: [{ role: "user", content: "Reply with OK." }]`，关闭思考链并禁止自动跟随 HTTP 重定向）。
+
+请求体：
+
+```json
+{
+  "target": "vision",
+  "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  "model": "qwen3-vl-plus"
+}
+```
+
+- `target`：必填，`"vision"` 或 `"text"`；
+- `baseUrl`、`model`、`apiKey`：均可选。未传 `apiKey` 时自动复用当前已生效的数据库或 `.env` 密钥，支持后台「不重填密钥直接测试新模型名」；`baseUrl` 同样强制执行防 SSRF 校验。
+
+探测成功返回 `200`：
+
+```json
+{
+  "ok": true,
+  "target": "vision",
+  "endpoint": "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+  "model": "qwen3-vl-plus",
+  "latencyMs": 318
+}
+```
+
+参数非法（如 SSRF 违规 URL 或未配置密钥）返回 `400 { ok: false, code, error }`；上游鉴权失败、模型不存在或超时返回 `502 { ok: false, target, endpoint, model, latencyMs, upstreamStatus, code: "AI_PROBE_FAILED", error }`（任何反射密钥片段均自动脱敏）。

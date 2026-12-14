@@ -1,6 +1,6 @@
 /**
  * GET  /api/v1/meals?date=YYYY-MM-DD  某天的全部饮食记录
- * POST /api/v1/meals                  添加记录（按 foodId 或一次性每 100g 营养快照）
+ * POST /api/v1/meals                  添加记录（支持个人库 foodId、公共参考库 referenceCode 或一次性每 100g 营养快照）
  * DELETE /api/v1/meals                按已确认的餐次版本清空食物和照片
  */
 import { getSession, requireSession, unauthorized, invalidBody } from "@/lib/api-auth";

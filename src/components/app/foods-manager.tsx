@@ -52,8 +52,15 @@ export function FoodsManager({
   const [aiHint, setAiHint] = useState("");
   const [busy, setBusy] = useState(false);
 
-  // 前端本地过滤即可（个人食物库量级很小）
-  const filtered = initialFoods.filter((f) => f.name.includes(q.trim()) && (!onlyFavorites || f.isFavorite));
+  // 前端本地过滤即可（个人食物库量级很小），同时匹配名称与品牌
+  const keyword = q.trim().toLowerCase();
+  const filtered = initialFoods.filter(
+    (f) =>
+      (!keyword ||
+        f.name.toLowerCase().includes(keyword) ||
+        (f.brand ? f.brand.toLowerCase().includes(keyword) : false)) &&
+      (!onlyFavorites || f.isFavorite),
+  );
 
   function openCreate() {
     setEditing(null);
@@ -180,7 +187,11 @@ export function FoodsManager({
                       <p className="mt-0.5 break-words text-xs leading-4 text-muted-foreground">{f.brand}</p>
                     )}
                     {f.servingGrams != null && (
-                      <p className="mt-0.5 text-xs tabular-nums text-muted-foreground">一份 {f.servingGrams} g</p>
+                      <p className="mt-0.5 text-xs tabular-nums text-muted-foreground">
+                        {"servingUnit" in f && f.servingUnit
+                          ? `1${f.servingUnit} ${f.servingGrams} g`
+                          : `一份 ${f.servingGrams} g`}
+                      </p>
                     )}
                   </div>
                   <div className="flex shrink-0">

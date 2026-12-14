@@ -13,8 +13,6 @@ import { api, ApiError } from "@/lib/api-client";
 import { withRequestTimeout } from "@/lib/request-timeout";
 import { MEAL_LABELS, MEAL_ORDER, type MealType } from "@/lib/nutrition";
 import {
-  findReferenceCopy,
-  referenceFoodValues,
   useReferenceFoodSearch,
   type ReferenceFood,
 } from "@/lib/reference-food-client";
@@ -302,24 +300,24 @@ export function EditorialFoodChest({
     });
   }
 
-  async function cloneAndLogReference(ref: ReferenceFood) {
+  function recordReferenceMeal(ref: Pick<ReferenceFood, "foodCode" | "name">, grams: number) {
+    return postForReview(
+      "/api/v1/meals",
+      { date, mealType: targetMeal, referenceCode: ref.foodCode, grams },
+      "entry",
+      {
+        message: `${date} ${mealLabel}「${ref.name}」${grams}g 的保存结果待确认。`,
+        href: `/diary?date=${date}#meal-${targetMeal}`,
+        label: "查看当天餐次并核对",
+      },
+    );
+  }
+
+  async function logReferenceFood(ref: ReferenceFood) {
     if (!canRecord) return;
     await write.run(`ref-${ref.id}`, async () => {
-      let targetFood = findReferenceCopy(myFoods, ref);
-      if (!targetFood) {
-        const { foods } = await withRequestTimeout(signal => api<{ foods: Food[] }>(
-          `/api/v1/foods?q=${encodeURIComponent(ref.name)}`, { signal },
-        ));
-        targetFood = findReferenceCopy(foods, ref);
-      }
-      const cloned = !targetFood;
-      targetFood ??= await createFood(referenceFoodValues(ref));
-      const entry = await recordMeal(targetFood, refGrams);
-      toast.success(
-        cloned
-          ? `已转存至食物库并记入${mealLabel}：${entry.name} ${entry.grams}g`
-          : `已记入${mealLabel}：${entry.name} ${entry.grams}g`,
-      );
+      const entry = await recordReferenceMeal(ref, refGrams);
+      toast.success(`已记入${mealLabel}：${entry.name} ${entry.grams}g`);
       onLogged?.();
       router.refresh();
     });
@@ -372,7 +370,13 @@ export function EditorialFoodChest({
 
   const personalMatches = refQ.trim()
     ? myFoods
-        .filter((f) => f.name.toLowerCase().includes(refQ.trim().toLowerCase()))
+        .filter((f) => {
+          const keyword = refQ.trim().toLowerCase();
+          return (
+            f.name.toLowerCase().includes(keyword) ||
+            (f.brand ? f.brand.toLowerCase().includes(keyword) : false)
+          );
+        })
         .slice(0, 4)
     : [];
 
@@ -388,7 +392,7 @@ export function EditorialFoodChest({
       if (personalMatches.length > 0) {
         void logMyFood(personalMatches[0]);
       } else if (visibleRefResults.length > 0) {
-        void cloneAndLogReference(visibleRefResults[0]);
+        void logReferenceFood(visibleRefResults[0]);
       }
     }
   }
@@ -580,7 +584,9 @@ export function EditorialFoodChest({
                     ) : null}
                     <span>{f.name}</span>
                     <span className="font-mono text-muted-foreground">
-                      {f.servingGrams ?? 100}g
+                      {f.servingGrams != null && "servingUnit" in f && f.servingUnit
+                        ? `1${f.servingUnit} ${f.servingGrams}g`
+                        : `${f.servingGrams ?? 100}g`}
                     </span>
                   </motion.button>
                 );
@@ -875,7 +881,7 @@ export function EditorialFoodChest({
                       className="h-8 rounded-xl px-3 text-xs font-semibold"
                     >
                       <Sparkles className="size-3.5" aria-hidden />
-                      让 DeepSeek 估算「{refQ.trim().slice(0, 12)}」
+                      用 AI 估算「{refQ.trim().slice(0, 12)}」
                     </Button>
                     <Button
                       type="button"
@@ -951,7 +957,7 @@ export function EditorialFoodChest({
                           whileTap={{ scale: 0.94 }}
                           transition={TAP_SPRING}
                           disabled={!canRecord || writeBlocked}
-                          onClick={() => void cloneAndLogReference(r)}
+                          onClick={() => void logReferenceFood(r)}
                           className="shrink-0 rounded-lg border bg-card px-2.5 py-1.5 font-mono font-medium transition-colors hover:border-primary disabled:opacity-45"
                         >
                           {isBusy ? "入账中…" : `+ ${refGrams}g 入账`}

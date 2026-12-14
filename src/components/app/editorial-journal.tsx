@@ -227,7 +227,7 @@ export function EditorialJournal({
           <DialogHeader>
             <DialogTitle>记入{MEAL_LABELS[targetMeal]}</DialogTitle>
             <DialogDescription>
-              点击食物胶囊、检索《中国食物成分表》，或切到「AI 估算」用 DeepSeek 估算营养。
+              点击食物胶囊、检索《中国食物成分表》，或切到「AI 估算」描述菜品快速估算营养。
             </DialogDescription>
           </DialogHeader>
           <EditorialFoodChest

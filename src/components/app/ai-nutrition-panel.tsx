@@ -5,7 +5,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  KeyRound,
   Loader2,
   RotateCcw,
   Send,
@@ -18,32 +17,43 @@ import { toast } from "sonner";
 import { useIsPresent } from "motion/react";
 import type { Food } from "@/db/schema";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { api } from "@/lib/api-client";
 import {
   DeepSeekClientError,
+  acceptAiConsent,
+  clearLegacyDeepSeekStorage,
   estimateNutritionWithDeepSeek,
-  extractReferenceSearchTerms,
   prefillFoodWithDeepSeek,
+  type AiQuotaInfo,
   type DeepSeekChatTurn,
-  type ReferenceContextItem,
   type WebSearchSource,
 } from "@/lib/deepseek-client";
 import { MEAL_LABELS, round1, scaleMacro, type MealType } from "@/lib/nutrition";
 import {
-  draftCommitPayload, makeEditableDraft, revisePendingDrafts,
-  type AiDraftCommitPayload, type EditableDraft,
+  draftCommitPayload,
+  makeEditableDraft,
+  revisePendingDrafts,
+  type AiDraftCommitPayload,
+  type EditableDraft,
 } from "@/lib/nutrition-drafts";
-import {
-  DeepSeekConfigForm,
-  dispatchOpenDeepSeekConfig,
-  useDeepSeekConfig,
-} from "./deepseek-config-dialog";
 
 const STARTER_PROMPTS = [
   "一碗兰州牛肉面，少放辣油",
   "霸王茶姬伯牙绝弦中杯三分糖",
   "午饭：2个水煮蛋、半碗米饭、一盘番茄炒蛋",
+] as const;
+
+const AI_PRIVACY_HIGHLIGHTS = [
+  "仅在您主动发起估算或食物帮填时，通过 HTTPS 发送食物描述及必要的食物库营养参考；",
+  "服务端剥离账号身份（不含 userId 与手机号），匿名调用中国境内合规商业大模型，即用即焚且零训练留存；",
+  "严格物理隔离，绝不读取或发送任何健康同步与身体测量数据。",
 ] as const;
 
 type ChatMessage = {
@@ -54,6 +64,8 @@ type ChatMessage = {
   quickReplies?: string[];
   superseded?: boolean;
   error?: string;
+  quotaExceeded?: boolean;
+  quota?: AiQuotaInfo;
   sourcePrompt?: string;
   webSources?: WebSearchSource[];
 };
@@ -70,42 +82,7 @@ function clampField(raw: string, min: number, max: number, fallback: number): nu
   return round1(Math.min(max, Math.max(min, num)));
 }
 
-async function fetchReferenceContext(message: string, externalSignal: AbortSignal): Promise<ReferenceContextItem[]> {
-  const terms = extractReferenceSearchTerms(message);
-  if (terms.length === 0) return [];
-  const controller = new AbortController();
-  const onAbort = () => controller.abort();
-  externalSignal.addEventListener("abort", onAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(), 2_500);
-  try {
-    const settled = await Promise.allSettled(
-      terms.map((term) =>
-        api<{ foods: ReferenceContextItem[] }>(
-          `/api/v1/foods/reference?q=${encodeURIComponent(term)}`,
-          { signal: controller.signal },
-        ),
-      ),
-    );
-    const seen = new Set<string>();
-    const combined: ReferenceContextItem[] = [];
-    for (const item of settled) {
-      if (item.status !== "fulfilled") continue;
-      for (const ref of item.value.foods.slice(0, 4)) {
-        if (!seen.has(ref.foodCode)) {
-          seen.add(ref.foodCode);
-          combined.push(ref);
-        }
-      }
-    }
-    return combined.slice(0, 10);
-  } finally {
-    clearTimeout(timer);
-    externalSignal.removeEventListener("abort", onAbort);
-  }
-}
-
 export function AiNutritionPanel({
-  userId,
   date,
   canRecord,
   targetMeal,
@@ -117,7 +94,7 @@ export function AiNutritionPanel({
   onCommitDraft,
   onFallbackCustomFood,
 }: {
-  userId: string;
+  userId?: string;
   date: string;
   canRecord: boolean;
   targetMeal: MealType;
@@ -129,26 +106,29 @@ export function AiNutritionPanel({
   onCommitDraft: (key: string, payload: AiDraftCommitPayload, onFoodSaved: (food: Food) => void) => Promise<string | null>;
   onFallbackCustomFood: (initialName: string) => void;
 }) {
-  const config = useDeepSeekConfig(userId);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [generating, setGenerating] = useState(false);
   const [stageText, setStageText] = useState("");
   const [showNotice, setShowNotice] = useState(true);
+  const [quota, setQuota] = useState<AiQuotaInfo | null>(null);
+  const [consentPromptText, setConsentPromptText] = useState<string | null>(null);
+  const [acceptingConsent, setAcceptingConsent] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const lastConsumedPromptIdRef = useRef<number>(0);
-  const latestEstimate = messages.findLast(message => message.drafts !== undefined);
+  const latestEstimate = messages.findLast((message) => message.drafts !== undefined);
   const latestDrafts = latestEstimate?.drafts;
-  const revisePending = latestDrafts?.some(draft => draft.loggedSummary || draft.savedFood) ?? false;
-  const promptBlocked = generating || writeBlocked;
+  const revisePending = latestDrafts?.some((draft) => draft.loggedSummary || draft.savedFood) ?? false;
+  const promptBlocked = generating || acceptingConsent || writeBlocked;
 
   useEffect(() => {
+    clearLegacyDeepSeekStorage();
     return () => {
       abortRef.current?.abort();
     };
-  }, [config]);
+  }, []);
 
   const scrollToBottom = useCallback(() => {
     requestAnimationFrame(() => {
@@ -159,65 +139,69 @@ export function AiNutritionPanel({
   }, []);
 
   const sendPrompt = useCallback(
-    async (rawText: string) => {
+    async (rawText: string, options?: { skipUserBubble?: boolean }) => {
       const text = rawText.trim();
       if (!text || promptBlocked || abortRef.current) return;
-      if (!config) {
-        setInput(text);
-        return;
-      }
 
       setInput("");
+      setConsentPromptText(null);
       const controller = new AbortController();
       abortRef.current = controller;
       setGenerating(true);
-      setStageText("正在检索食物库与官方成分表…");
+      setStageText("云端 AI 正在检索食物库并估算营养…");
 
       // 当前清单使用本地编号，供模型区分份量修订、删除和新增。
-      const rounds = messages.slice(messages.findLastIndex(m => m.drafts?.length === 0) + 1)
-        .filter(m => m.drafts?.length).slice(revisePending ? -1 : -3);
-      const history = rounds.flatMap<DeepSeekChatTurn>(round => [
+      const rounds = messages
+        .slice(messages.findLastIndex((m) => m.drafts?.length === 0) + 1)
+        .filter((m) => m.drafts?.length)
+        .slice(revisePending ? -1 : -3);
+      const history = rounds.flatMap<DeepSeekChatTurn>((round) => [
         { role: "user", content: round.sourcePrompt ?? "当前食物清单" },
-        { role: "assistant", content: JSON.stringify({
-          reply: round.text,
-          items: round.drafts?.map(draft => ({
-            previousDraftId: round === latestEstimate ? draft.localId : undefined,
-            name: draft.name, grams: draft.grams, saved: Boolean(draft.loggedSummary),
-            source: draft.source, matchedFoodId: draft.matchedFoodId, matchedReferenceCode: draft.matchedReferenceCode,
-            per100g: draft.per100g, servingGrams: draft.servingGrams, assumption: draft.assumption,
-          })),
-        }) },
+        {
+          role: "assistant",
+          content: JSON.stringify({
+            reply: round.text,
+            items: round.drafts?.map((draft) => ({
+              previousDraftId: round === latestEstimate ? draft.localId : undefined,
+              name: draft.name,
+              grams: draft.grams,
+              saved: Boolean(draft.loggedSummary),
+              source: draft.source,
+              matchedFoodId: draft.matchedFoodId,
+              matchedReferenceCode: draft.matchedReferenceCode,
+              per100g: draft.per100g,
+              servingGrams: draft.servingGrams,
+              assumption: draft.assumption,
+            })),
+          }),
+        },
       ]);
 
-      const userMsgId = makeLocalId();
-      setMessages((prev) => [...prev, { id: userMsgId, role: "user", text }]);
+      if (!options?.skipUserBubble) {
+        const userMsgId = makeLocalId();
+        setMessages((prev) => [...prev, { id: userMsgId, role: "user", text }]);
+      }
       scrollToBottom();
 
       try {
-        const referenceFoods = await fetchReferenceContext(text, controller.signal);
-        if (controller.signal.aborted) return;
-
-        setStageText(`正在通过 DeepSeek 搜索网页并估算营养（${config.model}）…`);
-        scrollToBottom();
-
         const result = await estimateNutritionWithDeepSeek({
-          config,
           userMessage: text,
           previousDrafts: latestDrafts,
           history,
           myFoods,
-          referenceFoods,
           signal: controller.signal,
         });
         if (controller.signal.aborted) return;
 
+        if (result.quota) {
+          setQuota(result.quota);
+        }
+
         const drafts = latestDrafts?.length
           ? revisePendingDrafts(latestDrafts, result.items, makeLocalId)
-          : result.items.map(item => makeEditableDraft(item, makeLocalId()));
+          : result.items.map((item) => makeEditableDraft(item, makeLocalId()));
         setMessages((prev) => [
-          ...prev.map((m) =>
-            m.drafts ? { ...m, superseded: true } : m,
-          ),
+          ...prev.map((m) => (m.drafts ? { ...m, superseded: true } : m)),
           {
             id: makeLocalId(),
             role: "assistant",
@@ -235,6 +219,24 @@ export function AiNutritionPanel({
           setMessages((prev) => [
             ...prev,
             { id: makeLocalId(), role: "assistant", text: "已停止生成。你可以补充描述后重新估算。" },
+          ]);
+        } else if (err instanceof DeepSeekClientError && err.isConsentRequired) {
+          setConsentPromptText(text);
+        } else if (err instanceof DeepSeekClientError && err.isQuotaExceeded) {
+          if (err.quota) {
+            setQuota(err.quota);
+          }
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: makeLocalId(),
+              role: "assistant",
+              text: "",
+              error: err.message,
+              quotaExceeded: true,
+              quota: err.quota,
+              sourcePrompt: text,
+            },
           ]);
         } else {
           setMessages((prev) => [
@@ -257,8 +259,34 @@ export function AiNutritionPanel({
         }
       }
     },
-    [config, promptBlocked, myFoods, messages, latestDrafts, latestEstimate, revisePending, scrollToBottom],
+    [promptBlocked, myFoods, messages, latestDrafts, latestEstimate, revisePending, scrollToBottom],
   );
+
+  async function handleConfirmConsent() {
+    if (acceptingConsent || !consentPromptText) return;
+    const pendingText = consentPromptText;
+    setAcceptingConsent(true);
+    try {
+      await acceptAiConsent({ version: 1 });
+      setConsentPromptText(null);
+      setAcceptingConsent(false);
+      // 授权完成后自动无缝继续刚才的估算请求
+      setTimeout(() => {
+        void sendPrompt(pendingText, { skipUserBubble: true });
+      }, 0);
+    } catch (err) {
+      setAcceptingConsent(false);
+      toast.error(err instanceof Error ? err.message : "知情确认提交失败，请稍后重试");
+    }
+  }
+
+  function handleDismissConsent() {
+    if (acceptingConsent) return;
+    if (consentPromptText) {
+      setInput(consentPromptText);
+    }
+    setConsentPromptText(null);
+  }
 
   // 承接从「查库入账」无结果跳转过来的估算词
   useEffect(() => {
@@ -277,6 +305,7 @@ export function AiNutritionPanel({
     abortRef.current = null;
     setGenerating(false);
     setStageText("");
+    setConsentPromptText(null);
     setMessages([]);
   }
 
@@ -302,9 +331,12 @@ export function AiNutritionPanel({
       toast.error("请填写食物名称");
       return null;
     }
-    const summary = await onCommitDraft(`ai-${draft.localId}`, draftCommitPayload(draft, myFoods), food => {
-      updateDraft(msgId, draft.localId, d => ({
-        ...d, savedFood: food, matchedFoodId: food.id, saveToLibrary: false,
+    const summary = await onCommitDraft(`ai-${draft.localId}`, draftCommitPayload(draft, myFoods), (food) => {
+      updateDraft(msgId, draft.localId, (d) => ({
+        ...d,
+        savedFood: food,
+        matchedFoodId: food.id,
+        saveToLibrary: false,
       }));
     });
     if (summary) {
@@ -317,64 +349,34 @@ export function AiNutritionPanel({
     const targets = drafts.filter((d) => d.selected && !d.loggedSummary);
     if (targets.length === 0 || writeBlocked) return;
     for (const draft of targets) {
-      if (!await commitSingleDraft(msgId, draft)) break;
+      if (!(await commitSingleDraft(msgId, draft))) break;
     }
   }
 
   const mealLabel = MEAL_LABELS[targetMeal];
 
-  /* ---------------- 状态 1：未配置本地 DeepSeek Key 的内联引导 ---------------- */
-  if (!config) {
-    return (
-      <div className="space-y-3.5 text-xs">
-        <div className="space-y-1.5">
-          <span className="inline-flex items-center gap-1 rounded-full border border-primary/20 bg-secondary px-2.5 py-0.5 text-[11px] font-semibold text-secondary-foreground">
-            <ShieldCheck className="size-3" aria-hidden />
-            仅保存在当前浏览器本地
-          </span>
-          <h4 className="text-sm font-bold">填写你的 DeepSeek 官方配置即可开始估算</h4>
-          <p className="leading-5 text-muted-foreground">
-            请求由浏览器直连 DeepSeek 官方接口，API Key 与 Base URL 仅保存在本机浏览器（
-            <code className="font-mono">localStorage</code>
-            ），不经 BodyTrace 服务器；<strong className="text-foreground">退出登录时自动清除</strong>。
-          </p>
-        </div>
-
-        {input.trim() && (
-          <div className="rounded-xl border border-chart-3/40 bg-chart-3/10 px-3 py-2 text-[11px] text-foreground">
-            待估算内容已保留：<strong>「{input.trim()}」</strong>，保存配置后即可直接发送。
-          </div>
-        )}
-
-        <div className="rounded-2xl border bg-background p-3.5">
-          <DeepSeekConfigForm
-            userId={userId}
-            initialConfig={null}
-            compact
-          />
-        </div>
-      </div>
-    );
-  }
-
-  /* ---------------- 状态 2：已配置本地密钥的对话与草稿卡流 ---------------- */
   return (
     <div className="flex min-h-[420px] flex-col xl:max-h-[calc(100svh-14.5rem)]">
-      {/* 顶部状态栏：官方直连标识 + 新对话 + 修改密钥 */}
+      {/* 顶部状态栏：云端托管标识 + 剩余额度提示 + 新对话 */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-background px-3 py-2 text-[11px]">
-        <button
-          type="button"
-          onClick={() => dispatchOpenDeepSeekConfig()}
-          className="inline-flex min-w-0 items-center gap-1.5 font-medium text-muted-foreground transition-colors hover:text-foreground"
-          title="查看或修改本地 DeepSeek 官方配置"
-        >
+        <div className="inline-flex min-w-0 items-center gap-1.5 font-medium text-muted-foreground">
           <span className="size-1.5 shrink-0 rounded-full bg-primary" aria-hidden />
-          <span className="truncate font-mono">
-            官方直连 · {config.model}
-          </span>
-        </button>
+          <span className="truncate">云端托管 AI · 匿名零训练留存</span>
+        </div>
 
         <div className="flex shrink-0 items-center gap-2.5">
+          {quota && (
+            <span
+              className={`rounded-full border px-2 py-0.5 font-mono text-[10px] tabular-nums ${
+                quota.remaining <= 3
+                  ? "border-chart-3/45 bg-chart-3/15 text-foreground"
+                  : "border-primary/20 bg-secondary text-secondary-foreground"
+              }`}
+              title={`每日北京时间 00:00 自动恢复（今日限额 ${quota.dailyLimit} 次）`}
+            >
+              今日余 {quota.remaining}/{quota.dailyLimit} 次
+            </span>
+          )}
           {messages.length > 0 && (
             <button
               type="button"
@@ -386,26 +388,15 @@ export function AiNutritionPanel({
               新对话
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => dispatchOpenDeepSeekConfig()}
-            className="inline-flex items-center gap-1 font-semibold text-primary hover:underline"
-          >
-            <KeyRound className="size-3" aria-hidden />
-            修改密钥
-          </button>
         </div>
       </div>
 
       {/* 可滚动对话流 */}
-      <div
-        ref={scrollRef}
-        className="mt-3 flex-1 space-y-3 overflow-y-auto pr-1"
-      >
+      <div ref={scrollRef} className="mt-3 flex-1 space-y-3 overflow-y-auto pr-1">
         {showNotice && (
           <div className="flex items-start justify-between gap-2 rounded-xl border bg-background px-3 py-2 text-[11px] leading-4 text-muted-foreground">
             <span>
-              每次估算都会调用 DeepSeek 网页搜索。搜索词来自本次描述和当前草稿食物名，超长时会额外调用一次模型提取食品和品牌。搜索有结果时按次计费，提取和估算按模型用量计费。生成草稿时还会发送相关对话、匹配的个人食物（编号、名称、营养值、份量）及公开成分表数据。
+              无需配置 API Key，直接输入菜品即可估算。请求经由 BodyTrace 云端网关匿名处理，绝不包含账号身份与身体测量数据，命中个人食物库和《中国食物成分表》时优先复用权威数值。
             </span>
             <button
               type="button"
@@ -424,7 +415,7 @@ export function AiNutritionPanel({
           </div>
         )}
 
-        {messages.length === 0 ? (
+        {messages.length === 0 && !consentPromptText ? (
           <div className="space-y-3 py-3">
             <div className="space-y-1">
               <p className="text-sm font-bold">告诉我你吃了什么，我来帮你算营养</p>
@@ -467,7 +458,35 @@ export function AiNutritionPanel({
 
             return (
               <div key={msg.id} className="space-y-2.5">
-                {msg.error ? (
+                {msg.quotaExceeded ? (
+                  <div
+                    role="status"
+                    className="space-y-2.5 rounded-2xl rounded-tl-sm border border-chart-3/45 bg-chart-3/10 p-3.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="font-semibold text-foreground">今日免费 AI 估算次数已用完</p>
+                      {msg.quota && (
+                        <span className="rounded-full border border-chart-3/40 bg-background px-2 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground">
+                          今日剩余 {msg.quota.remaining}/{msg.quota.dailyLimit} 次
+                        </span>
+                      )}
+                    </div>
+                    <p className="leading-5 text-muted-foreground">
+                      {msg.error || "每日免费额度将于北京时间明日 00:00 自动恢复满额。你仍可随时检索《中国食物成分表》或手动新建食物。"}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => onFallbackCustomFood((msg.sourcePrompt ?? "").slice(0, 24))}
+                        className="h-8 text-xs"
+                      >
+                        改用手动新建食物
+                      </Button>
+                    </div>
+                  </div>
+                ) : msg.error ? (
                   <div
                     role="alert"
                     className="space-y-2.5 rounded-2xl rounded-tl-sm border border-destructive/40 bg-background p-3.5 text-xs"
@@ -490,15 +509,6 @@ export function AiNutritionPanel({
                         type="button"
                         variant="outline"
                         size="sm"
-                        onClick={() => dispatchOpenDeepSeekConfig()}
-                        className="h-8 text-xs"
-                      >
-                        检查本地配置
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
                         onClick={() => onFallbackCustomFood((msg.sourcePrompt ?? "").slice(0, 24))}
                         className="h-8 text-xs"
                       >
@@ -509,20 +519,27 @@ export function AiNutritionPanel({
                 ) : (
                   <div className="rounded-2xl rounded-tl-sm border bg-background px-3.5 py-2.5 text-xs leading-5">
                     {msg.text}
-                    {msg.webSources && (msg.webSources.length ? (
+                    {msg.webSources && msg.webSources.length > 0 && (
                       <details className="mt-2 text-muted-foreground">
-                        <summary className="cursor-pointer">查看本轮检索到的网页（{msg.webSources.length}）</summary>
+                        <summary className="cursor-pointer">
+                          查看本轮检索到的参考网页（{msg.webSources.length}）
+                        </summary>
                         <ul className="mt-1 list-disc space-y-1 pl-4">
                           {msg.webSources.map(({ title, url }, index) => (
                             <li key={`${index}-${url}`}>
-                              <a href={url} target="_blank" rel="noopener noreferrer" className="break-words underline">{title || url}</a>
+                              <a
+                                href={url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="break-words underline"
+                              >
+                                {title || url}
+                              </a>
                             </li>
                           ))}
                         </ul>
                       </details>
-                    ) : (
-                      <p className="mt-2 text-muted-foreground">本轮网页搜索无结果。</p>
-                    ))}
+                    )}
                   </div>
                 )}
 
@@ -538,7 +555,9 @@ export function AiNutritionPanel({
                       const scaled = scaleMacro(draft.per100g, draft.grams);
                       const isLogged = Boolean(draft.loggedSummary);
                       const isSavingThis = loggingKey === `ai-${draft.localId}`;
-                      const linkedFood = draft.matchedFoodId ? draftCommitPayload(draft, myFoods).matchedFoodId : null;
+                      const linkedFood = draft.matchedFoodId
+                        ? draftCommitPayload(draft, myFoods).matchedFoodId
+                        : null;
                       const futurePersonalOnly = !canRecord && Boolean(linkedFood);
                       const locked = isLogged || isSavingThis || isSuperseded || writeBlocked || generating;
 
@@ -549,12 +568,13 @@ export function AiNutritionPanel({
                         { label: "1.5份", grams: Math.min(5000, Math.round(baseServing * 1.5)) },
                       ];
 
-                      const badgeText =
-                        draft.matchedFoodId
-                          ? linkedFood ? "我的食物库" : "本次修改"
-                          : draft.source === "reference"
-                            ? "官方成分表"
-                            : "AI 估算 · 参考";
+                      const badgeText = draft.matchedFoodId
+                        ? linkedFood
+                          ? "我的食物库"
+                          : "本次修改"
+                        : draft.source === "reference"
+                          ? "官方成分表"
+                          : "AI 估算 · 参考";
                       const badgeClass =
                         draft.source === "ai"
                           ? "border-chart-3/40 bg-chart-3/15 text-foreground"
@@ -622,7 +642,10 @@ export function AiNutritionPanel({
                                     ...d,
                                     gramsText: raw,
                                     grams:
-                                      raw.trim() !== "" && Number.isFinite(parsed) && parsed >= 1 && parsed <= 5000
+                                      raw.trim() !== "" &&
+                                      Number.isFinite(parsed) &&
+                                      parsed >= 1 &&
+                                      parsed <= 5000
                                         ? round1(parsed)
                                         : d.grams,
                                   }));
@@ -762,7 +785,10 @@ export function AiNutritionPanel({
                                             ...d,
                                             [field.textKey]: raw,
                                             per100g:
-                                              raw.trim() !== "" && Number.isFinite(num) && num >= 0 && num <= field.max
+                                              raw.trim() !== "" &&
+                                              Number.isFinite(num) &&
+                                              num >= 0 &&
+                                              num <= field.max
                                                 ? { ...d.per100g, [field.macroKey]: round1(num) }
                                                 : d.per100g,
                                           }));
@@ -884,6 +910,61 @@ export function AiNutritionPanel({
           })
         )}
 
+        {/* 首次触发 403 AI_CONSENT_REQUIRED 时的内联知情确认卡 */}
+        {consentPromptText && (
+          <div
+            role="region"
+            aria-label="云端 AI 数据处理知情确认"
+            className="space-y-3 rounded-2xl border border-primary/30 bg-card p-4 text-xs shadow-xs"
+          >
+            <div className="space-y-1">
+              <span className="inline-flex items-center gap-1 rounded-full border border-primary/20 bg-secondary px-2.5 py-0.5 text-[11px] font-semibold text-secondary-foreground">
+                <ShieldCheck className="size-3" aria-hidden />
+                首次使用知情确认
+              </span>
+              <h4 className="pt-1 text-sm font-bold">开启云端 AI 营养估算</h4>
+              <p className="text-[11px] leading-5 text-muted-foreground">
+                在为你估算「{consentPromptText.slice(0, 28)}」前，请确认以下数据处理承诺（确认后跨设备同步生效，后续不再打扰）：
+              </p>
+            </div>
+
+            <ul className="list-disc space-y-1.5 pl-4 text-[11px] leading-5 text-muted-foreground">
+              {AI_PRIVACY_HIGHLIGHTS.map((item) => (
+                <li key={item}>{item}</li>
+              ))}
+            </ul>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <Button
+                type="button"
+                size="sm"
+                disabled={acceptingConsent}
+                onClick={() => void handleConfirmConsent()}
+                className="h-8 rounded-xl px-3.5 text-xs font-semibold"
+              >
+                {acceptingConsent ? (
+                  <>
+                    <Loader2 className="size-3 animate-spin" aria-hidden />
+                    确认中…
+                  </>
+                ) : (
+                  "同意并继续估算"
+                )}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={acceptingConsent}
+                onClick={handleDismissConsent}
+                className="h-8 rounded-xl px-3 text-xs"
+              >
+                暂不使用
+              </Button>
+            </div>
+          </div>
+        )}
+
         {generating && (
           <div className="space-y-2">
             <div
@@ -892,7 +973,7 @@ export function AiNutritionPanel({
               className="inline-flex items-center gap-2 rounded-2xl rounded-tl-sm border bg-background px-3.5 py-2.5 text-xs text-muted-foreground"
             >
               <Loader2 className="size-3.5 animate-spin text-primary" aria-hidden />
-              <span>{stageText || "DeepSeek 正在估算…"}</span>
+              <span>{stageText || "云端 AI 正在估算…"}</span>
             </div>
             <div className="space-y-2 rounded-2xl border bg-card p-3.5" aria-hidden>
               <div className="h-3.5 w-2/5 animate-pulse rounded bg-muted" />
@@ -925,7 +1006,7 @@ export function AiNutritionPanel({
           rows={1}
           value={input}
           disabled={promptBlocked}
-          aria-label="输入食物描述让 DeepSeek 估算热量与营养素"
+          aria-label="输入食物描述让云端 AI 估算热量与营养素"
           placeholder="描述菜品、份量或追问微调，如：一碗牛肉面少油…"
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
@@ -963,13 +1044,12 @@ export function AiNutritionPanel({
 }
 
 export function AiPrefillButton({
-  userId,
   foodName,
   brand,
   disabled,
   onPrefilled,
 }: {
-  userId: string;
+  userId?: string;
   foodName: string;
   brand?: string;
   disabled?: boolean;
@@ -982,24 +1062,21 @@ export function AiPrefillButton({
     assumption: string;
   }) => void;
 }) {
-  const config = useDeepSeekConfig(userId);
   const [busy, setBusy] = useState(false);
+  const [consentOpen, setConsentOpen] = useState(false);
+  const [accepting, setAccepting] = useState(false);
   const request = useRef<AbortController | null>(null);
   const present = useIsPresent();
+
   useLayoutEffect(() => {
     return () => request.current?.abort();
-  }, [foodName, brand, userId, config, disabled, present]);
+  }, [foodName, brand, disabled, present]);
 
-  async function handlePrefill() {
+  async function runPrefill() {
     if (request.current || disabled || !present) return;
     const trimmed = foodName.trim();
     if (!trimmed) {
       toast.error("请先填写食物名称，再使用 AI 帮填");
-      return;
-    }
-    if (!config) {
-      toast.error("请先配置你自己的 DeepSeek 官方 API Key");
-      dispatchOpenDeepSeekConfig();
       return;
     }
     const controller = new AbortController();
@@ -1007,38 +1084,112 @@ export function AiPrefillButton({
     setBusy(true);
     try {
       const values = await prefillFoodWithDeepSeek({
-        config,
         foodName: trimmed,
         brand,
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;
       onPrefilled(values);
-      toast.success(`DeepSeek 已预填「${trimmed}」每 100g 参考营养，请核对后保存`);
+      const quotaSuffix =
+        values.quota && values.quota.remaining <= 5
+          ? `（今日剩余 ${values.quota.remaining}/${values.quota.dailyLimit} 次）`
+          : "";
+      toast.success(`已预填「${trimmed}」每 100g 参考营养，请核对后保存${quotaSuffix}`);
     } catch (err) {
-      if (!controller.signal.aborted) toast.error(err instanceof Error ? err.message : "AI 帮填失败，请手动输入");
+      if (controller.signal.aborted) return;
+      if (err instanceof DeepSeekClientError && err.isConsentRequired) {
+        setConsentOpen(true);
+        return;
+      }
+      if (err instanceof DeepSeekClientError && err.isQuotaExceeded) {
+        const quotaInfo = err.quota
+          ? `（今日已用完 ${err.quota.dailyLimit}/${err.quota.dailyLimit} 次，明日 00:00 自动恢复）`
+          : "（明日 00:00 自动恢复）";
+        toast.error(`今日免费 AI 帮填次数已用完${quotaInfo}，请直接对照营养成分表手动输入`);
+        return;
+      }
+      toast.error(err instanceof Error ? err.message : "AI 帮填失败，请手动输入");
     } finally {
       request.current = null;
       setBusy(false);
     }
   }
 
+  async function handleAcceptAndRetry() {
+    if (accepting) return;
+    setAccepting(true);
+    try {
+      await acceptAiConsent({ version: 1 });
+      setConsentOpen(false);
+      setAccepting(false);
+      void runPrefill();
+    } catch (err) {
+      setAccepting(false);
+      toast.error(err instanceof Error ? err.message : "知情确认提交失败，请重试");
+    }
+  }
+
   return (
-    <Button
-      type="button"
-      variant="secondary"
-      size="sm"
-      disabled={disabled || busy}
-      onClick={() => void handlePrefill()}
-      className="h-8 shrink-0 gap-1 rounded-lg px-2.5 text-xs font-semibold"
-      title={config ? "使用 DeepSeek 网页搜索食物名称和品牌，再预填每 100g 营养值" : "先配置本地 DeepSeek API Key"}
-    >
-      {busy ? (
-        <Loader2 className="size-3 animate-spin" aria-hidden />
-      ) : (
-        <Sparkles className="size-3" aria-hidden />
-      )}
-      {busy ? "估算中…" : "AI 帮填"}
-    </Button>
+    <>
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        disabled={disabled || busy}
+        onClick={() => void runPrefill()}
+        className="h-8 shrink-0 gap-1 rounded-lg px-2.5 text-xs font-semibold"
+        title="由云端 AI 检索食物名称和品牌并预填每 100g 营养值"
+      >
+        {busy ? (
+          <Loader2 className="size-3 animate-spin" aria-hidden />
+        ) : (
+          <Sparkles className="size-3" aria-hidden />
+        )}
+        {busy ? "估算中…" : "AI 帮填"}
+      </Button>
+
+      <Dialog open={consentOpen} onOpenChange={setConsentOpen}>
+        <DialogContent className="rounded-3xl p-6 sm:max-w-md">
+          <DialogHeader>
+            <span className="inline-flex w-fit items-center gap-1 rounded-full border border-primary/20 bg-secondary px-2.5 py-0.5 text-[11px] font-semibold text-secondary-foreground">
+              <ShieldCheck className="size-3" aria-hidden />
+              首次使用知情确认
+            </span>
+            <DialogTitle className="mt-1 text-base font-bold">
+              开启云端 AI 营养帮填
+            </DialogTitle>
+            <DialogDescription className="text-xs leading-5">
+              确认后即可根据食物名称与品牌自动预填每 100g 参考营养值，同意状态将跨设备同步：
+            </DialogDescription>
+          </DialogHeader>
+
+          <ul className="list-disc space-y-1.5 pl-4 text-xs leading-5 text-muted-foreground">
+            {AI_PRIVACY_HIGHLIGHTS.map((item) => (
+              <li key={item}>{item}</li>
+            ))}
+          </ul>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={accepting}
+              onClick={() => setConsentOpen(false)}
+            >
+              暂不使用
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={accepting}
+              onClick={() => void handleAcceptAndRetry()}
+            >
+              {accepting ? "确认中…" : "同意并继续"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }

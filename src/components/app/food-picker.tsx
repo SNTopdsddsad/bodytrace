@@ -19,10 +19,33 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { findReferenceCopy, referenceFoodValues, useReferenceFoodSearch, type ReferenceFood } from "@/lib/reference-food-client";
+import { useReferenceFoodSearch, type ReferenceFood } from "@/lib/reference-food-client";
 import { api, ApiError } from "@/lib/api-client";
 import type { MealType } from "@/lib/nutrition";
 
+type PickedTarget =
+  | {
+      kind: "personal";
+      food: Food;
+      name: string;
+      calories: number;
+      protein: number;
+      carbs: number;
+      fat: number;
+      servingGrams: number | null;
+      servingUnit?: string | null;
+    }
+  | {
+      kind: "reference";
+      referenceCode: string;
+      name: string;
+      calories: number;
+      protein: number;
+      carbs: number;
+      fat: number;
+      servingGrams: number | null;
+      servingUnit?: string | null;
+    };
 type Props = {
   date: string;
   mealType: MealType;
@@ -63,8 +86,8 @@ export function FoodPicker(props: Props) {
 function FoodPickerForm({ date, mealType, mealLabel, open, onOpenChange }: Props) {
   const router = useRouter();
 
-  // 第一步：选食物；第二步：定克数
-  const [picked, setPicked] = useState<Food | null>(null);
+  // 第一步：选食物（个人库或公共参考库）；第二步：定克数
+  const [picked, setPicked] = useState<PickedTarget | null>(null);
   const [grams, setGrams] = useState(100);
   const [saving, setSaving] = useState(false);
 
@@ -88,7 +111,6 @@ function FoodPickerForm({ date, mealType, mealLabel, open, onOpenChange }: Props
   // 参考库（《中国食物成分表》）的搜索状态
   const [refQ, setRefQ] = useState("");
   const { foods: visibleRefResults, searching: refSearching, error: searchError, retry: retrySearch } = useReferenceFoodSearch(refQ);
-  const [importing, setImporting] = useState(false);
 
   /** 弹窗每次打开时拉取“最近吃过”和“收藏” */
   useEffect(() => {
@@ -120,7 +142,17 @@ function FoodPickerForm({ date, mealType, mealLabel, open, onOpenChange }: Props
 
   function pick(f: Food) {
     if (!active.current || savingRef.current || uncertainRef.current) return;
-    setPicked(f);
+    setPicked({
+      kind: "personal",
+      food: f,
+      name: f.name,
+      calories: f.calories,
+      protein: f.protein,
+      carbs: f.carbs,
+      fat: f.fat,
+      servingGrams: f.servingGrams,
+      servingUnit: "servingUnit" in f ? (f.servingUnit as string | null | undefined) : null,
+    });
     // 默认克数：有“一份”定义就用一份，否则 100g
     setGrams(f.servingGrams ?? 100);
   }
@@ -132,33 +164,29 @@ function FoodPickerForm({ date, mealType, mealLabel, open, onOpenChange }: Props
     if (uncertainRef.current) router.refresh();
   }
 
-  /** 从参考库选中：复用同来源、同营养的副本，否则抄录一条新的 */
-  async function pickReference(r: ReferenceFood) {
-    setImporting(true);
-    try {
-      const { foods } = await api<{ foods: Food[] }>(
-        `/api/v1/foods?q=${encodeURIComponent(r.name)}`,
-      );
-      if (!active.current) return;
-      const existing = findReferenceCopy(foods, r);
-      if (existing) {
-        toast.success(`「${r.name}」已在你的食物库，直接选用`);
-        pick(existing);
-        return;
-      }
-
-      const { food } = await api<{ food: Food }>("/api/v1/foods", {
-        method: "POST",
-        body: JSON.stringify(referenceFoodValues(r)),
-      });
-      if (!active.current) return;
-      toast.success(`「${r.name}」已加入你的食物库`);
-      pick(food);
-    } catch (e) {
-      if (active.current) toast.error(e instanceof Error ? e.message : "导入失败");
-    } finally {
-      if (active.current) setImporting(false);
+  /** 从参考库选中：直接通过 referenceCode 记录饮食快照，不再向个人食物库克隆副本 */
+  function pickReference(r: ReferenceFood) {
+    if (!active.current || savingRef.current || uncertainRef.current) return;
+    if (r.calories == null) {
+      toast.error(`「${r.name}」暂无能量数据，无法直接记餐`);
+      return;
     }
+    const refServingGrams =
+      "servingGrams" in r && typeof r.servingGrams === "number" ? r.servingGrams : null;
+    const refServingUnit =
+      "servingUnit" in r && typeof r.servingUnit === "string" ? r.servingUnit : null;
+    setPicked({
+      kind: "reference",
+      referenceCode: r.foodCode,
+      name: r.name,
+      calories: r.calories,
+      protein: r.protein ?? 0,
+      carbs: r.carbs ?? 0,
+      fat: r.fat ?? 0,
+      servingGrams: refServingGrams,
+      servingUnit: refServingUnit,
+    });
+    setGrams(refServingGrams ?? 100);
   }
 
   async function handleSave() {
@@ -167,9 +195,13 @@ function FoodPickerForm({ date, mealType, mealLabel, open, onOpenChange }: Props
     setSaving(true);
     setSaveError("");
     try {
+      const payload =
+        picked.kind === "personal"
+          ? { date, mealType, foodId: picked.food.id, grams }
+          : { date, mealType, referenceCode: picked.referenceCode, grams };
       const { entry } = await api<{ entry: { id: string; name: string; grams: number } }>("/api/v1/meals", {
         method: "POST",
-        body: JSON.stringify({ date, mealType, foodId: picked.id, grams }),
+        body: JSON.stringify(payload),
       });
       if (!entry?.id) throw new Error("保存结果尚未确认");
       if (!active.current) { router.refresh(); return; }
@@ -298,9 +330,8 @@ function FoodPickerForm({ date, mealType, mealLabel, open, onOpenChange }: Props
                 <button
                   key={r.id}
                   type="button"
-                  disabled={importing}
                   onClick={() => pickReference(r)}
-                  className="flex w-full items-center justify-between rounded-md border p-3 text-left transition-colors hover:bg-muted disabled:opacity-50"
+                  className="flex w-full items-center justify-between rounded-md border p-3 text-left transition-colors hover:bg-muted"
                 >
                   <div className="min-w-0">
                     <div className="truncate font-medium">{r.name}</div>
@@ -326,7 +357,7 @@ function FoodPickerForm({ date, mealType, mealLabel, open, onOpenChange }: Props
                 </button>
               ))}
               <p className="pt-1 text-center text-[11px] text-muted-foreground">
-                选中后自动抄录到你的食物库 · 数据：中国食物成分表（标准版第6版）
+                选中后直接按克数记入餐次（不污染个人食物库）· 数据：中国食物成分表（第6版）
               </p>
             </TabsContent>
           </Tabs>
@@ -368,7 +399,11 @@ function FoodPickerForm({ date, mealType, mealLabel, open, onOpenChange }: Props
                       disabled={saving || uncertain}
                       onClick={() => setGrams(g)}
                     >
-                      {g === picked.servingGrams ? `一份(${g}g)` : `${g}g`}
+                      {g === picked.servingGrams
+                        ? picked.servingUnit
+                          ? `1${picked.servingUnit}(${g}g)`
+                          : `一份(${g}g)`
+                        : `${g}g`}
                     </Button>
                   ))}
               </div>

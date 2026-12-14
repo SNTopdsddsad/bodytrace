@@ -1,0 +1,30 @@
+/**
+ * POST /api/v1/ai/prefill-food
+ * 新建/编辑自定义食物时的「按名称 + 品牌 AI 帮填」接口，返回每 100g 营养素参考值与常见单份克数。
+ */
+import { invalidBody, requireSession, unauthorized } from "@/lib/api-auth";
+import {
+  aiGatewayErrorToResponse,
+  prefillFoodForUser,
+  prefillFoodInputSchema,
+} from "@/services/ai";
+
+export async function POST(request: Request) {
+  const session = await requireSession(request);
+  if (!session) return unauthorized();
+
+  const body = await request.json().catch(() => null);
+  const parsed = prefillFoodInputSchema.safeParse(body);
+  if (!parsed.success) return invalidBody(parsed.error);
+
+  try {
+    const result = await prefillFoodForUser({
+      userId: session.user.id,
+      name: (parsed.data.name ?? parsed.data.foodName ?? "").trim(),
+      brand: parsed.data.brand,
+    });
+    return Response.json(result);
+  } catch (error) {
+    return aiGatewayErrorToResponse(error);
+  }
+}

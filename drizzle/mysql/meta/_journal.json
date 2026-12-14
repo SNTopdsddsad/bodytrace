@@ -155,6 +155,20 @@
       "when": 1797173056219,
       "tag": "0021_daily_energy",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "5",
+      "when": 1797231874202,
+      "tag": "0022_food_ai_pro_entitlement",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "5",
+      "when": 1797236188919,
+      "tag": "0023_ai_runtime_config",
+      "breakpoints": true
     }
   ]
 }

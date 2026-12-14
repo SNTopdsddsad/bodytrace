@@ -430,9 +430,12 @@ function LibraryModal({
   const [servingGrams, setServingGrams] = useState("");
   const [aiHint, setAiHint] = useState("");
 
+  const keyword = q.trim().toLowerCase();
   const filtered = myFoods.filter(
     (f) =>
-      f.name.toLowerCase().includes(q.trim().toLowerCase()) &&
+      (!keyword ||
+        f.name.toLowerCase().includes(keyword) ||
+        (f.brand ? f.brand.toLowerCase().includes(keyword) : false)) &&
       (!onlyFav || f.isFavorite),
   );
 
@@ -746,7 +749,11 @@ function LibraryModal({
                   </div>
                   <div className="mt-0.5 font-mono text-muted-foreground">
                     每100g: {f.calories} kcal · P:{f.protein}g C:{f.carbs}g F:{f.fat}g
-                    {f.servingGrams ? ` · 一份 ${f.servingGrams}g` : ""}
+                    {f.servingGrams
+                      ? "servingUnit" in f && f.servingUnit
+                        ? ` · 1${f.servingUnit} ${f.servingGrams}g`
+                        : ` · 一份 ${f.servingGrams}g`
+                      : ""}
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
