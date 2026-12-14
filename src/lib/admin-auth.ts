@@ -6,6 +6,8 @@
  * 3. 管理端响应默认附带 `Cache-Control: no-store`，避免敏感运营数据被缓存。
  */
 import { timingSafeEqual } from "node:crypto";
+import { notFound } from "next/navigation";
+import { connection } from "next/server";
 import { getSession, requireSession } from "@/lib/api-auth";
 
 export type AdminAuthUser = {
@@ -101,5 +103,54 @@ export async function requireAdminAccess(
   return {
     ok: false,
     response: adminJsonResponse({ error: "需要有效的管理员认证凭据" }, 401),
+  };
+}
+
+export type AdminPageSession = {
+  actor: string;
+  user: AdminAuthUser;
+};
+
+type AdminSessionCandidate = {
+  user: {
+    id: string;
+    name: string;
+    email: string;
+    phoneNumber?: string | null;
+  };
+};
+
+/**
+ * 面向 `/admin/*` Server Components（Layout 与各 Page）的全隐蔽服务端准入守卫：
+ * - 未配置 `ADMIN_USER_IDS`、未登录、或已登录账号不在 `ADMIN_USER_IDS` 白名单内时，
+ *   一律直接调用 `notFound()` 返回标准 HTTP 404，不对外暴露 `/admin` 路由存在；
+ * - 管理员先通过 `/login`（或自有书签 `/login?redirect=/admin`）完成登录后再访问 `/admin`。
+ */
+export async function requireAdminPageSession(
+  resolveSession: () => Promise<AdminSessionCandidate | null> = getSession,
+): Promise<AdminPageSession> {
+  if (resolveSession === getSession) {
+    // 确保构建期未注入 ADMIN_USER_IDS 时不会将 /admin 静态预渲染为永久 404
+    await connection();
+  }
+
+  const adminUserIds = parseAdminUserIds(process.env.ADMIN_USER_IDS);
+  if (adminUserIds.size === 0) {
+    notFound();
+  }
+
+  const session = await resolveSession();
+  if (!session || !adminUserIds.has(session.user.id)) {
+    notFound();
+  }
+
+  return {
+    actor: session.user.id,
+    user: {
+      id: session.user.id,
+      name: session.user.name,
+      email: session.user.email,
+      phoneNumber: session.user.phoneNumber ?? null,
+    },
   };
 }

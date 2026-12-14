@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { maskPhoneNumber, normalizeMainlandPhoneNumber } from "../src/lib/phone-number.ts";
+import { sanitizeInternalRedirect } from "../src/lib/redirect.ts";
 import { RequestTimeoutError } from "../src/lib/request-timeout.ts";
 
 const source = ts.transpileModule(readFileSync(new URL("../src/components/app/login-form.tsx", import.meta.url), "utf8"), {
@@ -11,7 +12,7 @@ const source = ts.transpileModule(readFileSync(new URL("../src/components/app/lo
 }).outputText;
 
 // 运行实际组件的事件处理器，使用内存 hook 状态隔离网络、路由和浏览器计时器。
-function createLoginForm({ sendOtp = async () => ({ data: { status: true } }), verify, getSession, smsConfigured = true } = {}) {
+function createLoginForm({ sendOtp = async () => ({ data: { status: true } }), verify, getSession, smsConfigured = true, redirectTo } = {}) {
   const hooks = [];
   const verifyCalls = [];
   const routeCalls = [];
@@ -49,6 +50,7 @@ function createLoginForm({ sendOtp = async () => ({ data: { status: true } }), v
         getSession: getSession ?? (async () => ({ data: null })),
       } };
       if (name === "@/lib/phone-number") return { maskPhoneNumber, normalizeMainlandPhoneNumber };
+      if (name === "@/lib/redirect") return { sanitizeInternalRedirect };
       if (name === "@/lib/deepseek-client") return { pruneForeignDeepSeekConfig: id => signedInUsers.push(id) };
       if (name === "@/lib/request-timeout") return {
         RequestTimeoutError,
@@ -59,7 +61,7 @@ function createLoginForm({ sendOtp = async () => ({ data: { status: true } }), v
   });
   function render() {
     hookIndex = 0;
-    return exports.LoginForm({ smsConfigured, smsSettings: { codeLength: 6, expireMinutes: 5, rateLimitSeconds: 60 } });
+    return exports.LoginForm({ smsConfigured, smsSettings: { codeLength: 6, expireMinutes: 5, rateLimitSeconds: 60 }, redirectTo });
   }
   function elements(node) {
     if (!node || typeof node !== "object") return [];
@@ -196,4 +198,26 @@ test("验证结果未知先核对会话，不重新提交验证码", async () =>
   assert.equal(form.verifyCalls.length, 1);
   assert.equal(sessionCalls, 2);
   assert.deepEqual(form.signedInUsers, []);
+});
+
+test("支持站内安全回跳路径，并拦截外部地址与登录页自循环", async () => {
+  assert.equal(sanitizeInternalRedirect("/admin"), "/admin");
+  assert.equal(sanitizeInternalRedirect("/admin/users?page=2"), "/admin/users?page=2");
+  assert.equal(sanitizeInternalRedirect("https://evil.example/phish"), "/");
+  assert.equal(sanitizeInternalRedirect("//evil.example/phish"), "/");
+  assert.equal(sanitizeInternalRedirect("/\\evil.example"), "/");
+  assert.equal(sanitizeInternalRedirect("/login?redirect=/admin"), "/");
+  assert.equal(sanitizeInternalRedirect("/admin/sign-in"), "/");
+
+  const adminForm = createLoginForm({ redirectTo: "/admin?days=30" });
+  adminForm.changePhone("13800000000");
+  adminForm.changeCode("123456");
+  await adminForm.submit();
+  assert.equal(adminForm.routeCalls[0], "/admin?days=30");
+
+  const unsafeForm = createLoginForm({ redirectTo: "//evil.example/admin" });
+  unsafeForm.changePhone("13800000000");
+  unsafeForm.changeCode("123456");
+  await unsafeForm.submit();
+  assert.equal(unsafeForm.routeCalls[0], "/");
 });

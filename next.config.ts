@@ -13,10 +13,24 @@ const nextConfig: NextConfig = {
    */
   cacheComponents: false,
   async headers() {
-    return [{
-      source: "/api/v1/meal-photos/:path*",
-      headers: [{ key: "Cache-Control", value: "private, no-store" }],
-    }];
+    return [
+      {
+        source: "/api/v1/meal-photos/:path*",
+        headers: [{ key: "Cache-Control", value: "private, no-store" }],
+      },
+      {
+        source: "/api/v1/admin/:path*",
+        headers: [{ key: "Cache-Control", value: "private, no-store" }],
+      },
+      {
+        source: "/admin",
+        headers: [{ key: "Cache-Control", value: "private, no-store" }],
+      },
+      {
+        source: "/admin/:path*",
+        headers: [{ key: "Cache-Control", value: "private, no-store" }],
+      },
+    ];
   },
   turbopack: {
     // D:\code 本身是个 git 仓库，显式指定项目根目录避免误判

@@ -79,6 +79,46 @@ export function isMysqlDuplicateKeyError(error: unknown): boolean {
   return false;
 }
 
+/** 识别 MySQL 缺表/缺列错误（用于提示管理员先执行最新迁移）。 */
+export function isMysqlSchemaNotMigratedError(error: unknown): boolean {
+  const candidates: unknown[] = [error];
+  if (error && typeof error === "object" && "cause" in error) {
+    candidates.push((error as { cause?: unknown }).cause);
+  }
+  for (const item of candidates) {
+    if (!item || typeof item !== "object") continue;
+    const code = "code" in item ? (item as { code?: unknown }).code : undefined;
+    const errno = "errno" in item ? (item as { errno?: unknown }).errno : undefined;
+    if (
+      code === "ER_NO_SUCH_TABLE" ||
+      code === "ER_BAD_FIELD_ERROR" ||
+      errno === 1146 ||
+      errno === 1054
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 侧边栏轻量待办计数；仅在表尚未迁移时安全降级为 0，真实数据库故障正常向上抛出。 */
+export async function getAdminSidebarBadges(): Promise<{
+  pendingFoodSubmissions: number;
+}> {
+  try {
+    const rows = await db
+      .select({ total: count() })
+      .from(foodSubmission)
+      .where(eq(foodSubmission.status, "pending"));
+    return { pendingFoodSubmissions: Number(rows[0]?.total ?? 0) };
+  } catch (error) {
+    if (isMysqlSchemaNotMigratedError(error)) {
+      return { pendingFoodSubmissions: 0 };
+    }
+    throw error;
+  }
+}
+
 /** 按应用时区（默认 Asia/Shanghai）格式化 UTC Date 为 YYYY-MM-DD。 */
 export function formatDateInAppTz(
   date: Date,

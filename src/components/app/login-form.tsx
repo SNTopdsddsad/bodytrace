@@ -11,6 +11,7 @@ import { Label } from "@/components/ui/label";
 import { authClient } from "@/lib/auth-client";
 import { pruneForeignDeepSeekConfig } from "@/lib/deepseek-client";
 import { maskPhoneNumber, normalizeMainlandPhoneNumber } from "@/lib/phone-number";
+import { sanitizeInternalRedirect } from "@/lib/redirect";
 import { RequestTimeoutError, withRequestTimeout } from "@/lib/request-timeout";
 import type { SmsCodeSettings } from "@/lib/sms-config";
 
@@ -22,7 +23,15 @@ function phoneLoginError(status: number, code?: string) {
   return "手机号或验证码不正确，请检查后重试。";
 }
 
-export function LoginForm({ smsConfigured, smsSettings }: { smsConfigured: boolean; smsSettings: SmsCodeSettings }) {
+export function LoginForm({
+  smsConfigured,
+  smsSettings,
+  redirectTo = "/",
+}: {
+  smsConfigured: boolean;
+  smsSettings: SmsCodeSettings;
+  redirectTo?: string;
+}) {
   const router = useRouter();
   const [mode, setMode] = useState<"phone" | "email">("phone");
   const [phoneNumber, setPhoneNumber] = useState("");
@@ -59,7 +68,7 @@ export function LoginForm({ smsConfigured, smsSettings }: { smsConfigured: boole
 
   function finishLogin(userId: string) {
     pruneForeignDeepSeekConfig(userId);
-    router.push("/");
+    router.push(sanitizeInternalRedirect(redirectTo));
     router.refresh();
   }
 

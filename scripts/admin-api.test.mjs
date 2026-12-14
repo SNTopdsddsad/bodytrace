@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { require as requireTs } from "tsx/cjs/api";
 
 // 为包含惰性 MySQL 连接池的服务模块提供单元测试占位串（所有测试用例离线运行，不发起真实 TCP 连接）
@@ -10,6 +12,7 @@ const {
   adminJsonResponse,
   parseAdminUserIds,
   requireAdminAccess,
+  requireAdminPageSession,
   safeSecretEquals,
 } = requireTs("../src/lib/admin-auth.ts", import.meta.url);
 
@@ -27,6 +30,7 @@ const {
   formatDateInAppTz,
   generateRandomPromoCode,
   isMysqlDuplicateKeyError,
+  isMysqlSchemaNotMigratedError,
   resolveAccountStatus,
   resolveAdminGrantPeriodEnd,
 } = requireTs("../src/services/admin.ts", import.meta.url);
@@ -599,40 +603,143 @@ test("全部后台路由强制执行 401 鉴权（含 no-store）并在参数非
 
 /* ==================== 7. 隐私与 HealthKit 物理隔离静态审计 ==================== */
 
-test("后台隐私隔离审计：全部后台模块不引用个人健康、身体测量、餐照与 HealthKit 能量服务", () => {
+function collectTsFiles(dirPath) {
+  if (!existsSync(dirPath)) return [];
+  const results = [];
+  for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+    const fullPath = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectTsFiles(fullPath));
+    } else if (/\.(ts|tsx)$/.test(entry.name)) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+test("服务端页面鉴权守卫：未配置白名单、未登录、非白名单账号均抛 404，白名单账号正常放行", async () => {
+  const isNotFoundError = (err) =>
+    Boolean(
+      err &&
+        typeof err === "object" &&
+        "digest" in err &&
+        String(err.digest).includes("404"),
+    );
+
+  const prevUsers = process.env.ADMIN_USER_IDS;
+  try {
+    // 1. 未配置 ADMIN_USER_IDS -> 404（甚至不调用 resolveSession）
+    process.env.ADMIN_USER_IDS = "";
+    let sessionCalled = false;
+    await assert.rejects(
+      () =>
+        requireAdminPageSession(async () => {
+          sessionCalled = true;
+          return null;
+        }),
+      isNotFoundError,
+    );
+    assert.equal(sessionCalled, false);
+
+    // 2. 已配置白名单，但当前未登录 -> 404
+    process.env.ADMIN_USER_IDS = "admin_1, admin_2";
+    await assert.rejects(
+      () => requireAdminPageSession(async () => null),
+      isNotFoundError,
+    );
+
+    // 3. 已登录普通用户（不在白名单） -> 404
+    await assert.rejects(
+      () =>
+        requireAdminPageSession(async () => ({
+          user: {
+            id: "normal_user_99",
+            name: "普通用户",
+            email: "u@example.com",
+            phoneNumber: null,
+          },
+        })),
+      isNotFoundError,
+    );
+
+    // 4. 已登录白名单管理员 -> 放行并返回标准化身份
+    const allowed = await requireAdminPageSession(async () => ({
+      user: {
+        id: "admin_2",
+        name: "管理员二号",
+        email: "admin2@example.com",
+        phoneNumber: "+8613800000000",
+      },
+    }));
+    assert.deepEqual(allowed, {
+      actor: "admin_2",
+      user: {
+        id: "admin_2",
+        name: "管理员二号",
+        email: "admin2@example.com",
+        phoneNumber: "+8613800000000",
+      },
+    });
+  } finally {
+    if (prevUsers === undefined) delete process.env.ADMIN_USER_IDS;
+    else process.env.ADMIN_USER_IDS = prevUsers;
+  }
+
+  // 补充缺表/缺列识别精准度测试（仅识别 1146 / 1054，不把连接拒绝误判为未迁移）
+  assert.equal(isMysqlSchemaNotMigratedError({ code: "ER_NO_SUCH_TABLE" }), true);
+  assert.equal(isMysqlSchemaNotMigratedError({ cause: { errno: 1146 } }), true);
+  assert.equal(isMysqlSchemaNotMigratedError({ cause: { errno: 1054 } }), true);
+  assert.equal(isMysqlSchemaNotMigratedError({ code: "ECONNREFUSED" }), false);
+  assert.equal(isMysqlSchemaNotMigratedError(new Error("Pool closed")), false);
+});
+
+test("后台隐私隔离审计：全部后台模块（API、服务、页面与组件）不引用个人健康、身体测量、餐照与 HealthKit 能量服务", () => {
   const stripComments = (src) => src.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
-  const targets = [
+  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+  const coreServiceTargets = [
     "../src/lib/admin-auth.ts",
     "../src/services/admin.ts",
     "../src/services/admin-food-references.ts",
-    "../src/app/api/v1/admin/me/route.ts",
-    "../src/app/api/v1/admin/overview/route.ts",
-    "../src/app/api/v1/admin/users/route.ts",
-    "../src/app/api/v1/admin/users/[id]/route.ts",
-    "../src/app/api/v1/admin/users/[id]/entitlement/route.ts",
-    "../src/app/api/v1/admin/promo-codes/route.ts",
-    "../src/app/api/v1/admin/promo-codes/[code]/route.ts",
-    "../src/app/api/v1/admin/subscription-events/route.ts",
-    "../src/app/api/v1/admin/food-references/route.ts",
-    "../src/app/api/v1/admin/food-references/[id]/route.ts",
+    "../src/services/ai-config.ts",
+  ].map((rel) => path.resolve(scriptDir, rel));
+
+  const apiRouteTargets = collectTsFiles(
+    path.resolve(scriptDir, "../src/app/api/v1/admin"),
+  );
+  const uiTargets = [
+    ...collectTsFiles(path.resolve(scriptDir, "../src/app/admin")),
+    ...collectTsFiles(path.resolve(scriptDir, "../src/components/admin")),
+  ];
+  assert.ok(apiRouteTargets.length >= 15, "应扫描到 src/app/api/v1/admin 下的全部后台路由文件");
+  assert.ok(uiTargets.length >= 4, "应扫描到 src/app/admin 与 src/components/admin 下的后台前端文件");
+
+  const forbiddenModules = [
+    "energy",
+    "measurements",
+    "profile",
+    "meal-photos",
+    "supplements",
+    "workouts",
+  ];
+  const forbiddenPatterns = [
+    ...forbiddenModules.map(
+      (mod) =>
+        new RegExp(
+          `(?:from\\s+|import\\s*\\(\\s*|require\\s*\\(\\s*|import\\s+)["'][^"']*${mod}[^"']*["']`,
+        ),
+    ),
+    /(?:from\s+|import\s*\(\s*|require\s*\(\s*|import\s+)["'][^"']*\/cos["']/,
+    /(?:from\s+|import\s*\(\s*|require\s*\(\s*|import\s+)["']node:fs["']/,
   ];
 
-  for (const relPath of targets) {
-    const code = stripComments(readFileSync(new URL(relPath, import.meta.url), "utf8"));
-    for (const forbidden of [
-      /from\s+["'][^"']*energy[^"']*["']/,
-      /from\s+["'][^"']*measurements[^"']*["']/,
-      /from\s+["'][^"']*profile[^"']*["']/,
-      /from\s+["'][^"']*meal-photos[^"']*["']/,
-      /from\s+["'][^"']*supplements[^"']*["']/,
-      /from\s+["'][^"']*workouts[^"']*["']/,
-      /from\s+["'][^"']*cos["']/,
-      /from\s+["']node:fs["']/,
-    ]) {
+  for (const fullPath of [...coreServiceTargets, ...apiRouteTargets, ...uiTargets]) {
+    const code = stripComments(readFileSync(fullPath, "utf8"));
+    const displayPath = path.relative(path.resolve(scriptDir, ".."), fullPath);
+    for (const forbidden of forbiddenPatterns) {
       assert.equal(
         forbidden.test(code),
         false,
-        `${relPath} 不得引用个人健康明细或文件存储模块: ${forbidden}`,
+        `${displayPath} 不得引用个人健康明细或文件存储模块: ${forbidden}`,
       );
     }
   }
