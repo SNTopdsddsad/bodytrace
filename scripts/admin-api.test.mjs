@@ -46,6 +46,17 @@ const {
   adminListSubmissionsQuerySchema,
 } = requireTs("../src/services/foods.ts", import.meta.url);
 
+const {
+  formatAdminAccountStatusLabel,
+  formatAdminEntitlementStatusLabel,
+  formatAdminPlanLabel,
+  formatAdminSourceLabel,
+  formatPromoStateLabel,
+  fromDatetimeLocalInput,
+  isPhoneSyntheticEmail,
+  toDatetimeLocalInput,
+} = requireTs("../src/components/admin/admin-format.ts", import.meta.url);
+
 const adminMeRoute = requireTs("../src/app/api/v1/admin/me/route.ts", import.meta.url);
 const adminOverviewRoute = requireTs("../src/app/api/v1/admin/overview/route.ts", import.meta.url);
 const adminUsersRoute = requireTs("../src/app/api/v1/admin/users/route.ts", import.meta.url);
@@ -711,7 +722,7 @@ test("后台隐私隔离审计：全部后台模块（API、服务、页面与�
     ...collectTsFiles(path.resolve(scriptDir, "../src/components/admin")),
   ];
   assert.ok(apiRouteTargets.length >= 15, "应扫描到 src/app/api/v1/admin 下的全部后台路由文件");
-  assert.ok(uiTargets.length >= 4, "应扫描到 src/app/admin 与 src/components/admin 下的后台前端文件");
+  assert.ok(uiTargets.length >= 10, "应扫描到 src/app/admin 与 src/components/admin 下的全部后台页面与组件文件");
 
   const forbiddenModules = [
     "energy",
@@ -743,4 +754,37 @@ test("后台隐私隔离审计：全部后台模块（API、服务、页面与�
       );
     }
   }
+});
+
+test("后台前端展示格式化工具：枚举标签映射、手机占位邮箱识别与时间表单转换", () => {
+  assert.equal(isPhoneSyntheticEmail("abc@phone.bodytrace.invalid"), true);
+  assert.equal(isPhoneSyntheticEmail("real@example.com"), false);
+  assert.equal(formatAdminPlanLabel("pro_lifetime"), "Pro 终身");
+  assert.equal(formatAdminEntitlementStatusLabel("grace_period"), "账单宽限期");
+  assert.equal(formatAdminSourceLabel("admin_grant"), "后台人工授权");
+  assert.equal(formatAdminAccountStatusLabel("pending_deletion"), "注销冷静期");
+  assert.equal(formatPromoStateLabel("depleted"), "已领完");
+
+  const iso = "2027-03-15T06:30:00.000Z";
+  assert.equal(toDatetimeLocalInput(iso, "Asia/Shanghai"), "2027-03-15T14:30");
+  assert.equal(
+    fromDatetimeLocalInput("2027-03-15T14:30", "Asia/Shanghai"),
+    iso,
+  );
+  // 覆盖夏令时与冬令时跨时区反解（不依赖宿主机本地时区）
+  assert.equal(
+    toDatetimeLocalInput("2027-07-01T16:00:00.000Z", "America/New_York"),
+    "2027-07-01T12:00",
+  );
+  assert.equal(
+    fromDatetimeLocalInput("2027-07-01T12:00", "America/New_York"),
+    "2027-07-01T16:00:00.000Z",
+  );
+  assert.equal(
+    fromDatetimeLocalInput("2027-01-15T12:00", "America/New_York"),
+    "2027-01-15T17:00:00.000Z",
+  );
+  // 非法日历日期拒绝
+  assert.equal(fromDatetimeLocalInput("2027-02-30T10:00", "Asia/Shanghai"), null);
+  assert.equal(fromDatetimeLocalInput("invalid-date", "Asia/Shanghai"), null);
 });
