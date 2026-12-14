@@ -505,25 +505,59 @@ export const adminListSubmissionsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).optional(),
 });
 
-export const adminApproveSubmissionSchema = z.object({
-  foodCode: z.string().trim().min(2).max(32).optional(),
-  name: z.string().trim().min(1).max(100).optional(),
-  brand: z.string().trim().max(100).optional().nullable(),
-  aliases: z.string().trim().max(255).optional().nullable(),
-  category: z.string().trim().max(100).optional().nullable(),
-  calories: z.number().min(0).max(2000).optional(),
-  protein: z.number().min(0).max(200).optional(),
-  carbs: z.number().min(0).max(200).optional(),
-  fat: z.number().min(0).max(200).optional(),
-  servingGrams: z.number().min(1).max(5000).optional().nullable(),
-  servingUnit: z.string().trim().max(16).optional().nullable(),
-  sodiumMg: z.number().min(0).max(100000).optional().nullable(),
-  dietaryFiber: z.number().min(0).max(100).optional().nullable(),
-  sugar: z.number().min(0).max(200).optional().nullable(),
-  barcode: z.string().trim().max(32).optional().nullable(),
-  searchBoost: z.number().int().min(-100).max(200).optional().default(10),
-  reviewNote: z.string().trim().max(255).optional().nullable(),
-});
+const FOOD_CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{1,31}$/;
+
+export class FoodSubmissionReviewError extends Error {
+  constructor(
+    message: string,
+    public readonly code: string,
+    public readonly httpStatus: number = 400,
+  ) {
+    super(message);
+    this.name = "FoodSubmissionReviewError";
+  }
+}
+
+export const adminApproveSubmissionSchema = z
+  .object({
+    foodCode: z
+      .string()
+      .trim()
+      .min(2)
+      .max(32)
+      .refine((v) => FOOD_CODE_PATTERN.test(v), {
+        message: "foodCode 仅允许 2-32 位字母、数字、下划线或连字符，且以字母或数字开头",
+      })
+      .optional(),
+    name: z.string().trim().min(1).max(100).optional(),
+    brand: z.string().trim().max(100).optional().nullable(),
+    aliases: z.string().trim().max(255).optional().nullable(),
+    category: z.string().trim().max(100).optional().nullable(),
+    calories: z.number().min(0).max(2000).optional(),
+    protein: z.number().min(0).max(200).optional(),
+    carbs: z.number().min(0).max(200).optional(),
+    fat: z.number().min(0).max(200).optional(),
+    servingGrams: z.number().min(1).max(5000).optional().nullable(),
+    servingUnit: z.string().trim().max(16).optional().nullable(),
+    sodiumMg: z.number().min(0).max(100000).optional().nullable(),
+    dietaryFiber: z.number().min(0).max(100).optional().nullable(),
+    sugar: z.number().min(0).max(200).optional().nullable(),
+    barcode: z.string().trim().max(32).optional().nullable(),
+    searchBoost: z.number().int().min(-100).max(200).optional(),
+    reviewNote: z.string().trim().max(255).optional().nullable(),
+  })
+  .refine(
+    (data) =>
+      !(
+        typeof data.servingUnit === "string" &&
+        data.servingUnit.trim().length > 0 &&
+        data.servingGrams === null
+      ),
+    {
+      message: "填写单份量词时必须同时填写单份克数（1-5000g）",
+      path: ["servingGrams"],
+    },
+  );
 
 export const adminRejectSubmissionSchema = z.object({
   reviewNote: z.string().trim().max(255).optional().nullable(),
@@ -622,17 +656,66 @@ export async function approveFoodSubmission(
       .for("update");
     if (!sub) return null;
 
-    const finalBrand =
-      overrides.brand !== undefined ? normalizeOptionalText(overrides.brand) : sub.brand;
-    const rawName = (overrides.name ?? sub.name).trim();
-    const displayName =
-      finalBrand && !rawName.toLowerCase().includes(finalBrand.toLowerCase())
-        ? `${finalBrand} ${rawName}`.slice(0, 255)
-        : rawName.slice(0, 255);
     const foodCode =
       overrides.foodCode?.trim() ||
       sub.publishedFoodCode ||
       `COMM_${sub.id.replace(/-/g, "").slice(0, 12).toUpperCase()}`;
+
+    const [existingByTargetCode] = await tx
+      .select()
+      .from(foodReference)
+      .where(eq(foodReference.foodCode, foodCode))
+      .for("update");
+
+    if (existingByTargetCode && existingByTargetCode.foodCode !== sub.publishedFoodCode) {
+      throw new FoodSubmissionReviewError(
+        `参考库编码 ${foodCode} 已存在（来源：${existingByTargetCode.source}），请更换编码以免覆盖既有条目`,
+        "FOOD_CODE_EXISTS",
+        409,
+      );
+    }
+
+    const [existingPublished] =
+      sub.publishedFoodCode && sub.publishedFoodCode !== foodCode
+        ? await tx
+            .select()
+            .from(foodReference)
+            .where(eq(foodReference.foodCode, sub.publishedFoodCode))
+            .for("update")
+        : [existingByTargetCode];
+
+    const finalBrand =
+      overrides.brand !== undefined ? normalizeOptionalText(overrides.brand) : sub.brand;
+    const rawName = (overrides.name ?? existingPublished?.name ?? sub.name).trim();
+    const displayName =
+      finalBrand && !rawName.toLowerCase().includes(finalBrand.toLowerCase())
+        ? `${finalBrand} ${rawName}`.slice(0, 255)
+        : rawName.slice(0, 255);
+
+    const resolvedServingGrams =
+      overrides.servingGrams !== undefined
+        ? overrides.servingGrams
+        : existingPublished
+          ? existingPublished.servingGrams
+          : sub.servingGrams;
+    const candidateServingUnit =
+      overrides.servingUnit !== undefined
+        ? normalizeOptionalText(overrides.servingUnit)
+        : existingPublished
+          ? existingPublished.servingUnit
+          : normalizeOptionalText(sub.servingUnit);
+
+    if (
+      candidateServingUnit !== null &&
+      resolvedServingGrams === null &&
+      (overrides.servingUnit !== undefined || overrides.servingGrams !== undefined)
+    ) {
+      throw new FoodSubmissionReviewError(
+        "填写单份量词时必须同时填写单份克数（1-5000g）",
+        "INVALID_SERVING_UNIT",
+        400,
+      );
+    }
 
     const refValues = {
       foodCode,
@@ -640,54 +723,57 @@ export async function approveFoodSubmission(
       aliases:
         overrides.aliases !== undefined
           ? normalizeOptionalText(overrides.aliases)
-          : finalBrand
-            ? rawName
-            : null,
-      category: normalizeOptionalText(overrides.category) ?? "包装食品（社区精选）",
-      calories: overrides.calories ?? sub.calories,
-      protein: overrides.protein ?? sub.protein,
-      carbs: overrides.carbs ?? sub.carbs,
-      fat: overrides.fat ?? sub.fat,
+          : existingPublished
+            ? existingPublished.aliases
+            : finalBrand
+              ? rawName
+              : null,
+      category:
+        overrides.category !== undefined
+          ? (normalizeOptionalText(overrides.category) ?? "包装食品（社区精选）")
+          : (existingPublished?.category ?? "包装食品（社区精选）"),
+      calories: overrides.calories ?? existingPublished?.calories ?? sub.calories,
+      protein: overrides.protein ?? existingPublished?.protein ?? sub.protein,
+      carbs: overrides.carbs ?? existingPublished?.carbs ?? sub.carbs,
+      fat: overrides.fat ?? existingPublished?.fat ?? sub.fat,
       dietaryFiber:
-        overrides.dietaryFiber !== undefined ? overrides.dietaryFiber : sub.dietaryFiber,
-      sodiumMg: overrides.sodiumMg !== undefined ? overrides.sodiumMg : sub.sodiumMg,
-      sugar: overrides.sugar !== undefined ? overrides.sugar : sub.sugar,
-      servingGrams:
-        overrides.servingGrams !== undefined ? overrides.servingGrams : sub.servingGrams,
-      servingUnit:
-        overrides.servingUnit !== undefined
-          ? normalizeOptionalText(overrides.servingUnit)
-          : sub.servingUnit,
+        overrides.dietaryFiber !== undefined
+          ? overrides.dietaryFiber
+          : existingPublished
+            ? existingPublished.dietaryFiber
+            : sub.dietaryFiber,
+      sodiumMg:
+        overrides.sodiumMg !== undefined
+          ? overrides.sodiumMg
+          : existingPublished
+            ? existingPublished.sodiumMg
+            : sub.sodiumMg,
+      sugar:
+        overrides.sugar !== undefined
+          ? overrides.sugar
+          : existingPublished
+            ? existingPublished.sugar
+            : sub.sugar,
+      servingGrams: resolvedServingGrams,
+      servingUnit: resolvedServingGrams !== null ? candidateServingUnit : null,
       barcode:
         overrides.barcode !== undefined
           ? normalizeOptionalText(overrides.barcode?.replace(/\s+/g, ""))
-          : sub.barcode,
-      source: "community" as const,
-      searchBoost: overrides.searchBoost ?? 10,
+          : existingPublished
+            ? existingPublished.barcode
+            : sub.barcode,
+      source: existingPublished?.source ?? ("community" as const),
+      searchBoost: overrides.searchBoost ?? existingPublished?.searchBoost ?? 10,
     };
 
-    await tx
-      .insert(foodReference)
-      .values(refValues)
-      .onDuplicateKeyUpdate({
-        set: {
-          name: refValues.name,
-          aliases: refValues.aliases,
-          category: refValues.category,
-          calories: refValues.calories,
-          protein: refValues.protein,
-          carbs: refValues.carbs,
-          fat: refValues.fat,
-          dietaryFiber: refValues.dietaryFiber,
-          sodiumMg: refValues.sodiumMg,
-          sugar: refValues.sugar,
-          servingGrams: refValues.servingGrams,
-          servingUnit: refValues.servingUnit,
-          barcode: refValues.barcode,
-          source: "community",
-          searchBoost: refValues.searchBoost,
-        },
-      });
+    if (existingPublished) {
+      await tx
+        .update(foodReference)
+        .set(refValues)
+        .where(eq(foodReference.id, existingPublished.id));
+    } else {
+      await tx.insert(foodReference).values(refValues);
+    }
 
     const now = new Date();
     await tx

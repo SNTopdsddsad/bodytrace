@@ -69,7 +69,19 @@ export const adminCreateFoodReferenceSchema = z
     searchBoost: z.number().int().min(-100).max(200).optional().default(0),
     edible: z.number().min(0).max(100).nullable().optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (data) =>
+      !(
+        typeof data.servingUnit === "string" &&
+        data.servingUnit.trim().length > 0 &&
+        (data.servingGrams === null || data.servingGrams === undefined)
+      ),
+    {
+      message: "填写单份自然量词时必须同时填写单份克数（1-5000g）",
+      path: ["servingGrams"],
+    },
+  );
 
 export const adminPatchFoodReferenceSchema = z
   .object({
@@ -103,7 +115,19 @@ export const adminPatchFoodReferenceSchema = z
   .strict()
   .refine((data) => Object.keys(data).length > 0, {
     message: "请至少提供一个要更新的字段",
-  });
+  })
+  .refine(
+    (data) =>
+      !(
+        typeof data.servingUnit === "string" &&
+        data.servingUnit.trim().length > 0 &&
+        data.servingGrams === null
+      ),
+    {
+      message: "填写单份自然量词时必须同时填写单份克数（1-5000g）",
+      path: ["servingGrams"],
+    },
+  );
 
 export function parsePositiveIntId(rawId: string): number | null {
   if (!/^[1-9]\d{0,9}$/.test(rawId.trim())) return null;
@@ -290,11 +314,55 @@ export async function updateAdminFoodReference(
   try {
     return await db.transaction(async (tx) => {
       const [existing] = await tx
-        .select({ id: foodReference.id })
+        .select({
+          id: foodReference.id,
+          source: foodReference.source,
+          calories: foodReference.calories,
+          servingGrams: foodReference.servingGrams,
+          servingUnit: foodReference.servingUnit,
+        })
         .from(foodReference)
         .where(eq(foodReference.id, id))
         .for("update");
       if (!existing) return null;
+
+      const nextSource = patch.source ?? existing.source;
+      const nextCalories =
+        patch.calories !== undefined ? patch.calories : existing.calories;
+      if (
+        patch.calories === null &&
+        (nextSource !== "cfcd" || existing.calories !== null)
+      ) {
+        throw new AdminServiceError(
+          "每 100g 热量不能为空",
+          "CALORIES_REQUIRED",
+          400,
+        );
+      }
+
+      const nextServingGrams =
+        patch.servingGrams !== undefined
+          ? patch.servingGrams
+          : existing.servingGrams;
+      const nextServingUnit =
+        patch.servingUnit !== undefined
+          ? normalizeOptionalText(patch.servingUnit)
+          : existing.servingUnit;
+
+      if (nextServingUnit !== null && nextServingGrams === null) {
+        throw new AdminServiceError(
+          "填写单份自然量词时必须同时填写单份克数（1-5000g）",
+          "INVALID_SERVING_UNIT",
+          400,
+        );
+      }
+      if (nextCalories === null && nextSource !== "cfcd") {
+        throw new AdminServiceError(
+          "精选与众包参考食物必须包含每 100g 热量",
+          "CALORIES_REQUIRED",
+          400,
+        );
+      }
 
       await tx
         .update(foodReference)

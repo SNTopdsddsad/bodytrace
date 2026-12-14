@@ -4,6 +4,7 @@
  */
 import { adminJsonResponse, requireAdminAccess } from "@/lib/admin-auth";
 import { invalidBody } from "@/lib/api-auth";
+import { adminServiceErrorToResponse } from "@/services/admin";
 import {
   adminRejectSubmissionSchema,
   rejectFoodSubmission,
@@ -17,14 +18,30 @@ export async function POST(request: Request, { params }: Ctx) {
   const auth = await requireAdminAccess(request, { mutating: true });
   if (!auth.ok) return auth.response;
 
-  const { id } = await params;
-  const body = await request.json().catch(() => ({}));
-  const parsed = adminRejectSubmissionSchema.safeParse(body ?? {});
+  const rawText = await request.text();
+  let body: unknown = {};
+  if (rawText.trim().length > 0) {
+    try {
+      body = JSON.parse(rawText);
+    } catch {
+      return adminJsonResponse({ error: "请求体必须为合法的 JSON 对象" }, 400);
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return adminJsonResponse({ error: "请求体必须为合法的 JSON 对象" }, 400);
+    }
+  }
+
+  const parsed = adminRejectSubmissionSchema.safeParse(body);
   if (!parsed.success) return invalidBody(parsed.error);
 
-  const submission = await rejectFoodSubmission(id, parsed.data.reviewNote);
-  if (!submission) {
-    return adminJsonResponse({ error: "待审核食物记录不存在" }, 404);
+  const { id } = await params;
+  try {
+    const submission = await rejectFoodSubmission(id, parsed.data.reviewNote);
+    if (!submission) {
+      return adminJsonResponse({ error: "待审核食物记录不存在" }, 404);
+    }
+    return adminJsonResponse({ submission });
+  } catch (error) {
+    return adminServiceErrorToResponse(error);
   }
-  return adminJsonResponse({ submission });
 }

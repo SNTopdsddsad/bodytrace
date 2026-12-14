@@ -10,6 +10,7 @@ process.env.DATABASE_URL ??= "mysql://unit_test:unit_test@127.0.0.1:3306/bodytra
 const {
   AI_RUNTIME_CONFIG_CACHE_TTL_MS,
   AiConfigError,
+  aiConfigErrorToResponse,
   buildAdminAiConfigView,
   decryptAiApiKey,
   encryptAiApiKey,
@@ -658,6 +659,81 @@ test("连通性探测与管理路由：免重填密钥复用库内密文、请�
   assert.equal(failedProbe.body.ok, false);
   assert.equal(JSON.stringify(failedProbe.body).includes(badKey), false, "探测错误响应绝不可反射明文密钥");
   assert.match(failedProbe.body.error, /HTTP 401/);
+
+  // 3b. 支持 tier = "pro" 探测 Pro 模型，以及显式传 null 模拟“清空库内旧覆盖值回退 .env”的未保存表单状态
+  const fallbackEnv = {
+    BETTER_AUTH_SECRET: env.BETTER_AUTH_SECRET,
+    AI_VISION_BASE_URL: "https://vision-env.example.com/v1",
+    AI_VISION_API_KEY: "sk-env-fallback-vision-key-0001",
+    AI_PRO_VISION_MODEL: "qwen3-vl-max-env",
+  };
+  const proFallbackCalls = [];
+  const proFallbackProbe = await probeAiModelConnectivity(
+    {
+      target: "vision",
+      tier: "pro",
+      baseUrl: null,
+      apiKey: null,
+      model: null,
+    },
+    {
+      env: fallbackEnv,
+      fetchImpl: async (url, init) => {
+        proFallbackCalls.push({
+          url: String(url),
+          auth: init?.headers?.Authorization,
+          body: JSON.parse(String(init?.body ?? "{}")),
+        });
+        return Response.json({
+          choices: [{ message: { role: "assistant", content: "OK" } }],
+        });
+      },
+    },
+  );
+  assert.equal(proFallbackProbe.status, 200);
+  assert.equal(proFallbackProbe.body.ok, true);
+  assert.equal(proFallbackProbe.body.tier, "pro");
+  assert.equal(proFallbackProbe.body.model, "qwen3-vl-max-env");
+  assert.equal(
+    proFallbackProbe.body.endpoint,
+    "https://vision-env.example.com/v1/chat/completions",
+  );
+  assert.equal(
+    proFallbackCalls[0].auth,
+    "Bearer sk-env-fallback-vision-key-0001",
+    "勾选清空库内密钥后探测应使用回退的 .env 密钥而非旧数据库密文",
+  );
+
+  // 3c. 未迁移（ER_NO_SUCH_TABLE 1146）时：strictMigrationCheck 向上抛供页面展示迁移提示，aiConfigErrorToResponse 返回 503 SCHEMA_NOT_MIGRATED
+  setAiRuntimeConfigRepositoryForTest({
+    async readRow() {
+      const err = new Error("Table 'bodytrace_ai_runtime_config' doesn't exist");
+      err.code = "ER_NO_SUCH_TABLE";
+      err.errno = 1146;
+      throw err;
+    },
+    async upsertRow() {
+      const err = new Error("Table 'bodytrace_ai_runtime_config' doesn't exist");
+      err.code = "ER_NO_SUCH_TABLE";
+      err.errno = 1146;
+      throw err;
+    },
+  });
+  // 默认模式仍优雅降级不崩（供 C 端与总览使用）
+  const degradedAdminView = await getAdminAiConfig({ env: fallbackEnv });
+  assert.equal(degradedAdminView.configSource, "env");
+  // 页面直读 strictMigrationCheck=true 显式抛出缺表错误
+  await assert.rejects(
+    () => getAdminAiConfig({ env: fallbackEnv, strictMigrationCheck: true }),
+    (err) => err && err.code === "ER_NO_SUCH_TABLE",
+  );
+  const notMigratedRes = aiConfigErrorToResponse({ code: "ER_NO_SUCH_TABLE", errno: 1146 });
+  assert.equal(notMigratedRes.status, 503);
+  const notMigratedBody = await notMigratedRes.json();
+  assert.equal(notMigratedBody.code, "SCHEMA_NOT_MIGRATED");
+
+  // 还原 harness 供后续路由测试继续使用
+  setAiRuntimeConfigRepositoryForTest(harness.repo);
 
   // 4. 验证 /api/v1/admin/ai-config 与 /api/v1/admin/ai-config/test 强制执行 requireAdminAccess
   const prevAdminSecret = process.env.ADMIN_SECRET;

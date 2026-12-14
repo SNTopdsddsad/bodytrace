@@ -46,7 +46,29 @@ export type AiConfigErrorCode =
   | "AI_CONFIG_INVALID_URL"
   | "AI_CONFIG_INVALID_INPUT"
   | "AI_KEY_MISSING"
-  | "AI_PROBE_FAILED";
+  | "AI_PROBE_FAILED"
+  | "SCHEMA_NOT_MIGRATED";
+
+function isAiConfigSchemaNotMigratedError(error: unknown): boolean {
+  const candidates: unknown[] = [error];
+  if (error && typeof error === "object" && "cause" in error) {
+    candidates.push((error as { cause?: unknown }).cause);
+  }
+  for (const item of candidates) {
+    if (!item || typeof item !== "object") continue;
+    const code = "code" in item ? (item as { code?: unknown }).code : undefined;
+    const errno = "errno" in item ? (item as { errno?: unknown }).errno : undefined;
+    if (
+      code === "ER_NO_SUCH_TABLE" ||
+      code === "ER_BAD_FIELD_ERROR" ||
+      errno === 1146 ||
+      errno === 1054
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export class AiConfigError extends Error {
   constructor(
@@ -1107,10 +1129,20 @@ function resolvePatchedLimit(
   return incoming;
 }
 
-/** GET /api/v1/admin/ai-config：强制从最新存储读取并返回完全脱敏的管理视图。 */
+/**
+ * GET /api/v1/admin/ai-config：强制从最新存储读取并返回完全脱敏的管理视图。
+ * 传入 `strictMigrationCheck: true` 时（如后台管理页面直读），若 `bodytrace_ai_runtime_config`
+ * 尚未执行迁移则向上抛出原始数据库错误，供页面展示迁移提示而不是在点击保存时才报 500。
+ */
 export async function getAdminAiConfig(options?: {
   env?: Record<string, string | undefined>;
+  strictMigrationCheck?: boolean;
 }): Promise<AdminAiConfigView> {
+  if (options?.strictMigrationCheck) {
+    const row = await activeRepository.readRow();
+    primeAiRuntimeConfigCache(row);
+    return buildAdminAiConfigView(row, options?.env ?? process.env);
+  }
   const row = await loadCachedAiRuntimeConfigRow({ forceRefresh: true });
   return buildAdminAiConfigView(row, options?.env ?? process.env);
 }
@@ -1236,17 +1268,21 @@ export async function updateAdminAiConfig(
 export const adminTestAiConfigSchema = z
   .object({
     target: z.enum(["vision", "text"]),
-    baseUrl: z.string().max(512).optional(),
-    apiKey: z.string().max(512).optional(),
-    model: z.string().max(128).optional(),
+    tier: z.enum(["free", "pro"]).optional(),
+    baseUrl: z.string().max(512).nullable().optional(),
+    apiKey: z.string().max(512).nullable().optional(),
+    model: z.string().max(128).nullable().optional(),
+    fallbackFreeModel: z.string().max(128).nullable().optional(),
+    clearCrossChannelDbKey: z.boolean().optional(),
   })
   .strict();
 
-export type AdminTestAiConfigInput = z.infer<typeof adminTestAiConfigSchema>;
+export type AdminTestAiConfigInput = z.input<typeof adminTestAiConfigSchema>;
 
 export type AiConnectivityProbeSuccess = {
   ok: true;
   target: "vision" | "text";
+  tier?: "free" | "pro";
   endpoint: string;
   model: string;
   latencyMs: number;
@@ -1255,6 +1291,7 @@ export type AiConnectivityProbeSuccess = {
 export type AiConnectivityProbeFailure = {
   ok: false;
   target: "vision" | "text";
+  tier?: "free" | "pro";
   endpoint: string;
   model: string;
   latencyMs: number;
@@ -1328,10 +1365,82 @@ export async function probeAiModelConnectivity(
 ): Promise<{ status: number; body: AiConnectivityProbeResult }> {
   const env = options?.env ?? process.env;
   const fetchFn = options?.fetchImpl ?? fetch;
-  const effective = await getEffectiveAiRuntimeConfig({ env, forceRefresh: true });
+  const tier = input.tier ?? "free";
+  const storedRow = await loadCachedAiRuntimeConfigRow({ forceRefresh: true });
+  const envFallback = mergeAiRuntimeConfig(null, env);
+
+  const normalizedFallbackFree =
+    input.fallbackFreeModel === undefined
+      ? undefined
+      : input.fallbackFreeModel === null || input.fallbackFreeModel.trim() === ""
+        ? null
+        : validateModelIdentifier(input.fallbackFreeModel, "免费版文本模型名称");
+
+  const simulatedRow: AiRuntimeConfigRow | null = storedRow
+    ? {
+        ...storedRow,
+        ...(input.target === "vision" &&
+        (input.baseUrl === null || input.baseUrl === "")
+          ? { visionBaseUrl: null }
+          : {}),
+        ...(input.target === "text" &&
+        (input.baseUrl === null || input.baseUrl === "")
+          ? { textBaseUrl: null }
+          : {}),
+        ...(input.target === "vision" &&
+        (input.apiKey === null || input.apiKey === "")
+          ? { visionApiKeyCipher: null }
+          : {}),
+        ...(input.target === "text" &&
+        (input.apiKey === null || input.apiKey === "")
+          ? { textApiKeyCipher: null }
+          : {}),
+        ...(input.target === "vision" && input.clearCrossChannelDbKey
+          ? { textApiKeyCipher: null }
+          : {}),
+        ...(input.target === "text" && input.clearCrossChannelDbKey
+          ? { visionApiKeyCipher: null }
+          : {}),
+        ...(input.target === "vision" &&
+        tier === "free" &&
+        (input.model === null || input.model === "")
+          ? { visionModel: null }
+          : {}),
+        ...(input.target === "vision" &&
+        tier === "pro" &&
+        (input.model === null || input.model === "")
+          ? { proVisionModel: null }
+          : {}),
+        ...(input.target === "text" &&
+        tier === "free" &&
+        (input.model === null || input.model === "")
+          ? { textModel: null }
+          : {}),
+        ...(input.target === "text" &&
+        tier === "pro" &&
+        (input.model === null || input.model === "")
+          ? { proTextModel: null }
+          : {}),
+        ...(input.target === "text" && normalizedFallbackFree !== undefined
+          ? { textModel: normalizedFallbackFree }
+          : {}),
+      }
+    : null;
+
+  const effective =
+    simulatedRow === null &&
+    input.target === "text" &&
+    typeof normalizedFallbackFree === "string"
+      ? {
+          ...envFallback,
+          textModel: normalizedFallbackFree,
+          proTextModel:
+            nonEmptyText(env.AI_PRO_TEXT_MODEL) ?? normalizedFallbackFree,
+        }
+      : mergeAiRuntimeConfig(simulatedRow, env);
 
   const rawBaseUrl =
-    input.baseUrl && input.baseUrl.trim().length > 0
+    typeof input.baseUrl === "string" && input.baseUrl.trim().length > 0
       ? input.baseUrl
       : input.target === "vision"
         ? effective.visionBaseUrl
@@ -1340,7 +1449,7 @@ export async function probeAiModelConnectivity(
   const urls = buildValidatedChatCompletionsUrl(rawBaseUrl);
 
   let resolvedApiKey: string;
-  if (input.apiKey && input.apiKey.trim().length > 0) {
+  if (typeof input.apiKey === "string" && input.apiKey.trim().length > 0) {
     resolvedApiKey = validatePlainApiKeyInput(input.apiKey);
   } else {
     resolvedApiKey =
@@ -1360,11 +1469,15 @@ export async function probeAiModelConnectivity(
   }
 
   const resolvedModel =
-    input.model && input.model.trim().length > 0
+    typeof input.model === "string" && input.model.trim().length > 0
       ? validateModelIdentifier(input.model, "探测模型名称")
       : input.target === "vision"
-        ? effective.visionModel
-        : effective.textModel;
+        ? tier === "pro"
+          ? effective.proVisionModel
+          : effective.visionModel
+        : tier === "pro"
+          ? effective.proTextModel
+          : effective.textModel;
 
   const requestPayload: Record<string, unknown> = {
     model: resolvedModel,
@@ -1404,6 +1517,7 @@ export async function probeAiModelConnectivity(
         body: {
           ok: false,
           target: input.target,
+          ...(input.tier ? { tier } : {}),
           endpoint: urls.chatUrl,
           model: resolvedModel,
           latencyMs,
@@ -1421,6 +1535,7 @@ export async function probeAiModelConnectivity(
         body: {
           ok: false,
           target: input.target,
+          ...(input.tier ? { tier } : {}),
           endpoint: urls.chatUrl,
           model: resolvedModel,
           latencyMs,
@@ -1436,6 +1551,7 @@ export async function probeAiModelConnectivity(
       body: {
         ok: true,
         target: input.target,
+        ...(input.tier ? { tier } : {}),
         endpoint: urls.chatUrl,
         model: resolvedModel,
         latencyMs,
@@ -1458,6 +1574,7 @@ export async function probeAiModelConnectivity(
       body: {
         ok: false,
         target: input.target,
+        ...(input.tier ? { tier } : {}),
         endpoint: urls.chatUrl,
         model: resolvedModel,
         latencyMs,
@@ -1476,6 +1593,17 @@ export function aiConfigErrorToResponse(error: unknown): Response {
     return Response.json(
       { ok: false, code: error.code, error: error.message },
       { status: error.httpStatus },
+    );
+  }
+  if (isAiConfigSchemaNotMigratedError(error)) {
+    return Response.json(
+      {
+        ok: false,
+        code: "SCHEMA_NOT_MIGRATED",
+        error:
+          "当前数据库尚未完成最新 Schema 迁移（请先执行 npm run db:migrate 应用 0023_ai_runtime_config.sql）",
+      },
+      { status: 503 },
     );
   }
   console.error("[BodyTrace] 后台 AI 配置管理服务异常");

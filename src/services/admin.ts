@@ -61,6 +61,15 @@ export function adminServiceErrorToResponse(error: unknown): Response {
       error.httpStatus,
     );
   }
+  if (isMysqlSchemaNotMigratedError(error)) {
+    return adminJsonResponse(
+      {
+        error: "当前数据库尚未完成最新 Schema 迁移（请先执行 npm run db:migrate）",
+        code: "SCHEMA_NOT_MIGRATED",
+      },
+      503,
+    );
+  }
   throw error;
 }
 

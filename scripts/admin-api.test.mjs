@@ -43,6 +43,7 @@ const {
 } = requireTs("../src/services/admin-food-references.ts", import.meta.url);
 
 const {
+  adminApproveSubmissionSchema,
   adminListSubmissionsQuerySchema,
 } = requireTs("../src/services/foods.ts", import.meta.url);
 
@@ -51,11 +52,19 @@ const {
   formatAdminEntitlementStatusLabel,
   formatAdminPlanLabel,
   formatAdminSourceLabel,
+  formatApiKeySourceLabel,
+  formatFoodCaptureSourceLabel,
+  formatFoodReferenceSourceLabel,
+  formatFoodSubmissionStatusLabel,
   formatPromoStateLabel,
   fromDatetimeLocalInput,
   isPhoneSyntheticEmail,
   toDatetimeLocalInput,
 } = requireTs("../src/components/admin/admin-format.ts", import.meta.url);
+
+const {
+  ALL_ADMIN_NAV_ITEMS,
+} = requireTs("../src/components/admin/admin-nav.ts", import.meta.url);
 
 const adminMeRoute = requireTs("../src/app/api/v1/admin/me/route.ts", import.meta.url);
 const adminOverviewRoute = requireTs("../src/app/api/v1/admin/overview/route.ts", import.meta.url);
@@ -84,6 +93,14 @@ const adminFoodRefByIdRoute = requireTs(
 );
 const adminFoodSubmissionsRoute = requireTs(
   "../src/app/api/v1/admin/food-submissions/route.ts",
+  import.meta.url,
+);
+const adminFoodSubmissionApproveRoute = requireTs(
+  "../src/app/api/v1/admin/food-submissions/[id]/approve/route.ts",
+  import.meta.url,
+);
+const adminFoodSubmissionRejectRoute = requireTs(
+  "../src/app/api/v1/admin/food-submissions/[id]/reject/route.ts",
   import.meta.url,
 );
 
@@ -449,6 +466,46 @@ test("公共食物参考库与众包审核查询参数：ID 校验、营养范�
   assert.equal(adminPatchFoodReferenceSchema.safeParse({}).success, false);
   assert.equal(adminPatchFoodReferenceSchema.safeParse({ searchBoost: 50 }).success, true);
 
+  // 单份量词与单份克数配对校验：有 servingUnit 但无 servingGrams 时必须拦截
+  assert.equal(
+    adminCreateFoodReferenceSchema.safeParse({
+      name: "悬空量词测试",
+      calories: 120,
+      servingUnit: "袋",
+    }).success,
+    false,
+  );
+  assert.equal(
+    adminPatchFoodReferenceSchema.safeParse({
+      servingUnit: "瓶",
+      servingGrams: null,
+    }).success,
+    false,
+  );
+
+  // 众包审核发布 Schema：服务端校验 foodCode 正则与单份量词配对
+  assert.equal(adminApproveSubmissionSchema.safeParse({}).success, true);
+  assert.equal(
+    adminApproveSubmissionSchema.safeParse({ foodCode: "非法编码!" }).success,
+    false,
+  );
+  assert.equal(
+    adminApproveSubmissionSchema.safeParse({
+      foodCode: "COMM_VALID_01",
+      servingGrams: 85,
+      servingUnit: "块",
+      aliases: null,
+    }).success,
+    true,
+  );
+  assert.equal(
+    adminApproveSubmissionSchema.safeParse({
+      servingUnit: "袋",
+      servingGrams: null,
+    }).success,
+    false,
+  );
+
   const subQuery = adminListSubmissionsQuerySchema.safeParse({
     status: "all",
     q: "盒马",
@@ -553,6 +610,18 @@ test("全部后台路由强制执行 401 鉴权（含 no-store）并在参数非
       adminFoodSubmissionsRoute.GET(
         new Request("https://app.bodytrace.example/api/v1/admin/food-submissions"),
       ),
+      adminFoodSubmissionApproveRoute.POST(
+        new Request("https://app.bodytrace.example/api/v1/admin/food-submissions/s1/approve", {
+          method: "POST",
+        }),
+        { params: Promise.resolve({ id: "s1" }) },
+      ),
+      adminFoodSubmissionRejectRoute.POST(
+        new Request("https://app.bodytrace.example/api/v1/admin/food-submissions/s1/reject", {
+          method: "POST",
+        }),
+        { params: Promise.resolve({ id: "s1" }) },
+      ),
     ]);
 
     for (const res of unauthResponses) {
@@ -604,6 +673,37 @@ test("全部后台路由强制执行 401 鉴权（含 no-store）并在参数非
       { params: Promise.resolve({ id: "10" }) },
     );
     assert.equal(emptyPatchRef.status, 400);
+
+    // 众包审核 approve / reject：损坏的非空 JSON 或数组请求体必须返回 400，不得静默降级为 {}
+    const brokenApproveJson = await adminFoodSubmissionApproveRoute.POST(
+      new Request("https://app.bodytrace.example/api/v1/admin/food-submissions/s1/approve", {
+        method: "POST",
+        headers: authHeaders,
+        body: "{broken-json",
+      }),
+      { params: Promise.resolve({ id: "s1" }) },
+    );
+    assert.equal(brokenApproveJson.status, 400);
+
+    const arrayRejectJson = await adminFoodSubmissionRejectRoute.POST(
+      new Request("https://app.bodytrace.example/api/v1/admin/food-submissions/s1/reject", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify(["not-an-object"]),
+      }),
+      { params: Promise.resolve({ id: "s1" }) },
+    );
+    assert.equal(arrayRejectJson.status, 400);
+
+    const invalidApproveCode = await adminFoodSubmissionApproveRoute.POST(
+      new Request("https://app.bodytrace.example/api/v1/admin/food-submissions/s1/approve", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ foodCode: "非法!" }),
+      }),
+      { params: Promise.resolve({ id: "s1" }) },
+    );
+    assert.equal(invalidApproveCode.status, 400);
   } finally {
     if (prevSecret === undefined) delete process.env.ADMIN_SECRET;
     else process.env.ADMIN_SECRET = prevSecret;
@@ -722,7 +822,7 @@ test("后台隐私隔离审计：全部后台模块（API、服务、页面与�
     ...collectTsFiles(path.resolve(scriptDir, "../src/components/admin")),
   ];
   assert.ok(apiRouteTargets.length >= 15, "应扫描到 src/app/api/v1/admin 下的全部后台路由文件");
-  assert.ok(uiTargets.length >= 10, "应扫描到 src/app/admin 与 src/components/admin 下的全部后台页面与组件文件");
+  assert.ok(uiTargets.length >= 16, "应扫描到 src/app/admin 与 src/components/admin 下的全部 7 大模块页面与组件文件");
 
   const forbiddenModules = [
     "energy",
@@ -764,6 +864,16 @@ test("后台前端展示格式化工具：枚举标签映射、手机占位邮�
   assert.equal(formatAdminSourceLabel("admin_grant"), "后台人工授权");
   assert.equal(formatAdminAccountStatusLabel("pending_deletion"), "注销冷静期");
   assert.equal(formatPromoStateLabel("depleted"), "已领完");
+  assert.equal(formatFoodReferenceSourceLabel("cfcd"), "官方成分表");
+  assert.equal(formatFoodCaptureSourceLabel("nutrition_table"), "拍营养表");
+  assert.equal(formatFoodSubmissionStatusLabel("approved"), "已发布");
+  assert.equal(formatApiKeySourceLabel("db"), "数据库加密覆盖");
+
+  assert.equal(ALL_ADMIN_NAV_ITEMS.length, 7);
+  assert.equal(
+    ALL_ADMIN_NAV_ITEMS.every((item) => item.available === true),
+    true,
+  );
 
   const iso = "2027-03-15T06:30:00.000Z";
   assert.equal(toDatetimeLocalInput(iso, "Asia/Shanghai"), "2027-03-15T14:30");

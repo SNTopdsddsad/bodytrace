@@ -127,6 +127,66 @@ export function formatPromoStateLabel(
   }
 }
 
+export function formatFoodReferenceSourceLabel(
+  source: "cfcd" | "curated" | "community" | string,
+): string {
+  switch (source) {
+    case "cfcd":
+      return "官方成分表";
+    case "curated":
+      return "精选维护";
+    case "community":
+      return "社区众包";
+    default:
+      return source || "—";
+  }
+}
+
+export function formatFoodCaptureSourceLabel(
+  source: "nutrition_table" | "ingredients_estimate" | "manual" | string,
+): string {
+  switch (source) {
+    case "nutrition_table":
+      return "拍营养表";
+    case "ingredients_estimate":
+      return "配料表估算";
+    case "manual":
+      return "手动录入";
+    default:
+      return source || "—";
+  }
+}
+
+export function formatFoodSubmissionStatusLabel(
+  status: "pending" | "approved" | "rejected" | string,
+): string {
+  switch (status) {
+    case "pending":
+      return "待审核";
+    case "approved":
+      return "已发布";
+    case "rejected":
+      return "已驳回";
+    default:
+      return status || "—";
+  }
+}
+
+export function formatApiKeySourceLabel(
+  source: "db" | "env" | "none" | string,
+): string {
+  switch (source) {
+    case "db":
+      return "数据库加密覆盖";
+    case "env":
+      return "服务端环境变量 (.env)";
+    case "none":
+      return "未配置";
+    default:
+      return source || "—";
+  }
+}
+
 function getTimeZoneOffsetMs(utcMs: number, timeZone: string): number {
   const parts = new Intl.DateTimeFormat("en-CA", {
     timeZone,
