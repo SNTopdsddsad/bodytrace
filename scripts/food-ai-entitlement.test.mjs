@@ -50,6 +50,9 @@ const {
 
 const {
   buildChatCompletionsUrl,
+  buildMealEstimateRequestBody,
+  buildMealEstimateSystemPrompt,
+  extractReferenceTerms,
   isPurePortionFollowUpText,
   parseHostedEstimateOutput,
   resolveTextModelConfig,
@@ -696,6 +699,69 @@ test("托管 AI 网关模型路由与输出核验：Free/Pro 视觉模型自动�
   assert.equal(verified.items[0].matchedFoodId, null);
   assert.equal(verified.items[1].source, "reference");
   assert.equal(verified.items[1].per100g.calories, 144);
+});
+
+test("饮食估算聚合粒度提示词、上游请求体组装与词级检索清洗：不误拆菜名且禁止拆解原料", () => {
+  assert.deepEqual(extractReferenceTerms("一碗青菜油炸面的热量"), ["青菜油炸面"]);
+  assert.deepEqual(extractReferenceTerms("一碗青菜油炸面有多少热量？"), ["青菜油炸面"]);
+  assert.deepEqual(extractReferenceTerms("请问一碗青菜油炸面热量多少？"), ["青菜油炸面"]);
+  // 验证不会把带「有 / 加 / 和」字的品牌或菜名从中间误切
+  assert.deepEqual(extractReferenceTerms("请问有机花菜的热量是多少？"), ["有机花菜"]);
+  assert.deepEqual(extractReferenceTerms("一罐加多宝的热量"), ["加多宝"]);
+  assert.deepEqual(extractReferenceTerms("一份加州牛肉面"), ["加州牛肉面"]);
+  assert.deepEqual(extractReferenceTerms("一碗和府捞面"), ["和府捞面"]);
+  assert.deepEqual(extractReferenceTerms("米饭配番茄炒蛋还有青菜"), ["米饭", "番茄炒蛋", "青菜"]);
+  assert.deepEqual(extractReferenceTerms("帮我算一下午饭吃了2个水煮蛋、半碗米饭和一盘番茄炒蛋"), [
+    "水煮蛋",
+    "米饭",
+    "番茄炒蛋",
+  ]);
+  assert.deepEqual(extractReferenceTerms("一碗牛肉面加卤蛋"), ["牛肉面", "卤蛋"]);
+
+  const textPrompt = buildMealEstimateSystemPrompt({ useVision: false, revising: false });
+  assert.match(textPrompt, /菜品聚合粒度/);
+  assert.match(textPrompt, /严禁把一道成品菜拆解为多种原材料/);
+  assert.match(textPrompt, /青菜汤面/);
+  assert.match(textPrompt, /切勿为了套用库中的单一原料/);
+  assert.doesNotMatch(textPrompt, /多轮修订/);
+
+  const visionRevisingPrompt = buildMealEstimateSystemPrompt({ useVision: true, revising: true });
+  assert.match(visionRevisingPrompt, /同一碗\/盘复合菜品合为 1 条/);
+  assert.match(visionRevisingPrompt, /若用户转而询问一道全新的无关食物/);
+  assert.match(visionRevisingPrompt, /若用户要求合并多项/);
+
+  // 验证端到端发往上游的纯文本与多图视觉请求体（含 thinking 显式关闭与单碗聚合指令）
+  const textBody = buildMealEstimateRequestBody({
+    modelConfig: { model: "deepseek-flash", hostname: "api.deepseek.com" },
+    trimmedText: "一碗青菜油炸面的热量",
+    imageDataUris: [],
+    personalFoods: [],
+    referenceFoods: [],
+    previousDrafts: [],
+    history: [],
+    sources: [],
+  });
+  assert.deepEqual(textBody.thinking, { type: "disabled" });
+  assert.equal(textBody.messages.length, 2);
+  assert.match(textBody.messages[0].content, /严禁把一道成品菜拆解为多种原材料/);
+  assert.equal(JSON.parse(textBody.messages[1].content).description, "一碗青菜油炸面的热量");
+
+  const multiVisionBody = buildMealEstimateRequestBody({
+    modelConfig: { model: "qwen3-vl-flash", hostname: "dashscope.aliyuncs.com", enableThinking: false },
+    trimmedText: "",
+    imageDataUris: ["data:image/jpeg;base64,AAA", "data:image/jpeg;base64,BBB"],
+    personalFoods: [],
+    referenceFoods: [],
+    previousDrafts: [{ previousDraftId: "d-1", name: "牛肉面", grams: 300 }],
+    history: [{ role: "user", content: "牛肉面" }],
+    sources: [],
+  });
+  assert.equal(multiVisionBody.enable_thinking, false);
+  assert.equal(multiVisionBody.messages.length, 3);
+  assert.match(multiVisionBody.messages[0].content, /5\) 多轮修订/);
+  const visionParts = multiVisionBody.messages[2].content;
+  assert.equal(visionParts.length, 3);
+  assert.match(JSON.parse(visionParts[0].text).description, /同一碗\/盘复合菜合为 1 项/);
 });
 
 test("隐私与 Apple HealthKit 5.1.3 物理隔离审计：AI 模块零健康模块引用、零落盘、显式关闭视觉思考链", () => {
