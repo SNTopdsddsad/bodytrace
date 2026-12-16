@@ -848,7 +848,7 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 **隐私、安全与配额通用规则**：
 
-1. **首次知情同意门控（Apple Guideline 5.1.2(i)）**：调用 `/api/v1/ai/food-label`、`/api/v1/ai/estimate` 或 `/api/v1/ai/prefill-food` 前，当前账号必须已记录 `bodytrace_ai_consent` 授权；未授权时统一返回 `403`：
+1. **首次知情同意门控（Apple Guideline 5.1.2(i)）**：调用 `/api/v1/ai/food-label`、`/api/v1/ai/estimate`、`/api/v1/ai/estimate/stream` 或 `/api/v1/ai/prefill-food` 前，当前账号必须已记录 `bodytrace_ai_consent` 授权；未授权时统一返回 `403`：
    ```json
    { "code": "AI_CONSENT_REQUIRED", "error": "请先阅读并同意云端 AI 数据处理说明" }
    ```
@@ -866,7 +866,7 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
        "quota": { "tier": "free", "dailyLimit": 10, "usedToday": 10, "remaining": 0 }
      }
      ```
-5. **动态热配置与全局紧急熔断**：视觉/文本模型 Base URL、API Key（数据库 AES-256-GCM 密文存储）、Free/Pro 模型名称、思考/联网开关及每日配额均按「`数据库动态配置 > .env 环境变量 > 内置默认值`」三级优先级实时生效（15 秒内存短缓存，管理端修改立即刷新）；当后台将 `aiEnabled` 置为 `false` 时，`/api/v1/ai/{food-label,estimate,prefill-food}` 在扣减用户配额前统一返回 `503`：
+5. **动态热配置与全局紧急熔断**：视觉/文本模型 Base URL、API Key（数据库 AES-256-GCM 密文存储）、Free/Pro 模型名称、思考/联网开关及每日配额均按「`数据库动态配置 > .env 环境变量 > 内置默认值`」三级优先级实时生效（15 秒内存短缓存，管理端修改立即刷新）；当后台将 `aiEnabled` 置为 `false` 时，`/api/v1/ai/{food-label,estimate,estimate/stream,prefill-food}` 在扣减用户配额前统一返回 `503`：
    ```json
    { "code": "AI_UNCONFIGURED", "error": "云端 AI 服务正在维护中，请稍后再试或使用手动录入" }
    ```
@@ -979,6 +979,41 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
   }
 }
 ```
+
+### POST /api/v1/ai/estimate/stream
+
+基于真实 Server-Sent Events（SSE）的渐进式饮食营养估算流式接口，保持原非流式 `POST /api/v1/ai/estimate` 完全兼容不变。
+
+- **输入格式**：与 `POST /api/v1/ai/estimate` 100% 一致，同时支持 `application/json`（纯文本/多轮追问）与 `multipart/form-data`（文本 + 最多 `3` 张压缩参考餐照 `images`，单张 `≤ 4 MiB`）。
+- **前置同步错误契约**：身份鉴权、参数校验、`sharp` 内存 EXIF/GPS 剥离、知情同意门控与每日配额预占均在开启 SSE 流**之前**同步完成；因此 `400`、`401`、`403 AI_CONSENT_REQUIRED`、`413 AI_IMAGE_TOO_LARGE`、`429 AI_QUOTA_EXCEEDED` / `AI_RATE_LIMITED` 及 `503 AI_UNCONFIGURED` 均直接返回标准 `application/json` 错误响应。
+- **流式响应头**：
+  - `Content-Type: text/event-stream; charset=utf-8`
+  - `Cache-Control: no-cache, no-transform`
+  - `Connection: keep-alive`
+  - `X-Accel-Buffering: no`
+- **SSE 报文帧格式**（每帧严格遵循 `event: <name>\ndata: <single-line-json>\n\n`）：
+  1. `event: stage` — 阶段指示胶囊（单调递进）：
+     ```json
+     { "stage": "recognizing" }
+     ```
+     枚举值依次为 `"recognizing"` → `"calculating_calories"` → `"analyzing_macros"` → `"thinking_tips"`。
+  2. `event: partial_head` — 一旦解析出已发现菜品的 `name` 与 `grams` 即刻推送：
+     ```json
+     { "items": [{ "name": "番茄炒蛋", "grams": 200 }] }
+     ```
+  3. `event: partial_calories` — 一旦解析出已发现菜品的 `per100g.calories` 即刻按食用克数折算推送：
+     ```json
+     { "totalCalories": 280, "items": [{ "name": "番茄炒蛋", "grams": 200, "calories": 280 }] }
+     ```
+  4. `event: items_ready` — `items` 数组一闭合（早于 `reply` 与 `quickReplies` 生成完毕）即刻完成个人食物库 / 公共参考库归属核验并推送归一化 `HostedEstimateDraftItem[]`：
+     ```json
+     { "items": [{ "name": "番茄炒蛋", "source": "ai", "matchedFoodId": null, "matchedReferenceCode": null, "assumption": "家常做法含烹调用油约200g", "grams": 200, "servingGrams": 200, "per100g": { "calories": 140, "protein": 8, "carbs": 15, "fat": 5 }, "suggestSaveToLibrary": false }] }
+     ```
+  5. `event: done` — 完整 `HostedEstimateResponse` 最终载荷（包含 `reply`、`items`、`quickReplies`、`webSources`、`sources`、`searchWarning`、`webSearchUsed`、`visionUsed`、`quota`）。
+  6. `event: error` — 流建立后若上游大模型返回可退费 `5xx/429` 或网络中断，服务端先调用 `refundAiQuotaBestEffort` 自动退回本次配额，再推送流内错误事件并闭合连接；若模型输出无法解析为合法营养结构，则推送 `AI_PARSE_ERROR`：
+     ```json
+     { "code": "AI_UPSTREAM_ERROR", "error": "AI 模型网关繁忙（HTTP 502），请稍后重试（本次未扣减额度）" }
+     ```
 
 ### POST /api/v1/ai/prefill-food
 
