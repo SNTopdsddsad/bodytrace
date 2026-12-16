@@ -7,9 +7,8 @@
  * - docs/legal_web/privacy.html 与 terms.html 独立零依赖导出
  */
 
-// TODO(pre-release): 正式提审/上线前确认并替换最终运营主体名称与官方联系邮箱
+// 正式对外运营主体名称与官方联系邮箱（与客户端 LegalConstants 保持单一数据源一致）
 export const LEGAL_OPERATOR_NAME = "BodyTrace（aigcwe.com）";
-// TODO(pre-release): 正式提审/上线前替换为正式对外客服/隐私邮箱
 export const LEGAL_CONTACT_EMAIL = "xuwudi404@outlook.com";
 
 export const LEGAL_EFFECTIVE_DATE = "2026-12-09";
@@ -221,7 +220,6 @@ ${section.paragraphs.map((p) => `        <p>${escapeHtml(p)}</p>`).join("\n")}
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>${escapeHtml(doc.title)} · BodyTrace</title>
-  <!-- TODO(pre-release): 正式上架前请在单一数据源同步替换最终运营主体名称（当前 ${escapeHtml(LEGAL_OPERATOR_NAME)}）与官方联系邮箱（当前 ${escapeHtml(LEGAL_CONTACT_EMAIL)}）并重新导出 -->
   <style>
     :root {
       --bg: #F9F8F6;

@@ -23,6 +23,7 @@ import {
 import { seedCommonFoods } from "@/db/seed";
 import { isLocalPasswordResetEnabled } from "@/lib/password-reset";
 import { isSmsConfigured, sendLoginSms } from "@/lib/aliyun-sms";
+import { isAppleReviewPhone, verifyAppleReviewOtp } from "@/lib/apple-review-auth";
 import { normalizeMainlandPhoneNumber } from "@/lib/phone-number";
 import { getSmsCodeSettings } from "@/lib/sms-config";
 import { reserveSmsQuota, SmsRateLimitError } from "@/services/sms-rate-limit";
@@ -174,11 +175,12 @@ export const auth = betterAuth({
       if (!parsed.success) {
         throw new APIError("BAD_REQUEST", { code: "INVALID_PHONE_INPUT", message: "请输入中国大陆手机号和正确格式的验证码。" });
       }
-      if (!isSmsConfigured()) {
+      const isReviewPhone = isAppleReviewPhone(parsed.data.phoneNumber);
+      if (!isSmsConfigured() && !isReviewPhone) {
         throw new APIError("SERVICE_UNAVAILABLE", { code: "SMS_UNAVAILABLE", message: "短信登录暂未开放，请稍后再试；原邮箱账号可使用邮箱登录。" });
       }
       await archiveExpiredAccountByPhone(parsed.data.phoneNumber, requestNow);
-      if (ctx.path === "/phone-number/send-otp") {
+      if (ctx.path === "/phone-number/send-otp" && !isReviewPhone) {
         try {
           await reserveSmsQuota(parsed.data.phoneNumber, trustedIpHeader ? ctx.headers?.get(trustedIpHeader) ?? null : null);
         } catch (error) {
@@ -225,6 +227,11 @@ export const auth = betterAuth({
     allowedAttempts: 3,
     phoneNumberValidator: value => normalizeMainlandPhoneNumber(value) === value,
     sendOTP: async ({ phoneNumber, code }) => {
+      if (isAppleReviewPhone(phoneNumber)) {
+        // 苹果审核演示号不触发真实阿里云短信发送，也不写入随机验证码；仅清理插件自动生成的明文占位记录。
+        await db.delete(verificationTable).where(eq(verificationTable.identifier, phoneNumber));
+        return;
+      }
       await saveSmsVerification(phoneNumber, code);
       // 插件会先创建明文验证码；实际验证只读取独立的摘要记录。
       await db.delete(verificationTable).where(eq(verificationTable.identifier, phoneNumber));
@@ -236,6 +243,10 @@ export const auth = betterAuth({
       }
     },
     verifyOTP: async ({ phoneNumber, code }) => {
+      if (isAppleReviewPhone(phoneNumber)) {
+        if (verifyAppleReviewOtp(phoneNumber, code)) return true;
+        throw new APIError("BAD_REQUEST", { code: "INVALID_OTP", message: "验证码不正确。" });
+      }
       const result = await consumeSmsVerification(phoneNumber, code);
       if (result === "valid") return true;
       if (result === "attempts-exceeded") {
