@@ -1073,19 +1073,24 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 ```json
 {
   "signedTransactionInfo": "<Apple StoreKit 2 JWS>",
-  "productId": "com.bodytrace.pro.yearly"
+  "signedRenewalInfo": "<可选，Apple StoreKit 2 续订状态 JWS>",
+  "productId": "com.aigcwe.bodytrace.pro.yearly"
 }
 ```
 
-- 服务端验证 Apple JWS 签名与 `bundleId` / 商品映射，按 `originalTransactionId`（`externalSubId` 唯一约束）绑定当前 `userId`：若同一 Apple 订阅已绑定至其他 BodyTrace 账号，返回 `409` 阻止跨账号刷取配额。
+- 正式商品标识：`com.aigcwe.bodytrace.pro.monthly`（月度）、`com.aigcwe.bodytrace.pro.yearly`（年度）、`com.aigcwe.bodytrace.pro.lifetime`（终身买断），由服务端环境变量 `APPLE_PRODUCT_*` 映射。
+- 服务端使用 Apple Root CA G2/G3 校验整条 `x5c` 证书链（叶、中间、根证书有效期与签发关系）及 ES256 签名；当服务端已配置 `APPLE_BUNDLE_ID`（如 `com.aigcwe.bodytrace`）时，**强制要求交易凭证内的 `bundleId` 非空且严格相等**，缺失或不匹配均返回 `400 BUNDLE_ID_MISMATCH`。
+- 可选字段 `signedRenewalInfo`：传入时使用同一验签器校验其签名与 `originalTransactionId` 一致性（不一致返回 `400`），并优先依据 `autoRenewStatus === 1` 写入真实 `autoRenew` 状态，避免用户关闭自动续订后点击「恢复购买」将 `autoRenew` 误覆写回 `true`；未传入且为同订阅老交易重复验签时，保留数据库既有的 `autoRenew` 状态。交易载荷若包含 `appAccountToken`，会一并写入 `bodytrace_subscription_event.rawSummary` 审计留痕。
+- 按 `originalTransactionId`（`externalSubId` 唯一约束）绑定当前 `userId`：若同一 Apple 订阅已绑定至其他 BodyTrace 账号，返回 `409` 阻止跨账号刷取配额。
 - 按 `transactionId`（`externalEventId`）幂等记录 `bodytrace_subscription_event`，重复提交安全返回最新权益快照 `200`。
 
 ### POST /api/v1/webhooks/apple
 
 免登录公开 Webhook 端点，供 Apple App Store Server Notifications V2 异步回调使用。请求体为 `{ "signedPayload": "<Apple JWS>" }`：
 
-- 验签后按 `notificationUUID` 幂等落入 `bodytrace_subscription_event`；
-- 自动同步续期（`DID_RENEW` / `SUBSCRIBED`）、扣款失败账单宽限期（`DID_FAIL_TO_RENEW` → `grace_period`）、到期（`EXPIRED` → `expired`）、关闭/开启自动续订（`DID_CHANGE_RENEWAL_STATUS`）以及退款/撤销回收（`REFUND` / `REVOKE` → `revoked`）。
+- 验签规则与 `apple-verify` 一致：校验全链路证书有效期与 ES256 签名；配置 `APPLE_BUNDLE_ID` 时，非 `TEST` 通知强制要求 `data.bundleId` 非空且严格相等（`TEST` 通知若携带 `data.bundleId` 亦须匹配），否则返回 `400 BUNDLE_ID_MISMATCH`；
+- 验签后按 `notificationUUID` 幂等落入 `bodytrace_subscription_event`，仅凭唯一约束 `externalSubId === originalTransactionId` 定位用户（不限定 `source === "app_store"`），确保订阅用户后续核销兑换码叠加权益后仍能正确接收续期与退款通知；
+- 自动同步续期（`DID_RENEW` / `SUBSCRIBED`）、扣款失败账单宽限期（`DID_FAIL_TO_RENEW` → `grace_period`）、到期（`EXPIRED` → `expired`）、关闭/开启自动续订（`DID_CHANGE_RENEWAL_STATUS`）以及退款/撤销回收（`REFUND` / `REVOKE` → `revoked`）；有效 `pro_lifetime` 用户收到旧周期订阅 `EXPIRED` 通知不会被降级，收到终身商品 `REFUND` / `REVOKE` 时照常吊销。
 
 ## 数据管理与账号注销（records / account）
 
