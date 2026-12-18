@@ -90,6 +90,7 @@ export type BuddyTodayResponse = {
   me: BuddyPersonSummaryDto;
   latestReceivedNudge: BuddyNudgeDto | null;
   latestSentNudge: BuddyNudgeDto | null;
+  todayNudges: BuddyNudgeDto[];
   unreadNudgeCount: number;
   needsRemindBuddy: boolean;
   nudgeCooldownSeconds: number;
@@ -206,6 +207,11 @@ async function loadPersonTodayData(
       .select({
         mealType: mealPhoto.mealType,
         thumbKey: mealPhoto.thumbKey,
+        position: mealPhoto.position,
+        isCover: mealPhoto.isCover,
+        aestheticScore: mealPhoto.aestheticScore,
+        isUtility: mealPhoto.isUtility,
+        isLowQuality: mealPhoto.isLowQuality,
         createdAt: mealPhoto.createdAt,
         mealTime: mealPhoto.mealTime,
       })
@@ -234,11 +240,8 @@ async function loadPersonTodayData(
     photoRows
       .filter((p): p is typeof p & { mealType: MealType } => p.mealType !== "body")
       .map(async (p) => ({
-        mealType: p.mealType,
-        mealTime: p.mealTime,
-        thumbKey: p.thumbKey,
+        ...p,
         thumbUrl: options.sharePhotos ? await resolveThumbUrlSafe(p.thumbKey) : null,
-        createdAt: p.createdAt,
       })),
   );
 
@@ -928,6 +931,7 @@ export async function getBuddyToday(
       me: summarizeBuddyPersonToday(myData),
       latestReceivedNudge: null,
       latestSentNudge: null,
+      todayNudges: [],
       unreadNudgeCount: 0,
       needsRemindBuddy: false,
       nudgeCooldownSeconds: 0,
@@ -940,7 +944,7 @@ export async function getBuddyToday(
   if (!pair) return unbound();
   const { mine: myMember, peer: buddyMem, link: linkRow } = pair;
 
-  const [myData, peerData, streakDays, recentNudges, [unreadCountRow], [sentTodayRow]] =
+  const [myData, peerData, streakDays, todayRows, [latestSentRow], [unreadCountRow], [sentTodayRow]] =
     await Promise.all([
       loadPersonTodayData(userId, bizDate, { sharePhotos: true, shareCalories: true }),
       loadPersonTodayData(myMember.buddyUserId, bizDate, {
@@ -959,11 +963,17 @@ export async function getBuddyToday(
         .where(
           and(
             eq(buddyNudge.linkId, myMember.linkId),
+            eq(buddyNudge.bizDate, bizDate),
             or(eq(buddyNudge.senderUserId, userId), eq(buddyNudge.receiverUserId, userId)),
           ),
         )
-        .orderBy(desc(buddyNudge.createdAt))
+        .orderBy(desc(buddyNudge.createdAt), desc(buddyNudge.id))
         .limit(12),
+      // 冷却跨业务日生效，不能从截断后的今日列表推断。
+      db.select().from(buddyNudge)
+        .where(and(eq(buddyNudge.linkId, myMember.linkId), eq(buddyNudge.senderUserId, userId)))
+        .orderBy(desc(buddyNudge.createdAt), desc(buddyNudge.id))
+        .limit(1),
       db
         .select({ value: count() })
         .from(buddyNudge)
@@ -1011,10 +1021,7 @@ export async function getBuddyToday(
     };
   };
 
-  const latestReceivedRow = recentNudges.find(
-    (n) => n.receiverUserId === userId && n.bizDate === bizDate,
-  );
-  const latestSentRow = recentNudges.find((n) => n.senderUserId === userId);
+  const todayNudges = todayRows.map(toNudgeDto);
 
   const cooldownLimitSec = getBuddyNudgeCooldownSeconds();
   let nudgeCooldownSeconds = 0;
@@ -1036,7 +1043,8 @@ export async function getBuddyToday(
     },
     buddy: buddySummary,
     me: meSummary,
-    latestReceivedNudge: latestReceivedRow ? toNudgeDto(latestReceivedRow) : null,
+    todayNudges,
+    latestReceivedNudge: todayNudges.find((n) => !n.isFromMe) ?? null,
     latestSentNudge: latestSentRow ? toNudgeDto(latestSentRow) : null,
     unreadNudgeCount: unreadCountRow?.value ?? 0,
     needsRemindBuddy: shouldPromptRemindBuddy(buddySummary.mealSlots, now),

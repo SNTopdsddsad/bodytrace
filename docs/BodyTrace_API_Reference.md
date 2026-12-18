@@ -449,6 +449,7 @@ iOS 原生登录，无需已有会话。每次授权使用安全随机源生成�
 | --- | --- | --- |
 | POST | `/api/v1/meal-photos` | 上传单张照片，支持按 `requestId` 幂等重试 |
 | GET | `/api/v1/meal-photos?requestId=UUID` | 核对一次上传是否已经保存 |
+| PATCH | `/api/v1/meal-photos/:photoId/cover` | 指定本人该时段的饭搭子封面 |
 | DELETE | `/api/v1/meal-photos/:photoId` | 删除本人照片 |
 
 照片列表从 `GET /api/v1/meals?date=` 的顶层 `photos`、`GET /api/v1/summary?date=` 的 `byMeal[].photos` 读取。食物记录对象不再附带 `photos`。照片不产生热量或营养估计。
@@ -463,6 +464,7 @@ iOS 原生登录，无需已有会话。每次授权使用安全随机源生成�
 | `url` / `thumbUrl` | string 或 null | WebP 主图 / 缩略图地址，各自生成失败时返回 null |
 | `width` / `height` | number | 主图宽高，单位 px |
 | `position` | number | 餐内排序值，从 0 递增；删除后不重排，可能不连续或大于 5 |
+| `isCover` | boolean | 是否带有手动封面标记，自动选中不会写入标记 |
 
 列表包含四个餐次的全部未删除照片。地址生成失败时保留照片的 ID、顺序和尺寸，已入库的上传仍可按编号核对成功。照片数量和餐次 `version` 取决于实际记录，链接失败、恢复或续签均不改变版本。客户端可重新读取餐次以获取地址。签名地址不能长期缓存。响应不包含凭证、对象 key、文件摘要或 `requestId`。
 
@@ -476,6 +478,9 @@ iOS 原生登录，无需已有会话。每次授权使用安全随机源生成�
 | `mealType` | 是 | breakfast / lunch / dinner / snack |
 | `mealTime` | 否 | 与食物记录共用的业务时间 `HH:mm`，重放时改变该字段返回 `409` |
 | `requestId` | 否，新客户端必传 | UUID，当前用户内唯一，重试复用编号和同一份实际上传文件字节 |
+| `aestheticScore` | 否 | 本机美学评分，十进制字符串，范围 `[-1, 1]`，校验后按 `Math.round(v * 1000) / 1000` 保留三位小数 |
+| `isUtility` | 否 | 是否为截图、小票或文档，只接受字符串 `true` 或 `false` |
+| `isLowQuality` | 否 | 是否模糊或过暗，只接受字符串 `true` 或 `false` |
 | `file` | 是 | 单张非空文件，1 B–8 MiB |
 
 上传时省略顶层表单字段 `type`。只要提交该字段，即使值为空或同时提供有效的 `mealType`，接口也返回 400。文件部分可以照常声明 MIME 类型，如下例的 `type=image/png`。
@@ -495,7 +500,7 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 使用合成图片；变量只在本地设置，勿提交真实会话。不要手动设置 multipart Content-Type。
 
-首次成功为 `201 { photo }`；相同用户、编号、日期、餐次及文件重放为 `200 { photo }`，即使满六张仍可重放。相同文件配新编号是新上传；不同用户可以使用相同编号。
+首次成功为 `201 { photo }`。同一用户、编号、日期、餐次、`mealTime` 和文件字节重放为 `200 { photo }`，即使满六张仍可重放。评分字段缺省时存为 `null`，空串、非法布尔值或越界评分返回 `400`。合法评分差异不影响重放，也不覆盖首次入库值。相同文件配新编号是新上传，不同用户可以使用相同编号。
 
 | 状态 | 场景 |
 | --- | --- |
@@ -516,6 +521,12 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 `null` 不代表旧请求已取消，它可能仍在执行。查询错误、超时、非 JSON 响应不能当成 `null`。
 
 客户端为每张照片保存 `date + mealType + requestId + file`。重试先 GET 核对，核对到照片时检查所属餐次并视为完成；返回 `null` 才用原编号、原文件 POST。POST 结果未知时先查询，核对失败保留待重试项，不自动重建。409 不得通过更换编号静默重传。关闭页面或取消请求不撤销服务端上传，重新进入时刷新照片列表。
+
+#### PATCH /api/v1/meal-photos/:photoId/cover
+
+无请求体。成功返回 `200 { photo }`，其中 `photo.isCover = true`。非法 UUID 返回 400，未登录或来源校验失败返回 401，照片不存在、非本人或历史身材照返回 404，本人已软删除的餐照返回 409。
+
+主餐按日期和餐次互斥，加餐按下文饭搭子的三个时段分别设置。切换封面不改变餐次 `version`、最新一餐或打卡时间。设置封面和删除照片都只在照片属于今天时通知搭子刷新小组件。
 
 #### DELETE /api/v1/meal-photos/:photoId
 
@@ -1224,6 +1235,20 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 查询当前用户的绑定状态、当日双人饮食摘要、共同连续打卡天数、最新收发提醒、未读提醒数、15 分钟冷却剩余秒数与本人隐私偏好（`sharePhotos` / `shareCalories`）。未绑定时返回 `isBound: false` 及当前有效的 6 位邀请码（如有）。
 
+每个 `meals[]` 摘要保留单图字段，并增加以下可选字段。
+
+| 字段 | 说明 |
+| --- | --- |
+| `photos` | 最多 3 项，每项含 `thumbKey`、`thumbUrl` 和手动标记 `isCover`。顶层 `thumbKey`、`thumbUrl` 与实际首图一致，无图时均为 `null` |
+| `photoCount` | 当前时段未删除照片总数，签名失败仍计数 |
+| `coverLowQuality` | 仅当实际首图未手动指定且标记为低质量时为 `true` |
+
+优先选手动封面。自动选择时先排除 `isUtility` 和 `isLowQuality` 标记的照片，候选为空时先放宽低质量限制，仍为空时使用全部照片。候选中评分最高者优先，缺分按 0 计。同分或时段重分组后出现多个手动标记时取 `position` 最小者。其余照片按 `position` 升序排列，跳过签名失败的照片后取前三张。
+
+关闭餐照共享后，搭子仍能看到纯照片餐的打卡状态，但 `photos = []`、`photoCount = 0`、`coverLowQuality = false`，单图字段为空。本人看板仍可查看自己的照片。
+
+顶层 `todayNudges` 返回当前绑定、当前业务日收发的最新 12 条纸条，按 `createdAt` 和 `id` 倒序排列。每条含 `id`、`presetKey`、`message`、`senderName`、`isFromMe`、`createdAt` 和 `readAt`。未绑定时为 `[]`。保留 `latestReceivedNudge` 和 `latestSentNudge`。冷却按当前绑定下本人最近一次发送时间计算，跨零点继续生效。
+
 ### POST /api/v1/buddy/invite
 
 生成 6 位数字邀请码（24 小时有效，自动作废本人旧未用码）及深链 `bodytrace://buddy/join?code=XXXXXX`；若当前已绑定饭搭子则返回 `409`。
@@ -1275,7 +1300,9 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 使用桌面展示该入口时的 `linkId`、`bizDate` 与 `period`。按上海时间，00:00 起为 `early`，05:00 起为 `breakfast`，11:00 起为 `lunch`，15:00 起为 `tea`，17:00 起为 `dinner`，21:00 起为 `late`。两人均未分享、本人未分享、对方已分享、换绑、解绑或跨时段时返回 `409`，不发推送，不占额度。缺少参数返回 `400`。成功创建返回 `201`，原请求重放返回 `200`，不会重复推送。`409` 和 `429` 在可用时附带最新快照。App 主动捎话仍使用 `/api/v1/buddy/nudge`。
 
-升级时先应用 `0020_buddy_meal_time` 再启用后端。小组件必须采用新版邀请请求体。
+快照版本仍为 2。每个餐次新增 `thumbKeys`（与看板 `photos` 顺序相同，最多 3 个）、`photoCount`、`coverLowQuality`。旧字段 `thumbKey` 取首项或 `null`。`thumbnailUrls` 包含每个下发标识的临时地址。关闭共享时，搭子收到的 `thumbKeys` 为空，地址表不含该用户的照片。
+
+升级时按顺序应用迁移至 `0024_buddy_photo_cover` 后再启用后端。小组件必须采用新版邀请请求体。
 
 ## 后台管理接口（admin）
 

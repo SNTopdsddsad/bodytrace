@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import ts from "typescript";
+import { require as requireTs } from "tsx/cjs/api";
 import { z } from "zod";
 import { MEAL_ORDER } from "../src/lib/nutrition.ts";
 import * as dates from "../src/lib/date.ts";
@@ -12,6 +13,7 @@ import { MEAL_PHOTO_MAX, MEAL_PHOTO_MAX_BYTES } from "../src/lib/meal-photo.ts";
 const source = ts.transpileModule(readFileSync(new URL("../src/services/meal-photos.ts", import.meta.url), "utf8"), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
 }).outputText;
+const buddy = requireTs("../src/lib/buddy.ts", import.meta.url);
 const slotExports = {};
 vm.runInNewContext(ts.transpileModule(readFileSync(new URL("../src/services/meal-slot.ts", import.meta.url), "utf8"), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
@@ -47,6 +49,7 @@ function service(photos = [row], urlForKey = async key => `https://photos.invali
   vm.runInNewContext(source, { exports, Buffer, Error, console,
     require: name => {
       if (name === "node:crypto") return { createHash };
+      if (name === "@/lib/buddy") return buddy;
       if (name === "drizzle-orm") return {
         eq: (key, value) => item => item[key] === value,
         isNull: key => item => item[key] == null,
@@ -153,6 +156,7 @@ function uncertainService(reads) {
   const exports = {};
   vm.runInNewContext(source, { exports, Buffer, Error, console: { error() {} }, require: name => {
     if (name === "node:crypto") return { createHash };
+    if (name === "@/lib/buddy") return buddy;
     if (name === "drizzle-orm") return { eq() {}, and() {}, isNull() {}, count() {} };
     if (name === "@/db") return { db };
     if (name === "@/db/schema") return { mealPhoto: table(Object.keys(row)), user: table(["id"]) };

@@ -24,7 +24,7 @@ import { todayStr } from "@/lib/date";
 import { RECENT_MEALS_DEFAULT_DAYS, RECENT_MEALS_MAX_DAYS } from "@/lib/meal-reuse";
 import { MEAL_ORDER } from "@/lib/nutrition";
 import { mealClearSchema, mealCopySchema, mealCreateSchema, mealPatchSchema } from "@/services/meals";
-import { mealSlotSchema, mealWriteSlotSchema } from "@/services/meal-slot";
+import { mealSlotSchema, mealWriteSlotSchema, photoFlagText, photoScoreText } from "@/services/meal-slot";
 import { foodInputSchema, foodPatchSchema } from "@/services/foods";
 import { goalsSchema } from "@/services/goals";
 import { profileSchema } from "@/services/profile";
@@ -193,6 +193,7 @@ const MealPhoto = registry.register(
     width: z.number().int(),
     height: z.number().int(),
     position: z.number().int().describe("餐内排序值从 0 递增；删除后不重排"),
+    isCover: z.boolean().optional().describe("是否为用户手动指定的饭搭子封面"),
   }),
 );
 
@@ -836,7 +837,7 @@ registry.registerPath({
   summary: "上传单张餐次照片",
   description:
     "服务端按 EXIF 方向旋转、去 EXIF/GPS、转 WebP（主图长边 ≤1600px，缩略图 ≤480px）。支持 JPEG/PNG/WebP/AVIF（HEVC 编码 HEIC 需先转换），≤8 MiB、≤4000 万像素，每餐最多 6 张有效照片。" +
-    "带 requestId（当前用户内唯一）可幂等重试：首次成功 201，相同用户/编号/日期/餐次/文件重放 200；编号被用于其他日期/餐次/文件返回 409。重试必须复用原编号与同一份文件字节，不要重新压缩。",
+    "首次成功 201。同一用户、requestId、日期、餐次、mealTime 和文件字节重放返回 200。合法评分差异不影响重放，保留首次评分。照片已删除或编号用于其他内容返回 409。",
   request: {
     body: {
       required: true,
@@ -847,6 +848,9 @@ registry.registerPath({
             mealType: mealSlotSchema.shape.mealType,
             mealTime: mealWriteSlotSchema.shape.mealTime,
             requestId: uuid.optional().describe("新客户端必传；幂等重试复用"),
+            aestheticScore: photoScoreText.optional().describe("本机评分，十进制字符串，范围 [-1, 1]，保留三位小数"),
+            isUtility: photoFlagText.optional().describe("是否为截图、小票或文档"),
+            isLowQuality: photoFlagText.optional().describe("是否为低质量照片"),
             file: z.string().openapi({ format: "binary", description: "单张非空图片，1 B–8 MiB" }),
           }).openapi({ not: { required: ["type"] } }),
           encoding: { file: { contentType: "image/jpeg, image/png, image/webp, image/avif" } },
@@ -863,7 +867,7 @@ registry.registerPath({
       description: "幂等重放，返回已保存的照片",
       content: { "application/json": { schema: z.object({ photo: MealPhoto }) } },
     },
-    "400": { description: "表单包含 type 字段、日期/餐次/UUID/文件非法，或该餐已满六张", content: { "application/json": { schema: ApiError } } },
+    "400": { description: "表单包含 type 字段、日期/餐次/UUID/文件/评分非法，或该餐已满六张", content: { "application/json": { schema: ApiError } } },
     "401": { description: "未登录或 Origin 校验失败", content: { "application/json": { schema: ApiError } } },
     "404": { description: "上传提交前用户已被删除", content: { "application/json": { schema: ApiError } } },
     "409": { description: "编号用于其他日期/餐次/文件，或对应照片已删除", content: { "application/json": { schema: ApiError } } },
@@ -894,6 +898,23 @@ registry.registerPath({
     "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
     "409": { description: "对应照片已删除", content: { "application/json": { schema: ApiError } } },
     "502": { description: "数据库暂时无法核对", content: { "application/json": { schema: ApiError } } },
+  },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/v1/meal-photos/{photoId}/cover",
+  operationId: "setMealPhotoCover",
+  tags: ["饮食照片"],
+  summary: "将本人餐照设为该时段的饭搭子封面",
+  description: "加餐按凌晨、日间和夜间分别设置。切换封面不改变整餐版本。仅修改今日照片时通知搭子刷新小组件。",
+  request: { params: z.object({ photoId: uuid }) },
+  responses: {
+    "200": { description: "设置成功，photo.isCover 为 true", content: { "application/json": { schema: z.object({ photo: MealPhoto }) } } },
+    "400": { description: "非法 UUID", content: { "application/json": { schema: ApiError } } },
+    "401": { description: "未登录或 Origin 校验失败", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "照片不存在、非本人或历史身材照", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "照片已删除", content: { "application/json": { schema: ApiError } } },
   },
 });
 
@@ -1859,6 +1880,11 @@ const BuddyLatestMeal = registry.register(
   }),
 );
 
+const buddyPhotoSummary = {
+  photoCount: z.number().int().nonnegative().optional().describe("本时段未删除照片总数，关闭共享时为 0"),
+  coverLowQuality: z.boolean().optional().describe("实际首图为自动选择的低质量照片时为 true"),
+};
+
 const BuddyPersonSummary = registry.register(
   "BuddyPersonSummary",
   z.object({
@@ -1882,6 +1908,10 @@ const BuddyPersonSummary = registry.register(
         timeHHmm: z.string(),
         thumbUrl: z.string().nullable(),
         thumbKey: z.string().nullable(),
+        ...buddyPhotoSummary,
+        photos: z.array(z.object({
+          thumbKey: z.string(), thumbUrl: z.string(), isCover: z.boolean().describe("手动封面标记"),
+        })).max(3).optional().describe("实际首图在前，签名失败跳过，关闭共享时为空"),
       }),
     ),
   }),
@@ -1916,6 +1946,7 @@ const BuddyTodayResponse = registry.register(
     me: BuddyPersonSummary,
     latestReceivedNudge: z.union([BuddyNudge, z.null()]),
     latestSentNudge: z.union([BuddyNudge, z.null()]),
+    todayNudges: z.array(BuddyNudge).max(12).optional().describe("当前绑定当日最新 12 条收发纸条，按创建时间、编号倒序"),
     unreadNudgeCount: z.number().int(),
     needsRemindBuddy: z.boolean(),
     nudgeCooldownSeconds: z.number().int(),
@@ -1941,6 +1972,8 @@ const BuddyWidgetPerson = registry.register(
         foodSummary: z.string(),
         timeHHmm: z.string(),
         thumbKey: z.string().nullable(),
+        ...buddyPhotoSummary,
+        thumbKeys: z.array(z.string()).max(3).optional().describe("与看板 photos 顺序相同，首项为 thumbKey，关闭共享时为空"),
       }),
     ),
   }),

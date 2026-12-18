@@ -9,7 +9,8 @@
 import { createHash } from "node:crypto";
 import { and, asc, count, eq, inArray, isNull, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { mealPhoto, user } from "@/db/schema";
+import { mealEntry, mealPhoto, user } from "@/db/schema";
+import { groupBuddyMeals } from "@/lib/buddy";
 import {
   buildMealPhotoKeys,
   deleteMealPhotoObjects,
@@ -61,6 +62,7 @@ async function toPhotoDto(row: PhotoRow): Promise<MealPhotoDto> {
     width: row.width,
     height: row.height,
     position: row.position,
+    isCover: row.isCover,
   };
 }
 
@@ -106,7 +108,12 @@ class PhotoAbort extends Error {
   }
 }
 
-type PhotoWriteSlot = MealSlot & { mealTime?: string };
+type PhotoWriteSlot = MealSlot & {
+  mealTime?: string;
+  aestheticScore?: number;
+  isUtility?: boolean;
+  isLowQuality?: boolean;
+};
 
 function validateReplay(row: PhotoRow, slot?: PhotoWriteSlot, contentHash?: string) {
   const changedSlot = slot && (
@@ -237,6 +244,7 @@ export async function addMealPhoto(
       const [{ id }] = await tx.insert(mealPhoto).values({
         userId, date: slot.date, mealType: slot.mealType, mealTime: slot.mealTime,
         requestId: requestId ?? null, contentHash,
+        aestheticScore: slot.aestheticScore, isUtility: slot.isUtility, isLowQuality: slot.isLowQuality,
         objectKey: keys.objectKey, thumbKey: keys.thumbKey,
         mimeType: processed.mimeType, byteSize: processed.byteSize,
         width: processed.width, height: processed.height,
@@ -268,10 +276,44 @@ export async function addMealPhoto(
   return { ok: true, photo: await toPhotoDto(saved.row), created: saved.created };
 }
 
+/** 沿用上传、删除和清空的用户锁顺序，签名放在提交之后。 */
+export async function setMealPhotoCover(userId: string, photoId: string) {
+  const row = await db.transaction(async (tx) => {
+    const [owner] = await tx.select({ id: user.id }).from(user)
+      .where(eq(user.id, userId)).for("update");
+    if (!owner) return null;
+    const [photo] = await tx.select().from(mealPhoto)
+      .where(and(eq(mealPhoto.id, photoId), eq(mealPhoto.userId, userId))).for("update");
+    if (!photo || photo.mealType === "body") return null;
+    if (photo.deletedAt) return photo;
+
+    const slot = and(eq(mealPhoto.userId, userId), eq(mealPhoto.date, photo.date),
+      eq(mealPhoto.mealType, photo.mealType), isNull(mealPhoto.deletedAt));
+    let scope = slot;
+    if (photo.mealType === "snack") {
+      // 与看板共用两分钟跨时段归组规则，避免夜宵覆盖下午茶。
+      const foods = await tx.select({ mealType: mealEntry.mealType, mealTime: mealEntry.mealTime, createdAt: mealEntry.createdAt })
+        .from(mealEntry).where(and(eq(mealEntry.userId, userId), eq(mealEntry.date, photo.date), eq(mealEntry.mealType, "snack")));
+      const pictures = await tx.select({ id: mealPhoto.id, mealTime: mealPhoto.mealTime, createdAt: mealPhoto.createdAt })
+        .from(mealPhoto).where(slot);
+      const group = groupBuddyMeals(foods, pictures.map((p) => ({ ...p, mealType: "snack" as const })))
+        .find((g) => g.photos.some((p) => p.id === photoId));
+      if (!group) return null;
+      scope = and(slot, inArray(mealPhoto.id, group.photos.map((p) => p.id)));
+    }
+    await tx.update(mealPhoto).set({ isCover: false }).where(and(scope, eq(mealPhoto.isCover, true)));
+    await tx.update(mealPhoto).set({ isCover: true }).where(and(scope, eq(mealPhoto.id, photoId)));
+    return { ...photo, isCover: true };
+  });
+  if (!row) return { ok: false, status: 404, error: "照片不存在" } as const;
+  if (row.deletedAt) return { ok: false, status: 409, error: "这张照片已删除，请重新选择照片" } as const;
+  return { ok: true, photo: await toPhotoDto(row) } as const;
+}
+
 export async function removeMealPhoto(
   userId: string,
   photoId: string,
-): Promise<boolean> {
+): Promise<string | null> {
   const row = await db.transaction(async (tx) => {
     const [owner] = await tx.select({ id: user.id }).from(user)
       .where(eq(user.id, userId)).for("update");
@@ -305,7 +347,7 @@ export async function removeMealPhoto(
     return photo;
   });
 
-  if (!row) return false;
+  if (!row) return null;
   await deletePhotoObjectsBestEffort([row.objectKey, row.thumbKey]);
-  return true;
+  return row.date;
 }

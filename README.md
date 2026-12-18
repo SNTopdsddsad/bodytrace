@@ -138,6 +138,10 @@ RAM 最小发送权限为 `dysms:SendSms`（资源 `*`）；使用 STS 临时凭
 
 未配置此开关时仅在认证等操作触发时检查过期账号，长期不再登录的账号可能无法及时清理。开发服务器和构建阶段不启动定时任务。
 
+### 饭搭子餐照与纸条（0024）
+
+部署前应用 `0024_buddy_photo_cover.sql`，旧照片默认为未指定封面、无评分。饭搭子看板和 v2 小组件每个时段最多返回 3 张缩略图，看板另含当天最新 12 条纸条。详见 [API 参考](docs/BodyTrace_API_Reference.md#饭搭子与推送设备buddy--devices)。`npm run test:buddy` 和 `npm run test:meal-photo` 无需 MySQL，并发设置封面和餐次版本检查通过 `npm run test:meal-photo-integration` 在隔离库执行。
+
 ### 按餐照片迁移与发布（0008）
 
 `0008_calm_xorn.sql` 从原食物记录回填日期与餐次，合并餐内排序，保留照片、对象 key、请求编号和删除标记；历史超过六张不删除。新接口与网页必须一起发布，旧照片路由移除。`/meals` 返回 `{ entries, photos }`，`summary.byMeal[].photos` 返回分餐照片，食物记录不再带照片字段。
@@ -259,6 +263,7 @@ src/
 | DELETE | `/api/v1/meals/:id` | 删除 |
 | POST | `/api/v1/meal-photos` | 上传单张照片；multipart `date`、`mealType`、`file` + 可选 `requestId` |
 | GET | `/api/v1/meal-photos?requestId=` | 核对一次上传结果；不用于获取照片列表 |
+| PATCH | `/api/v1/meal-photos/:photoId/cover` | 指定本人该时段的饭搭子封面 |
 | DELETE | `/api/v1/meal-photos/:photoId` | 删除照片，保留删除标记防止旧请求重放 |
 | GET | `/api/v1/summary?date=` | 某天汇总（分餐 + 合计 + 目标） |
 | GET | `/api/v1/trends?days=30` | 近 N 天每日合计 |

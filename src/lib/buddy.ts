@@ -238,6 +238,9 @@ export type BuddyMealSlotDetailDto = {
   timeHHmm: string;
   thumbUrl: string | null;
   thumbKey: string | null;
+  photos: { thumbKey: string; thumbUrl: string; isCover: boolean }[];
+  photoCount: number;
+  coverLowQuality: boolean;
 };
 
 export type BuddyPersonSummaryDto = {
@@ -278,6 +281,11 @@ export type RawMealForBuddy = BuddyMealMoment & {
 export type RawPhotoForBuddy = BuddyMealMoment & {
   thumbUrl: string | null;
   thumbKey: string;
+  position: number;
+  isCover: boolean;
+  aestheticScore: number | null;
+  isUtility: boolean | null;
+  isLowQuality: boolean | null;
 };
 
 export const BUDDY_MEAL_PERIODS = ["early", "breakfast", "lunch", "tea", "dinner", "late"] as const;
@@ -345,20 +353,33 @@ export function groupBuddyMeals<E extends BuddyMealMoment, P extends BuddyMealMo
 
   return BUDDY_MEAL_PERIODS.flatMap((period) => {
     const items = foods.filter((food) => food.period === period);
-    const photo = newest(pictures.filter((picture) => picture.period === period));
+    const periodPhotos = pictures.filter((picture) => picture.period === period);
+    // 最新录入决定时间和最新一餐，切换封面不会改变时间。
+    const photo = newest(periodPhotos);
     const last = newest(items);
     const latest = last && (!photo || last.item.createdAt >= photo.item.createdAt) ? last : photo;
     if (!latest) return [];
-    return [{ period, latest, last, photo: photo?.item, entries: items.map(({ item }) => item) }];
+    return [{ period, latest, last, photos: periodPhotos.map(({ item }) => item), entries: items.map(({ item }) => item) }];
   });
 }
 
-function sharedThumb(photo: RawPhotoForBuddy | undefined, sharePhotos: boolean) {
-  if (!sharePhotos || !photo?.thumbUrl) return { thumbUrl: null, thumbKey: null };
-  return {
-    thumbUrl: photo.thumbUrl,
-    thumbKey: createHash("sha256").update(photo.thumbKey).digest("hex"),
-  };
+/** 按上传顺序传入，分数相同或加餐重新分组出现多个手动标记时保留较早的一张。 */
+function pickCover(sorted: RawPhotoForBuddy[]) {
+  const explicit = sorted.find((p) => p.isCover);
+  if (explicit) return explicit;
+  const nonUtility = sorted.filter((p) => !p.isUtility);
+  const clean = nonUtility.filter((p) => !p.isLowQuality);
+  const pool = clean.length ? clean : nonUtility.length ? nonUtility : sorted;
+  return pool.reduce((best, cur) => (cur.aestheticScore ?? 0) > (best.aestheticScore ?? 0) ? cur : best);
+}
+
+function orderMealPhotos(items: RawPhotoForBuddy[]) {
+  if (!items.length) return [];
+  const sorted = [...items].sort((a, b) => a.position - b.position);
+  const cover = pickCover(sorted);
+  return [cover, ...sorted.filter((p) => p !== cover)]
+    .filter((p): p is RawPhotoForBuddy & { thumbUrl: string } => p.thumbUrl !== null)
+    .slice(0, 3);
 }
 
 /** 只保留各餐展示字段。签名地址单独供原生下载，避免写入共享快照。 */
@@ -367,13 +388,18 @@ export function toBuddyWidgetPerson(person: BuddyPersonSummaryDto, thumbnailUrls
     displayName: person.displayName,
     photosShared: person.photosShared,
     meals: person.meals.map((meal) => {
-      const thumbKey = person.photosShared && meal.thumbUrl ? meal.thumbKey : null;
-      if (thumbKey && meal.thumbUrl) thumbnailUrls[thumbKey] = meal.thumbUrl;
+      const thumbKeys = person.photosShared ? meal.photos.map(({ thumbKey, thumbUrl }) => {
+        thumbnailUrls[thumbKey] = thumbUrl;
+        return thumbKey;
+      }) : [];
       return {
         mealType: meal.mealType,
         foodSummary: meal.itemCount > 0 ? meal.foodSummary : "",
         timeHHmm: meal.timeHHmm,
-        thumbKey,
+        thumbKey: thumbKeys[0] ?? null,
+        thumbKeys,
+        photoCount: person.photosShared ? meal.photoCount : 0,
+        coverLowQuality: person.photosShared && meal.coverLowQuality,
       };
     }),
   };
@@ -403,7 +429,15 @@ export function summarizeBuddyPersonToday(params: {
   let totalCalories = 0;
 
   for (const group of groupBuddyMeals(entries, photos)) {
-    const { latest, last, photo, entries: foods } = group;
+    const { latest, last, entries: foods } = group;
+    const visible = sharePhotos ? orderMealPhotos(group.photos) : [];
+    const shared = visible.map(({ thumbKey, thumbUrl, isCover }) => ({
+      thumbKey: createHash("sha256").update(thumbKey).digest("hex"),
+      thumbUrl,
+      isCover,
+    }));
+    // 签名失败时，旧客户端的单图字段和质量标记都跟随实际首图。
+    const first = visible[0];
     const mealType = latest.item.mealType;
     const label = MEAL_LABELS[mealType];
     slots[mealType] = true;
@@ -420,12 +454,16 @@ export function summarizeBuddyPersonToday(params: {
       mealType,
       label,
       timeHHmm: latest.time,
-      ...sharedThumb(photo, sharePhotos),
+      thumbKey: shared[0]?.thumbKey ?? null,
+      thumbUrl: shared[0]?.thumbUrl ?? null,
     };
     meals.push({
       ...common,
       foodSummary,
       itemCount: foods.length,
+      photos: shared,
+      photoCount: sharePhotos ? group.photos.length : 0,
+      coverLowQuality: first?.isLowQuality === true && !first.isCover,
       calories: shareCalories ? Math.round(calories) : null,
     });
 

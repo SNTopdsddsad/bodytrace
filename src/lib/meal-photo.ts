@@ -13,6 +13,7 @@ export type MealPhotoDto = MealSlot & {
   width: number;
   height: number;
   position: number;
+  isCover: boolean;
 };
 
 export const MEAL_PHOTO_MAX = 6;

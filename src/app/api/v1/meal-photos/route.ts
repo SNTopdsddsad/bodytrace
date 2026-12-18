@@ -9,13 +9,19 @@ import { getSession, requireSession, unauthorized, invalidBody } from "@/lib/api
 import { MEAL_PHOTO_MAX_BYTES } from "@/lib/meal-photo";
 import { notifyBuddyWidgetRefresh } from "@/services/buddy";
 import { addMealPhoto, getMealPhotoRequest, type AddMealPhotoResult } from "@/services/meal-photos";
-import { mealWriteSlotSchema } from "@/services/meal-slot";
+import { mealWriteSlotSchema, photoFlagText, photoScoreText } from "@/services/meal-slot";
 
 export const runtime = "nodejs";
 
 /** multipart 会比文件本身多一些边界和字段开销。 */
 const MULTIPART_OVERHEAD = 512 * 1024;
-const uploadSchema = mealWriteSlotSchema.extend({ requestId: z.uuid().optional() });
+const flag = photoFlagText.transform((value) => value === "true").optional();
+const uploadSchema = mealWriteSlotSchema.extend({
+  requestId: z.uuid().optional(),
+  aestheticScore: photoScoreText.transform((text) => Math.round(Number(text) * 1000) / 1000).optional(),
+  isUtility: flag,
+  isLowQuality: flag,
+});
 
 export async function GET(request: Request) {
   const session = await getSession();
@@ -53,6 +59,9 @@ export async function POST(request: Request) {
     date: form.get("date"), mealType: form.get("mealType"),
     mealTime: form.get("mealTime") ?? undefined,
     requestId: form.get("requestId") ?? undefined,
+    aestheticScore: form.get("aestheticScore") ?? undefined,
+    isUtility: form.get("isUtility") ?? undefined,
+    isLowQuality: form.get("isLowQuality") ?? undefined,
   });
   if (!parsed.success) return invalidBody(parsed.error);
   if (!(file instanceof File)) {

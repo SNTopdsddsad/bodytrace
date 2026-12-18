@@ -36,11 +36,12 @@ async function entry(owner) {
   assert.equal(result.status, 201);
   return result.json.entry.id;
 }
-function upload(owner, mealType, requestId, content = bytes, day = date) {
+function upload(owner, mealType, requestId, content = bytes, day = date, scores = {}) {
   const form = new FormData();
   form.append("file", new Blob([content], { type: "image/avif" }), "synthetic.avif");
   form.append("date", day);
   form.append("mealType", mealType);
+  for (const [key, value] of Object.entries(scores)) form.append(key, value);
   if (requestId !== undefined) form.append("requestId", requestId);
   return request(owner, "/api/v1/meal-photos", "POST", form);
 }
@@ -146,7 +147,8 @@ try {
   assert.deepEqual((await lookup(a, requestId)).json, { photo: null });
 
   // 首张照片没有任何食物父行；同编号并发仍只生成一条数据、一套 COS 对象。
-  const concurrent = await Promise.all(Array.from({ length: 4 }, () => upload(a, "breakfast", requestId)));
+  const scores = { aestheticScore: "0.7607", isUtility: "false", isLowQuality: "true" };
+  const concurrent = await Promise.all(Array.from({ length: 4 }, () => upload(a, "breakfast", requestId, bytes, date, scores)));
   assert.equal(concurrent.filter(result => result.status === 201).length, 1);
   assert.ok(concurrent.every(result => [200, 201].includes(result.status)));
   const first = concurrent[0].json.photo;
@@ -164,8 +166,22 @@ try {
   assert.equal(capacity.filter(result => result.status === 201).length, 5);
   assert.equal(capacity.filter(result => result.status === 400).length, 3);
   assert.equal((await upload(a, "breakfast", requestId)).status, 200, "满六张仍能重放");
+  assert.equal((await upload(a, "breakfast", requestId, bytes, date, { aestheticScore: "-1", isUtility: "true" })).status, 200);
+  const [[saved]] = await pool.execute("SELECT aesthetic_score, is_utility, is_low_quality FROM bodytrace_meal_photo WHERE user_id=? AND id=?", [a.id, first.id]);
+  assert.deepEqual([Number(saved.aesthetic_score), saved.is_utility, saved.is_low_quality], [0.761, 0, 1]);
+  const cover = (owner, id) => request(owner, `/api/v1/meal-photos/${id}/cover`, "PATCH");
+  const breakfast = async () => (await request(a, `/api/v1/summary?date=${date}`)).json.byMeal.find(m => m.mealType === "breakfast");
+  assert.equal(first.isCover, false);
+  assert.equal((await cover(b, first.id)).status, 404);
+  const beforeCover = await breakfast();
+  const changes = await Promise.all(beforeCover.photos.slice(0, 2).map(p => cover(a, p.id)));
+  assert.ok(changes.every(r => r.status === 200 && r.json.photo.isCover));
+  const afterCover = await breakfast();
+  assert.equal(afterCover.version, beforeCover.version);
+  assert.equal(afterCover.photos.filter(p => p.isCover).length, 1);
   assert.equal((await request(b, `/api/v1/meal-photos/${first.id}`, "DELETE")).status, 404);
   assert.equal((await request(a, `/api/v1/meal-photos/${first.id}`, "DELETE")).status, 200);
+  assert.equal((await cover(a, first.id)).status, 409);
   assert.equal((await request(a, `/api/v1/meal-photos/${first.id}`, "DELETE")).status, 404);
   assert.equal((await lookup(a, requestId)).status, 409);
   assert.equal((await upload(a, "breakfast", requestId)).status, 409);
@@ -182,6 +198,7 @@ try {
     [bodyId, a.id, date, bodyRequest, `legacy/${bodyId}.webp`, `legacy/${bodyId}-thumb.webp`],
   );
   assert.deepEqual((await lookup(a, bodyRequest)).json, { photo: null });
+  assert.equal((await cover(a, bodyId)).status, 404);
   assert.equal((await upload(a, "dinner", bodyRequest)).status, 409);
   assert.equal((await request(a, `/api/v1/meal-photos/${bodyId}`, "DELETE")).status, 404);
   const meals = await request(a, `/api/v1/meals?date=${date}`);

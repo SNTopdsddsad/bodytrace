@@ -195,6 +195,47 @@ test("桌面快照保留各餐摘要，签名地址单独下载，照片不跨�
   assert.ok(privatePerson.meals.every((meal) => meal.thumbKey === null && meal.foodSummary === ""));
 });
 
+test("封面优先级、稳定回退与签名失败后的实际首图保持一致", () => {
+  const photo = (position, extra = {}) => ({
+    mealType: "lunch", position, isCover: false, isUtility: null, isLowQuality: null,
+    aestheticScore: null, thumbKey: "private/" + position, thumbUrl: "https://cos.invalid/" + position,
+    createdAt: new Date(Date.UTC(2026, 11, 12, 4, position)), ...extra,
+  });
+  const summary = (...photos) => summarizeBuddyPersonToday({
+    displayName: "甲", bizDate: "2026-12-12", entries: [], goalCalories: 1600,
+    shareCalories: false, sharePhotos: true, photos,
+  });
+  const first = (...photos) => summary(...photos).meals[0].thumbUrl;
+  const a = photo(0), b = photo(1, { aestheticScore: 0.6 });
+  const low = photo(2, { isLowQuality: true, aestheticScore: -0.7 });
+  const utility = photo(3, { isUtility: true, aestheticScore: 1 });
+  assert.equal(first(utility, low, a), a.thumbUrl);
+  assert.equal(first(utility, low), low.thumbUrl);
+  assert.equal(first(utility, { ...a, isUtility: true }), utility.thumbUrl);
+  assert.equal(first(low, { ...a, isLowQuality: true }), a.thumbUrl);
+  assert.equal(first(b, { ...a, aestheticScore: 0.6 }), a.thumbUrl);
+  assert.equal(first({ ...b, isCover: true }, { ...a, isCover: true }), a.thumbUrl);
+  const person = summary(utility, low, b, a);
+  const meal = person.meals[0];
+  assert.equal(meal.timeHHmm, "12:03");
+  assert.equal(meal.photoCount, 4);
+  assert.deepEqual(meal.photos.map(p => p.thumbUrl), [b.thumbUrl, a.thumbUrl, low.thumbUrl]);
+  const urls = {};
+  const widget = toBuddyWidgetPerson(person, urls).meals[0];
+  assert.deepEqual(widget.thumbKeys, meal.photos.map(p => p.thumbKey));
+  assert.equal(widget.thumbKey, meal.thumbKey);
+  assert.equal(widget.photoCount, 4);
+  assert.equal(Object.keys(urls).length, 3);
+  assert.doesNotMatch(JSON.stringify(person), /private|aestheticScore|isUtility/);
+  const broken = { ...a, isCover: true, thumbUrl: null };
+  const fallback = summary(broken, low);
+  assert.equal(fallback.latestMeal.thumbUrl, low.thumbUrl);
+  assert.equal(fallback.meals[0].coverLowQuality, true);
+  assert.equal(toBuddyWidgetPerson(fallback, {}).meals[0].coverLowQuality, true);
+  const none = summary(broken).meals[0];
+  assert.deepEqual([none.thumbKey, none.thumbUrl, none.photos, none.photoCount, none.coverLowQuality], [null, null, [], 1, false]);
+});
+
 test("空餐盘发送开饭邀请", () => {
   assert.equal(BUDDY_NUDGE_PRESETS.remind_meal.pushTitleSuffix, "喊你吃饭");
   assert.equal(BUDDY_NUDGE_PRESETS.remind_meal.message, "我开饭啦，你吃了吗？");
@@ -438,9 +479,9 @@ test("后来记录夜宵不会把跨界上传的照片从原餐移走", () => {
   const photo = snack("21:00:04");
   const groups = groupBuddyMeals([snack("20:59:50"), snack("22:00:00")], [photo]);
   assert.equal(groups.length, 2);
-  assert.equal(groups[0].photo, photo);
-  assert.equal(groups[1].photo, undefined);
+  assert.deepEqual(groups[0].photos, [photo]);
+  assert.deepEqual(groups[1].photos, []);
   const independent = groupBuddyMeals([{ ...snack("20:59:50"), mealTime: "15:05" }], [photo]);
   assert.equal(independent.length, 2);
-  assert.equal(independent[1].photo, photo);
+  assert.deepEqual(independent[1].photos, [photo]);
 });

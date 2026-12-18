@@ -241,6 +241,10 @@ export const mealPhoto = mysqlTable(
     height: int("height").notNull(),
     /** 同一餐内的展示顺序，0 起；删除后不重排 */
     position: int("position").notNull(),
+    isCover: boolean("is_cover").notNull().default(false),
+    aestheticScore: decimal("aesthetic_score", { precision: 4, scale: 3, mode: "number" }),
+    isUtility: boolean("is_utility"),
+    isLowQuality: boolean("is_low_quality"),
     createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
   },
   (t) => [
@@ -834,6 +838,7 @@ export const buddyNudge = mysqlTable(
   (t) => [
     unique("buddy_nudge_sender_request_unique").on(t.senderUserId, t.requestId),
     index("buddy_nudge_link_sender_created_idx").on(t.linkId, t.senderUserId, t.createdAt),
+    index("buddy_nudge_link_date_created_idx").on(t.linkId, t.bizDate, t.createdAt),
     index("buddy_nudge_receiver_read_created_idx").on(t.receiverUserId, t.readAt, t.createdAt),
   ],
 );

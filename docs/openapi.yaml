@@ -417,6 +417,9 @@ components:
         position:
           type: integer
           description: 餐内排序值从 0 递增；删除后不重排
+        isCover:
+          type: boolean
+          description: 是否为用户手动指定的饭搭子封面
       required:
         - id
         - date
@@ -1280,6 +1283,31 @@ components:
                 type:
                   - string
                   - "null"
+              photoCount:
+                type: integer
+                minimum: 0
+                description: 本时段未删除照片总数，关闭共享时为 0
+              coverLowQuality:
+                type: boolean
+                description: 实际首图为自动选择的低质量照片时为 true
+              photos:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    thumbKey:
+                      type: string
+                    thumbUrl:
+                      type: string
+                    isCover:
+                      type: boolean
+                      description: 手动封面标记
+                  required:
+                    - thumbKey
+                    - thumbUrl
+                    - isCover
+                maxItems: 3
+                description: 实际首图在前，签名失败跳过，关闭共享时为空
             required:
               - mealType
               - label
@@ -1395,6 +1423,12 @@ components:
           anyOf:
             - $ref: "#/components/schemas/BuddyNudge"
             - type: "null"
+        todayNudges:
+          type: array
+          items:
+            $ref: "#/components/schemas/BuddyNudge"
+          maxItems: 12
+          description: 当前绑定当日最新 12 条收发纸条，按创建时间、编号倒序
         unreadNudgeCount:
           type: integer
         needsRemindBuddy:
@@ -1467,6 +1501,19 @@ components:
                 type:
                   - string
                   - "null"
+              photoCount:
+                type: integer
+                minimum: 0
+                description: 本时段未删除照片总数，关闭共享时为 0
+              coverLowQuality:
+                type: boolean
+                description: 实际首图为自动选择的低质量照片时为 true
+              thumbKeys:
+                type: array
+                items:
+                  type: string
+                maxItems: 3
+                description: 与看板 photos 顺序相同，首项为 thumbKey，关闭共享时为空
             required:
               - mealType
               - foodSummary
@@ -2741,7 +2788,7 @@ paths:
       tags:
         - 饮食照片
       summary: 上传单张餐次照片
-      description: 服务端按 EXIF 方向旋转、去 EXIF/GPS、转 WebP（主图长边 ≤1600px，缩略图 ≤480px）。支持 JPEG/PNG/WebP/AVIF（HEVC 编码 HEIC 需先转换），≤8 MiB、≤4000 万像素，每餐最多 6 张有效照片。带 requestId（当前用户内唯一）可幂等重试：首次成功 201，相同用户/编号/日期/餐次/文件重放 200；编号被用于其他日期/餐次/文件返回 409。重试必须复用原编号与同一份文件字节，不要重新压缩。
+      description: 服务端按 EXIF 方向旋转、去 EXIF/GPS、转 WebP（主图长边 ≤1600px，缩略图 ≤480px）。支持 JPEG/PNG/WebP/AVIF（HEVC 编码 HEIC 需先转换），≤8 MiB、≤4000 万像素，每餐最多 6 张有效照片。首次成功 201。同一用户、requestId、日期、餐次、mealTime 和文件字节重放返回 200。合法评分差异不影响重放，保留首次评分。照片已删除或编号用于其他内容返回 409。
       requestBody:
         required: true
         content:
@@ -2769,6 +2816,22 @@ paths:
                   type: string
                   format: uuid
                   description: 新客户端必传；幂等重试复用
+                aestheticScore:
+                  type: string
+                  pattern: ^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$
+                  description: 本机评分，十进制字符串，范围 [-1, 1]，保留三位小数
+                isUtility:
+                  type: string
+                  enum:
+                    - "true"
+                    - "false"
+                  description: 是否为截图、小票或文档
+                isLowQuality:
+                  type: string
+                  enum:
+                    - "true"
+                    - "false"
+                  description: 是否为低质量照片
                 file:
                   type: string
                   format: binary
@@ -2804,7 +2867,7 @@ paths:
                 required:
                   - photo
         "400":
-          description: 表单包含 type 字段、日期/餐次/UUID/文件非法，或该餐已满六张
+          description: 表单包含 type 字段、日期/餐次/UUID/文件/评分非法，或该餐已满六张
           content:
             application/json:
               schema:
@@ -2892,6 +2955,56 @@ paths:
                 $ref: "#/components/schemas/ApiError"
         "502":
           description: 数据库暂时无法核对
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+  /api/v1/meal-photos/{photoId}/cover:
+    patch:
+      operationId: setMealPhotoCover
+      tags:
+        - 饮食照片
+      summary: 将本人餐照设为该时段的饭搭子封面
+      description: 加餐按凌晨、日间和夜间分别设置。切换封面不改变整餐版本。仅修改今日照片时通知搭子刷新小组件。
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          required: true
+          name: photoId
+          in: path
+      responses:
+        "200":
+          description: 设置成功，photo.isCover 为 true
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  photo:
+                    $ref: "#/components/schemas/MealPhoto"
+                required:
+                  - photo
+        "400":
+          description: 非法 UUID
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录或 Origin 校验失败
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "404":
+          description: 照片不存在、非本人或历史身材照
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "409":
+          description: 照片已删除
           content:
             application/json:
               schema:

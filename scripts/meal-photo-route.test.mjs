@@ -21,7 +21,7 @@ function load(path, modules, globals = {}) {
 const slot = load("../src/services/meal-slot.ts", { zod: { z }, "@/lib/date": dates, "@/lib/nutrition": { MEAL_ORDER } });
 const id = "158205a4-fb05-4e2d-b1dd-d85134cbad28";
 function routes({ loggedIn = true, result = { ok: true, photo: { id }, created: true }, thrown = false } = {}) {
-  const calls = [];
+  const calls = [], refreshes = [];
   const auth = load("../src/lib/api-auth.ts", {
     "react": { cache: callback => callback },
     "next/headers": { headers: async () => new Headers() },
@@ -29,16 +29,18 @@ function routes({ loggedIn = true, result = { ok: true, photo: { id }, created: 
   }, { process: { env: { BETTER_AUTH_URL: "http://localhost:3001" } } });
   const modules = { zod: { z }, "@/lib/api-auth": auth, "@/services/meal-slot": slot,
     "@/lib/meal-photo": { MEAL_PHOTO_MAX_BYTES },
-    "@/services/buddy": { notifyBuddyWidgetRefresh: async () => undefined },
+    "@/services/buddy": { notifyBuddyWidgetRefresh: async (...args) => refreshes.push(args) },
     "@/services/meal-photos": {
       addMealPhoto: async (...args) => { calls.push(args); if (thrown) throw new Error("模拟存储结果未知"); return result; },
       getMealPhotoRequest: async (...args) => { calls.push(args); if (thrown) throw new Error("模拟核对失败"); return result; },
-      removeMealPhoto: async (...args) => { calls.push(args); return result.ok; },
+      removeMealPhoto: async (...args) => { calls.push(args); return result.ok ? "2001-01-01" : null; },
+      setMealPhotoCover: async (...args) => { calls.push(args); return result; },
     },
   };
   return {
     ...load("../src/app/api/v1/meal-photos/route.ts", modules),
-    ...load("../src/app/api/v1/meal-photos/[photoId]/route.ts", modules), calls,
+    ...load("../src/app/api/v1/meal-photos/[photoId]/route.ts", modules),
+    ...load("../src/app/api/v1/meal-photos/[photoId]/cover/route.ts", modules), calls, refreshes,
   };
 }
 function post(fields = {}, origin = "http://localhost:3001", bytes = new Uint8Array([1])) {
@@ -93,6 +95,7 @@ test("GET 只按本人编号核对，DELETE 只接受照片编号", async () => 
   assert.equal((await routes({thrown:true}).GET(new Request(`http://localhost:3001/api/v1/meal-photos?requestId=${id}`))).status,502);
   assert.equal((await app.DELETE(new Request("http://localhost:3001",{method:"DELETE"}),{params:Promise.resolve({photoId:id})})).status,200);
   assert.deepEqual(app.calls.at(-1),["owner",id]);
+  assert.deepEqual(app.refreshes, [["owner", "2001-01-01"]]);
   assert.equal((await routes({result:{ok:false}}).DELETE(new Request("http://localhost:3001"),{params:Promise.resolve({photoId:id})})).status,404);
 });
 
@@ -103,4 +106,36 @@ test("餐照保留共享的业务时分并拒绝非法时间", async () => {
   }
   assert.equal((await app.POST(post({ mealType: "snack", mealTime: "20:59" }))).status, 201);
   assert.equal(app.calls[0][1].mealTime, "20:59");
+});
+
+test("餐照评分仅接受范围内的十进制和严格布尔值，先校验再舍入", async () => {
+  const app = routes();
+  for (const aestheticScore of ["", " ", "NaN", "Infinity", "1e-1", "0x1", "1.0001", "-1.01"]) {
+    assert.equal((await app.POST(post({ aestheticScore }))).status, 400);
+  }
+  for (const field of ["isLowQuality", "isUtility"]) {
+    for (const value of ["", "1", "TRUE", "null"]) assert.equal((await app.POST(post({ [field]: value }))).status, 400);
+  }
+  assert.equal(app.calls.length, 0);
+  assert.equal((await app.POST(post({ aestheticScore: "-0.3456", isUtility: "false", isLowQuality: "true" }))).status, 201);
+  const input = app.calls[0][1];
+  assert.deepEqual([input.aestheticScore, input.isUtility, input.isLowQuality], [-0.346, false, true]);
+});
+
+test("封面路由校验会话、来源和 UUID，仅成功后传入本人及照片日期刷新", async () => {
+  const patch = (app, photoId = id, headers = { Authorization: "Bearer synthetic" }) =>
+    app.PATCH(new Request("http://localhost:3001", { method: "PATCH", headers }), { params: Promise.resolve({ photoId }) });
+  const photo = { id, date: "2001-01-01", isCover: true };
+  const app = routes({ result: { ok: true, photo } });
+  assert.equal((await patch(routes({ loggedIn: false }))).status, 401);
+  assert.equal((await patch(app, id, { Origin: "https://other.invalid" })).status, 401);
+  assert.equal((await patch(app, "invalid")).status, 400);
+  assert.deepEqual(await (await patch(app)).json(), { photo });
+  assert.deepEqual(app.calls, [["owner", id]]);
+  assert.deepEqual(app.refreshes, [["owner", photo.date]]);
+  for (const status of [404, 409]) {
+    const failed = routes({ result: { ok: false, status, error: "合成错误" } });
+    assert.equal((await patch(failed)).status, status);
+    assert.deepEqual(failed.refreshes, []);
+  }
 });

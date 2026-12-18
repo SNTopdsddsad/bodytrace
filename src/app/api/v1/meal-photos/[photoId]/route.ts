@@ -19,8 +19,8 @@ export async function DELETE(request: Request, { params }: Ctx) {
   const { photoId } = await params;
   const parsed = z.uuid().safeParse(photoId);
   if (!parsed.success) return invalidBody(parsed.error);
-  const removed = await removeMealPhoto(session.user.id, photoId);
-  if (!removed) return Response.json({ error: "照片不存在" }, { status: 404 });
-  void notifyBuddyWidgetRefresh(session.user.id);
+  const date = await removeMealPhoto(session.user.id, photoId);
+  if (!date) return Response.json({ error: "照片不存在" }, { status: 404 });
+  void notifyBuddyWidgetRefresh(session.user.id, date);
   return Response.json({ ok: true });
 }

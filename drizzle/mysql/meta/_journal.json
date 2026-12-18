@@ -169,6 +169,13 @@
       "when": 1797236188919,
       "tag": "0023_ai_runtime_config",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "5",
+      "when": 1797610842255,
+      "tag": "0024_buddy_photo_cover",
+      "breakpoints": true
     }
   ]
 }
