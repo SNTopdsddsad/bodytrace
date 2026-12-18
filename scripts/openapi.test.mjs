@@ -11,6 +11,7 @@ const requiredBodies = [
   ["post", "/api/auth/sign-in/email"],
   ["post", "/api/auth/phone-number/send-otp"],
   ["post", "/api/auth/phone-number/verify"],
+  ["post", "/api/auth/apple/native"],
   ["post", "/api/auth/request-password-reset"],
   ["post", "/api/auth/reset-password"],
   ["post", "/api/v1/foods"],
@@ -119,4 +120,26 @@ test("能量授权须校验版本，完整区间上传和待校准状态在接�
   assert.ok(status.required.includes("revision"));
   assert.ok(report.properties.days.items.required.includes("lastCompleteAt"));
   assert.ok(report.properties.days.items.required.includes("pending"));
+});
+
+test("Apple 原生登录的严格请求体、签名响应头及注销吊销契约", () => {
+  const operation = document.paths["/api/auth/apple/native"].post;
+  const schema = operation.requestBody.content["application/json"].schema;
+  assert.deepEqual(operation.security, []);
+  assert.deepEqual(schema.required, ["identityToken", "rawNonce"]);
+  assert.equal(schema.additionalProperties, false);
+  assert.equal(schema.properties.rawNonce.minLength, 16);
+  assert.equal(schema.properties.rawNonce.maxLength, 256);
+  assert.equal(schema.properties.identityToken.maxLength, 8192);
+  assert.equal(schema.properties.authorizationCode.maxLength, 4096);
+  assert.ok(schema.properties.givenName.type.includes("null"));
+  assert.equal(schema.properties.familyName.maxLength, 120);
+  const ok = operation.responses["200"];
+  assert.ok(ok.headers["set-auth-token"]);
+  assert.deepEqual(ok.content["application/json"].schema.required, ["status", "token", "user"]);
+  assert.match(operation.responses["401"].description, /APPLE_TOKEN_REPLAYED/);
+  assert.match(operation.description, /生产环境必须换码/);
+  assert.match(operation.responses["503"].description, /invalid_client/);
+  assert.match(document.paths["/api/v1/account"].delete.description, /同一事务/);
+  assert.match(document.paths["/api/v1/account"].delete.description, /Apple.*吊销/);
 });

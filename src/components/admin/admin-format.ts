@@ -44,10 +44,6 @@ export function formatAdminShortDate(
   }
 }
 
-export function isPhoneSyntheticEmail(email: string | null | undefined): boolean {
-  return Boolean(email && email.endsWith("@phone.bodytrace.invalid"));
-}
-
 export function formatAdminPlanLabel(plan: string | null | undefined): string {
   switch (plan) {
     case "free":

@@ -29,7 +29,7 @@
 | 框架 | Next.js 16.4.6（App Router）+ React 19 + TypeScript |
 | UI | Tailwind CSS v4 + shadcn/ui（base-nova 风格）+ Recharts |
 | 数据库 | MySQL 8.0 / 8.4 + Drizzle ORM + mysql2 |
-| 认证 | better-auth（手机号验证码＋原邮箱密码；Web 走 cookie，已启用 bearer 插件支持未来 App） |
+| 认证 | better-auth（手机号验证码、原邮箱密码、iOS 通过 Apple 登录；Web 走 cookie，App 支持 Bearer） |
 | 校验 | zod |
 
 Next.js 与 `eslint-config-next` 固定为 16.4.6。更新依赖后需重启已有开发或生产进程，确保运行新版本；保留框架的安全升级检查。[安全公告](https://nextjs.org/blog/nextjs-security-update-october-14-2026)
@@ -77,6 +77,12 @@ npm run dev         # 打开 http://localhost:3000
 ```
 
 首次使用：手机号获取验证码并登录 → 自动创建账号、预置食物库 → 开始记录。仅支持中国大陆 +86 手机号；原邮箱账号从登录页的“原邮箱账号登录”进入。本次不提供绑定、改号或账号合并，手机号登录不会关联旧邮箱账号的数据。`/register` 跳转手机号登录；旧邮箱注册 API 为兼容现有调用保留。
+
+### iOS 通过 Apple 登录
+
+原生客户端向 `POST /api/auth/apple/native` 提交 Apple 凭据和原始随机数，详见 [API 参考](docs/BodyTrace_API_Reference.md#post-apiauthapplenative)。按 Apple 用户标识独立建号，同邮箱不合并。上线前按 `.env.example` 配置 `APPLE_BUNDLE_ID`、`APPLE_SIGNIN_KEY_ID`、`APPLE_SIGNIN_TEAM_ID`（可回退 `APNS_TEAM_ID`）和 Sign in with Apple 专用私钥（`APPLE_SIGNIN_PRIVATE_KEY` 或 `APPLE_SIGNIN_PRIVATE_KEY_PATH`）。生产环境缺少换码配置或私钥文件不可读时，Apple 登录返回 503。仅开发和测试环境可在未配置换码时只验签登录，此时无法获取及吊销刷新令牌。
+
+刷新令牌用 `AI_CONFIG_ENCRYPTION_KEY` 或回退的 `BETTER_AUTH_SECRET` 加密保存，主密钥变更前需迁移已有密文。注销提交后立即向 Apple 申请吊销，保留绑定供 7 天内重新授权恢复。手机号、邮箱和 Apple 登录均须在注销申请后重新发起，只有新会话写入成功才会恢复账号。期满封存时对残留令牌再尝试一次并释放绑定。无需新增数据库迁移。
 
 ### 阿里云短信登录配置
 
@@ -163,6 +169,7 @@ RAM 最小发送权限为 `dysms:SendSms`（资源 `*`）；使用 STS 临时凭
 | `npm run test:test-isolation` | 验证测试不会采用云库配置，拒绝非本地测试连接 |
 | `npm run test:request-timeout` | 无需数据库，验证登录响应体卡住时 15 秒取消请求，以及正常返回和计时器清理 |
 | `npm run test:phone-auth` | 无需数据库，验证大陆号码规范、脱敏、官方短信 SDK 配置、失败与超时，不真实发送 |
+| `node --test scripts/apple-signin.test.mjs` | 离线验证 Apple 登录、签名、换码、重放防护与注销吊销 |
 | `npm run test:phone-auth-integration` | 独立 Docker MySQL 应用验证手机号登录、自动注册、限额、验证码消费、旧邮箱与账号隔离，不真实发送 |
 | `npm run test:measurements` | 无需数据库，验证三类指标输入、日期、精度、变化计算和缺失日期 |
 | `npm run test:supplements` | 无需数据库，验证补剂多时段校验、按星期频率、计量展示与 14/30 天规律点阵 |
@@ -270,7 +277,7 @@ src/
 
 每种指标独立解析最新值；同日优先按测量时间排序，无时间时按录入顺序。图表按日取最近一条，血压的晨间、夜间各自取每天最近一条并画在同一趋势图中对比；概要卡血压的"较上一次"按同时段比较（晨与晨、夜与夜），未标记记录之间互相比较。列表保留全部原记录，缺失日期保持断开。迁移时已有测量时间的旧血压按 12:00 前后回填时段，无时间的保持未标记，编辑时可补选。删除后记录从读取、趋势和最新值中隐藏，保留删除标记避免旧请求重放；删除账号时随用户级联清理。首页的晨间和夜间血压各自从全部历史取最近两条。已有测量体重后，个人资料的 `weightKg` 为读取值，更新资料时省略该字段，改体重使用指标接口。
 
-认证相关（better-auth 提供）：`POST /api/auth/phone-number/send-otp`、`POST /api/auth/phone-number/verify`、原邮箱 `POST /api/auth/sign-in/email`、`POST /api/auth/sign-out`、`GET /api/auth/get-session`。完整契约及保留的邮箱 API 见 API 参考。
+认证相关（better-auth 提供）：`POST /api/auth/apple/native`、`POST /api/auth/phone-number/send-otp`、`POST /api/auth/phone-number/verify`、原邮箱 `POST /api/auth/sign-in/email`、`POST /api/auth/sign-out`、`GET /api/auth/get-session`。完整契约及保留的邮箱 API 见 API 参考。
 
 ## 部署到自己的服务器
 

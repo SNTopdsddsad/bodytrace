@@ -58,12 +58,13 @@ const {
   formatFoodSubmissionStatusLabel,
   formatPromoStateLabel,
   fromDatetimeLocalInput,
-  isPhoneSyntheticEmail,
   toDatetimeLocalInput,
 } = requireTs("../src/components/admin/admin-format.ts", import.meta.url);
 
+const { accountIdentity, syntheticAccountLabel } = requireTs("../src/lib/account-identity.ts", import.meta.url);
 const {
   ALL_ADMIN_NAV_ITEMS,
+  formatAdminAccountIdentifier,
 } = requireTs("../src/components/admin/admin-nav.ts", import.meta.url);
 
 const adminMeRoute = requireTs("../src/app/api/v1/admin/me/route.ts", import.meta.url);
@@ -856,9 +857,27 @@ test("后台隐私隔离审计：全部后台模块（API、服务、页面与�
   }
 });
 
-test("后台前端展示格式化工具：枚举标签映射、手机占位邮箱识别与时间表单转换", () => {
-  assert.equal(isPhoneSyntheticEmail("abc@phone.bodytrace.invalid"), true);
-  assert.equal(isPhoneSyntheticEmail("real@example.com"), false);
+test("资料页、导航与后台隐藏内部账号邮箱，正常展示 Apple 转发邮箱并保留手机号脱敏", () => {
+  for (const [email, label] of [
+    ["abc@apple.bodytrace.invalid", "Apple 登录账号"],
+    ["abc@phone.bodytrace.invalid", "手机号注册账号"],
+    ["abc@deleted.bodytrace.invalid", "已封存账号"],
+  ]) {
+    assert.equal(syntheticAccountLabel(email), label);
+    assert.deepEqual(accountIdentity({ email }), { label: "登录方式", value: label });
+    assert.equal(formatAdminAccountIdentifier({ email, phoneNumber: null }), label);
+  }
+  for (const email of ["relay@privaterelay.appleid.com", "real@example.com", "a@apple.bodytrace.invalid.example"]) {
+    assert.equal(syntheticAccountLabel(email), null);
+    assert.deepEqual(accountIdentity({ email }), { label: "注册邮箱", value: email });
+    assert.equal(formatAdminAccountIdentifier({ email, phoneNumber: null }), email);
+  }
+  const phoneUser = { phoneNumber: "+8613800000000", phoneNumberVerified: true, email: "u@phone.bodytrace.invalid" };
+  assert.deepEqual(accountIdentity(phoneUser), { label: "登录手机号", value: "138****0000" });
+  assert.equal(formatAdminAccountIdentifier(phoneUser), phoneUser.phoneNumber);
+});
+
+test("后台前端展示格式化工具：枚举标签映射与时间表单转换", () => {
   assert.equal(formatAdminPlanLabel("pro_lifetime"), "Pro 终身");
   assert.equal(formatAdminEntitlementStatusLabel("grace_period"), "账单宽限期");
   assert.equal(formatAdminSourceLabel("admin_grant"), "后台人工授权");

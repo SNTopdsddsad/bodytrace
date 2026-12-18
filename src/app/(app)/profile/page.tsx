@@ -14,7 +14,7 @@ import { getProfileContext } from "@/services/profile";
 import { getRecordCounts } from "@/services/records";
 import { bmiLabel, calcBmi } from "@/lib/profile";
 import { round1 } from "@/lib/nutrition";
-import { maskPhoneNumber } from "@/lib/phone-number";
+import { accountIdentity } from "@/lib/account-identity";
 
 function MetricRow({ icon: Icon, label, value, hint }: { icon: typeof Gauge; label: string; value: string; hint?: string }) {
   return (
@@ -32,6 +32,7 @@ export default async function ProfilePage() {
   const session = await getSession();
   if (!session) redirect("/login");
   const user = session.user;
+  const identity = accountIdentity(user);
   const [context, recordCounts] = await Promise.all([
     getProfileContext(user.id),
     getRecordCounts(user.id),
@@ -101,9 +102,7 @@ export default async function ProfilePage() {
             </CardHeader>
             <CardContent>
               <MetricRow icon={UserRound} label="昵称" value={user.name} />
-              {user.phoneNumber && user.phoneNumberVerified
-                ? <MetricRow icon={Smartphone} label="登录手机号" value={maskPhoneNumber(user.phoneNumber)} />
-                : <MetricRow icon={AtSign} label="注册邮箱" value={user.email} />}
+              <MetricRow icon={user.phoneNumber && user.phoneNumberVerified ? Smartphone : AtSign} {...identity} />
               <Link href="/goals" className="mt-4 flex items-center justify-between border-t pt-4 text-xs text-muted-foreground transition-colors hover:text-primary">
                 调整每日营养目标<ArrowRight className="size-4" aria-hidden />
               </Link>

@@ -1,190 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import vm from "node:vm";
+import { createFakeAccountDb, loadTs } from "./lib/account-test-db.mjs";
 import { randomUUID } from "node:crypto";
-import ts from "typescript";
 import { z } from "zod";
 import * as accountDeletionLib from "../src/lib/account-deletion.ts";
 import * as legalLib from "../src/lib/legal.ts";
 import { normalizeMainlandPhoneNumber } from "../src/lib/phone-number.ts";
-
-function loadTs(relativePath, modules, globals = {}) {
-  const exports = {};
-  const code = readFileSync(new URL(relativePath, import.meta.url), "utf8");
-  const compiled = ts.transpileModule(code, {
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2022,
-    },
-  }).outputText;
-  vm.runInNewContext(compiled, {
-    exports,
-    Object,
-    Array,
-    Response,
-    Request,
-    Headers,
-    URL,
-    Date,
-    Math,
-    Error,
-    console,
-    ...globals,
-    require: (name) => {
-      if (!(name in modules)) throw new Error(`测试缺少模块桩: ${name}`);
-      return modules[name];
-    },
-  });
-  return exports;
-}
-
-function createFakeAccountDb(initial = {}) {
-  const tableKey = (name, cols) => ({
-    __table: name,
-    ...Object.fromEntries(cols.map((c) => [c, c])),
-  });
-
-  const schema = {
-    user: tableKey("user", [
-      "id",
-      "name",
-      "email",
-      "emailVerified",
-      "phoneNumber",
-      "phoneNumberVerified",
-      "deletionRequestedAt",
-      "deletedAt",
-      "deletionRestoredAt",
-      "updatedAt",
-    ]),
-    energyConsent: tableKey("energyConsent", ["userId", "revision", "syncId", "version"]),
-    dailyEnergy: tableKey("dailyEnergy", ["userId"]),
-    session: tableKey("session", ["id", "userId", "token"]),
-    account: tableKey("account", ["id", "userId", "providerId"]),
-    verification: tableKey("verification", ["id", "identifier", "value"]),
-  };
-
-  const store = {
-    user: (initial.users ?? []).map((u) => ({ ...u })),
-    energyConsent: initial.energyConsent ?? [],
-    dailyEnergy: initial.dailyEnergy ?? [],
-    session: (initial.sessions ?? []).map((s) => ({ ...s })),
-    account: (initial.accounts ?? []).map((a) => ({ ...a })),
-    verification: (initial.verifications ?? []).map((v) => ({ ...v })),
-    business: {
-      mealEntries: (initial.mealEntries ?? []).map((m) => ({ ...m })),
-      mealPhotos: (initial.mealPhotos ?? []).map((p) => ({ ...p })),
-      measurements: (initial.measurements ?? []).map((m) => ({ ...m })),
-      supplements: (initial.supplements ?? []).map((s) => ({ ...s })),
-      workoutLogs: (initial.workoutLogs ?? []).map((w) => ({ ...w })),
-    },
-  };
-
-  let lockCount = 0;
-
-  const drizzleStubs = {
-    eq: (col, val) => (row) => row[col] === val,
-    isNull: (col) => (row) => row[col] == null,
-    isNotNull: (col) => (row) => row[col] != null,
-    lte: (col, val) => (row) => row[col] instanceof Date && row[col].getTime() <= val.getTime(),
-    like: (col, pattern) => {
-      const prefix = pattern.replace(/%$/, "");
-      return (row) => typeof row[col] === "string" && row[col].startsWith(prefix);
-    },
-    and: (...preds) => (row) => preds.filter(Boolean).every((p) => p(row)),
-    or: (...preds) => (row) => preds.filter(Boolean).some((p) => p(row)),
-  };
-
-  function makeExecutor() {
-    return {
-      select(shape) {
-        let rows = [];
-        let predicate = () => true;
-        const query = {
-          from(tbl) {
-            rows = store[tbl.__table];
-            return query;
-          },
-          where(pred) {
-            if (pred) predicate = pred;
-            return query;
-          },
-          for(mode) {
-            if (mode === "update") lockCount++;
-            return query;
-          },
-          then(resolve, reject) {
-            const matched = rows.filter(predicate).map((row) => {
-              if (!shape) return { ...row };
-              return Object.fromEntries(Object.entries(shape).map(([k, col]) => [k, row[col]]));
-            });
-            return Promise.resolve(matched).then(resolve, reject);
-          },
-        };
-        return query;
-      },
-      insert(tbl) {
-        return { async values(row) { store[tbl.__table].push({ ...row }); } };
-      },
-      update(tbl) {
-        return {
-          set(patch) {
-            return {
-              async where(pred) {
-                for (const row of store[tbl.__table]) {
-                  if (!pred || pred(row)) Object.assign(row, patch);
-                }
-              },
-            };
-          },
-        };
-      },
-      delete(tbl) {
-        return {
-          async where(pred) {
-            const arr = store[tbl.__table];
-            const kept = arr.filter((row) => !(pred ? pred(row) : true));
-            const affectedRows = arr.length - kept.length;
-            store[tbl.__table] = kept;
-            return [{ affectedRows }];
-          },
-        };
-      },
-    };
-  }
-
-  const db = {
-    ...makeExecutor(),
-    async transaction(callback) {
-      return callback(makeExecutor());
-    },
-  };
-
-  const consent = loadTs("../src/services/energy-consent.ts", {
-    "node:crypto": { randomUUID },
-    "drizzle-orm": drizzleStubs,
-    "@/db/schema": schema,
-  });
-  const accountService = loadTs("../src/services/account.ts", {
-    "./energy-consent": consent,
-    "drizzle-orm": drizzleStubs,
-    "@/db": { db },
-    "@/db/schema": schema,
-    "@/lib/account-deletion": accountDeletionLib,
-    "@/lib/phone-number": { normalizeMainlandPhoneNumber },
-  });
-
-  const energyService = loadTs("../src/services/energy.ts", {
-    "drizzle-orm": drizzleStubs,
-    "@/db": { db },
-    "@/db/schema": schema,
-    "@/lib/energy": {},
-    "./energy-consent": consent,
-    "./meals": {},
-  });
-  return { store, schema, accountService, energyService, getLockCount: () => lockCount };
-}
 
 test("7 天冷静期时间边界、手机号与邮箱脱敏释放满足列长度与唯一性约束", () => {
   const t0 = new Date("2026-12-09T14:00:00.000Z");
@@ -194,6 +16,8 @@ test("7 天冷静期时间边界、手机号与邮箱脱敏释放满足列长度
   const almost7Days = new Date(t0.getTime() + accountDeletionLib.ACCOUNT_DELETION_GRACE_MS - 1);
   const exact7Days = new Date(t0.getTime() + accountDeletionLib.ACCOUNT_DELETION_GRACE_MS);
 
+  assert.equal(accountDeletionLib.isAccountDeletionWithinGrace(t0, null, new Date(t0.getTime() - 1)), false);
+  assert.equal(accountDeletionLib.isAccountDeletionWithinGrace(t0, null, t0), true);
   assert.equal(accountDeletionLib.isAccountDeletionWithinGrace(t0, null, almost7Days), true);
   assert.equal(accountDeletionLib.isAccountDeletionExpired(t0, almost7Days), false);
   assert.equal(accountDeletionLib.isAccountDeletionWithinGrace(t0, null, exact7Days), false);
@@ -216,7 +40,7 @@ test("7 天冷静期时间边界、手机号与邮箱脱敏释放满足列长度
 
 test("申请注销立即锁用户、吊销全部会话并保留所有业务记录；7 天内重新登录自动撤销注销并记录 deletionRestoredAt", async () => {
   const tRequest = new Date("2026-12-09T10:00:00.000Z");
-  const { store, accountService, getLockCount } = createFakeAccountDb({
+  const { store, schema, accountService, getLockCount } = createFakeAccountDb({
     users: [
       {
         id: "user-1",
@@ -289,12 +113,23 @@ test("申请注销立即锁用户、吊销全部会话并保留所有业务记�
   assert.equal(store.user[0].deletedAt, null);
   assert.equal(store.user[0].phoneNumber, "+8613800138000");
 
+  for (const at of [new Date(tRequest.getTime() - 1), tRequest]) {
+    assert.equal(await accountService.createLoginSession("user-1", { startedAt: at }, assert.fail), null);
+    assert.equal(store.user[0].deletionRequestedAt.getTime(), tRequest.getTime());
+  }
+
   // 第 3 天登录建会话：自动恢复账号
-  const allowed = await accountService.handleUserLoginSessionCreation("user-1", tDay3);
-  assert.equal(allowed, true);
+  const created = await accountService.createLoginSession("user-1", { startedAt: tDay3 }, async tx => {
+    const row = { id: "relogin", userId: "user-1" };
+    await tx.insert(schema.session).values(row);
+    return row;
+  });
+  assert.equal(created.id, "relogin");
+  assert.equal(store.session.at(-1).id, created.id);
   assert.equal(store.user[0].deletionRequestedAt, null);
   assert.equal(store.user[0].deletionRestoredAt.toISOString(), "2026-12-12T10:00:00.000Z");
   assert.equal(store.user[0].deletedAt, null);
+  assert.equal(await accountService.createLoginSession("user-1", { startedAt: tRequest }, assert.fail), null);
 });
 
 test("满 7 天未登录惰性封存：释放手机号与邮箱、清除认证凭据、调用社交解绑钩子，并拒绝过期会话", async () => {
@@ -374,7 +209,7 @@ test("满 7 天未登录惰性封存：释放手机号与邮箱、清除认证�
 
   // 已封存账号不能再通过会话创建或重新发起注销
   assert.equal(await accountService.isSessionUserActive("old-phone-user", tDay8), false);
-  assert.equal(await accountService.handleUserLoginSessionCreation("old-phone-user", tDay8), false);
+  assert.equal(await accountService.createLoginSession("old-phone-user", { startedAt: tDay8 }, assert.fail), null);
   assert.equal(await accountService.requestAccountDeletion("old-phone-user", tDay8), null);
 });
 
@@ -401,6 +236,7 @@ test("DELETE /api/v1/account 与 requireSession 支持移动端无 Origin 的 Be
   );
 
   const accountRoute = loadTs("../src/app/api/v1/account/route.ts", {
+    "next/server": { after: task => task },
     "@/lib/api-auth": apiAuth,
     "@/services/account": {
       requestAccountDeletion: async (userId) => {
@@ -671,6 +507,7 @@ test("密码重置跨 7 天边界封存、受保护 /api/auth/* 会话拦截及�
 
   let phoneArchiveTs = null;
   let sessionCreateTs = null;
+  const sharedCtx = {};
   let resetTokenArchived = null;
   let headersActiveResult = true;
 
@@ -688,7 +525,8 @@ test("密码重置跨 7 天边界封存、受保护 /api/auth/* 会话拦截及�
         APIError: MockAPIError,
         createAuthMiddleware: (fn) => fn,
       },
-      "better-auth/adapters/drizzle": { drizzleAdapter: () => ({}) },
+      "@better-auth/core/context": { tryGetCurrentAuthEndpointContext: () => ({ context: sharedCtx }) },
+      "better-auth/adapters/drizzle": { drizzleAdapter: () => () => ({ create: async () => ({ id: "boundary" }) }) },
       "better-auth/plugins": { bearer: () => ({}), phoneNumber: (o) => o },
       "drizzle-orm": { and: () => {}, eq: () => {}, like: () => {} },
       zod: { z },
@@ -696,6 +534,8 @@ test("密码重置跨 7 天边界封存、受保护 /api/auth/* 会话拦截及�
       "@/db/schema": { user: {}, session: {}, account: {}, verification: {} },
       "@/db/seed": { seedCommonFoods: async () => {} },
       "@/lib/password-reset": { isLocalPasswordResetEnabled: () => false },
+      "@/lib/apple-review-auth": { isAppleReviewPhone: () => false, verifyAppleReviewOtp: () => false },
+      "@/lib/apple-native-plugin": { appleNativeAuth: () => ({ id: "apple-native" }) },
       "@/lib/aliyun-sms": { isSmsConfigured: () => true, sendLoginSms: async () => {} },
       "@/lib/phone-number": { normalizeMainlandPhoneNumber },
       "@/lib/sms-config": { getSmsCodeSettings: () => ({ codeLength: 6, expireMinutes: 5, rateLimitSeconds: 60 }) },
@@ -711,9 +551,9 @@ test("密码重置跨 7 天边界封存、受保护 /api/auth/* 会话拦截及�
           resetTokenArchived = tok;
           return true;
         },
-        handleUserLoginSessionCreation: async (_uid, now) => {
-          sessionCreateTs = now.getTime();
-          return !accountDeletionLib.isAccountDeletionExpired(tRequest, now);
+        createLoginSession: async (_uid, { startedAt }, write) => {
+          sessionCreateTs = startedAt.getTime();
+          return accountDeletionLib.isAccountDeletionExpired(tRequest, startedAt) ? null : write({});
         },
         isSessionUserActive: async () => true,
         purgeInactiveSessionsForHeaders: async () => headersActiveResult,
@@ -747,22 +587,18 @@ test("密码重置跨 7 天边界封存、受保护 /api/auth/* 会话拦截及�
     (err) => err instanceof MockAPIError && err.status === "UNAUTHORIZED",
   );
 
-  // P2 #2: /phone-number/verify 的 hooks.before 与 session.create.before 共享同一毫秒时间戳，跨边界不抛 500
+  // /phone-number/verify 的 hooks.before 与会话写入共享同一毫秒时间戳，跨边界不抛 500
   clockMs = tRequest.getTime() + accountDeletionLib.ACCOUNT_DELETION_GRACE_MS - 1;
   headersActiveResult = true;
-  const sharedCtx = {};
   await capturedAuthConfig.hooks.before({
     path: "/phone-number/verify",
     body: { phoneNumber: "13800138000", code: "123456" },
     context: sharedCtx,
     headers: new Headers(),
   });
-  const sessionHookResult = await capturedAuthConfig.databaseHooks.session.create.before(
-    { userId: "u-boundary" },
-    { context: sharedCtx },
-  );
-  assert.equal(phoneArchiveTs, sessionCreateTs, "同一认证请求前后钩子必须使用同一基准时间");
-  assert.notEqual(sessionHookResult, false, "毫秒边界处消费验证码后必须成功恢复建会话而非拒绝");
+  const session = await capturedAuthConfig.database({}).create({ model: "session", data: { userId: "u-boundary" } });
+  assert.equal(phoneArchiveTs, sessionCreateTs, "同一认证请求必须使用同一基准时间");
+  assert.equal(session.id, "boundary");
 });
 
 test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐合规披露要求", async () => {
@@ -796,10 +632,10 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
   assert.ok(migrationSql.includes("user_deletion_lifecycle_idx"), "0018 迁移须包含用户注销生命周期索引");
   const payload = await response.json();
 
-  assert.equal(payload.updatedAt, "2026-12-15");
+  assert.equal(payload.updatedAt, "2026-12-18");
   assert.equal(payload.privacy.effectiveDate, "2026-12-09");
-  assert.equal(payload.privacy.updatedAt, "2026-12-15");
-  assert.equal(payload.terms.updatedAt, "2026-12-15");
+  assert.equal(payload.privacy.updatedAt, "2026-12-18");
+  assert.equal(payload.terms.updatedAt, "2026-12-18");
   assert.equal(payload.operatorName, "BodyTrace（aigcwe.com）");
   assert.equal(payload.contactEmail, "xuwudi404@outlook.com");
   assert.equal(payload.privacy.title, "BodyTrace 隐私政策");
@@ -811,6 +647,10 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
   const fullTermsText = JSON.stringify(payload.terms);
   for (const keyword of [
     "xuwudi404@outlook.com",
+    "通过 Apple 登录",
+    "隐藏邮件地址",
+    "吊销授权令牌",
+    "重新授权登录",
     "腾讯云对象存储（COS）",
     "U²-Netp",
     "Apple Vision",
@@ -859,6 +699,8 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
 
   const privacyHtml = legalLib.renderStandaloneLegalHtml("privacy");
   const termsHtml = legalLib.renderStandaloneLegalHtml("terms");
+  assert.ok(privacyHtml.includes("隐藏邮件地址") && privacyHtml.includes("吊销授权令牌"));
+  assert.ok(termsHtml.includes("通过 Apple 登录"));
   assert.ok(privacyHtml.includes("云端 AI 营养估算与食品标签识别隐私说明"), "独立 privacy.html 须与单一数据源同步");
   assert.ok(termsHtml.includes("BodyTrace Pro 会员订阅规则"), "独立 terms.html 须与单一数据源同步");
   assert.ok(privacyHtml.includes("#F9F8F6") && termsHtml.includes("#F9F8F6"), "独立 HTML 须采用暖米灰编辑画布样式");

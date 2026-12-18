@@ -7,6 +7,7 @@
  *   也可以用 Authorization: Bearer <token> 头调同一套 API
  */
 import { randomUUID } from "node:crypto";
+import { tryGetCurrentAuthEndpointContext } from "@better-auth/core/context";
 import { betterAuth } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
@@ -23,6 +24,7 @@ import {
 import { seedCommonFoods } from "@/db/seed";
 import { isLocalPasswordResetEnabled } from "@/lib/password-reset";
 import { isSmsConfigured, sendLoginSms } from "@/lib/aliyun-sms";
+import { appleNativeAuth } from "@/lib/apple-native-plugin";
 import { isAppleReviewPhone, verifyAppleReviewOtp } from "@/lib/apple-review-auth";
 import { normalizeMainlandPhoneNumber } from "@/lib/phone-number";
 import { getSmsCodeSettings } from "@/lib/sms-config";
@@ -32,14 +34,43 @@ import {
   archiveExpiredAccountByEmail,
   archiveExpiredAccountByPhone,
   archiveExpiredAccountByResetToken,
-  handleUserLoginSessionCreation,
+  createLoginSession,
   isSessionUserActive,
   purgeInactiveSessionsForHeaders,
+  type LoginRequest,
 } from "@/services/account";
 
 export { isSessionUserActive };
 
-const requestTimestampByContext = new WeakMap<object, Date>();
+const loginRequests = new WeakMap<object, LoginRequest>();
+
+const authTables = {
+  user: userTable, session: sessionTable, account: accountTable, verification: verificationTable,
+};
+
+// Better Auth 的 create.before 在 INSERT 之前返回，不能跨越实际写入持有用户行锁。
+// 只包装 session 的 create，仍由原适配器生成 ID、映射字段并在同一连接上回读。
+const authDatabase: ReturnType<typeof drizzleAdapter> = options => {
+  const adapter = drizzleAdapter(db, { provider: "mysql", schema: authTables })(options);
+  const create = adapter.create;
+  adapter.create = async <T extends Record<string, unknown>, R = T>(
+    input: Parameters<typeof create<T, R>>[0],
+  ): Promise<R> => {
+    if (input.model !== "session") return create<T, R>(input);
+    const { userId } = input.data;
+    const ctx = tryGetCurrentAuthEndpointContext();
+    const login = ctx && loginRequests.get(ctx.request ?? ctx.context);
+    if (typeof userId !== "string" || !login) {
+      throw new APIError("UNAUTHORIZED", { code: "UNAUTHORIZED", message: "请重新登录。" });
+    }
+    const created = await createLoginSession(userId, login, tx =>
+      drizzleAdapter(tx, { provider: "mysql", schema: authTables })(options).create<T, R>(input),
+    );
+    if (!created) throw new APIError("UNAUTHORIZED", { code: "UNAUTHORIZED", message: "请重新登录。" });
+    return created;
+  };
+  return adapter;
+};
 
 function extractResetPasswordToken(ctx: {
   path: string;
@@ -92,16 +123,7 @@ const verifySmsInput = z.object({
 }).strict();
 
 export const auth = betterAuth({
-  // 告诉 better-auth 用 MySQL 存用户/会话数据（表结构见 src/db/schema.ts）
-  database: drizzleAdapter(db, {
-    provider: "mysql",
-    schema: {
-      user: userTable,
-      session: sessionTable,
-      account: accountTable,
-      verification: verificationTable,
-    },
-  }),
+  database: authDatabase,
   emailAndPassword: {
     enabled: true,
     minPasswordLength: 8,
@@ -133,9 +155,7 @@ export const auth = betterAuth({
   hooks: {
     before: createAuthMiddleware(async ctx => {
       const requestNow = new Date();
-      if (ctx.context && typeof ctx.context === "object") {
-        requestTimestampByContext.set(ctx.context, requestNow);
-      }
+      loginRequests.set(ctx.request ?? ctx.context, { startedAt: requestNow });
 
       if (ctx.path === "/reset-password" || ctx.path.startsWith("/reset-password/")) {
         const resetToken = extractResetPasswordToken(ctx);
@@ -151,6 +171,7 @@ export const auth = betterAuth({
         "/request-password-reset",
         "/phone-number/send-otp",
         "/phone-number/verify",
+        "/apple/native",
       ].includes(ctx.path);
 
       if (!isPublicCredentialEntry) {
@@ -194,9 +215,7 @@ export const auth = betterAuth({
     }),
     after: createAuthMiddleware(async ctx => {
       if (ctx.path !== "/get-session" || !ctx.request) return;
-      const requestNow = (ctx.context && typeof ctx.context === "object"
-        ? requestTimestampByContext.get(ctx.context)
-        : undefined) ?? new Date();
+      const requestNow = loginRequests.get(ctx.request)?.startedAt ?? new Date();
       const returned = ctx.context.returned as { user?: { id?: unknown } } | null | undefined;
       const userId = returned?.user?.id;
       if (typeof userId === "string" && !(await isSessionUserActive(userId, requestNow))) {
@@ -217,11 +236,12 @@ export const auth = betterAuth({
       "/reset-password": { window: 60, max: 10 },
       "/phone-number/send-otp": { window: 60, max: 10 },
       "/phone-number/verify": { window: 60, max: 20 },
+      "/apple/native": { window: 60, max: 20 },
     },
   },
   // bearer 插件让未来的移动 app 可以用 Authorization: Bearer <token>
   // 调同一套 API，Web 端继续走 cookie，互不影响
-  plugins: [bearer(), phoneNumber({
+  plugins: [bearer(), appleNativeAuth(loginRequests), phoneNumber({
     otpLength: smsSettings.codeLength,
     expiresIn: smsSettings.expireMinutes * 60,
     allowedAttempts: 3,
@@ -270,16 +290,6 @@ export const auth = betterAuth({
         after: async (newUser) => {
           // 新用户预置常用食物库，注册完即可直接记录
           await seedCommonFoods(newUser.id);
-        },
-      },
-    },
-    session: {
-      create: {
-        before: async (newSession, endpointCtx) => {
-          const sharedContext = (endpointCtx as { context?: object } | null | undefined)?.context;
-          const requestNow = (sharedContext ? requestTimestampByContext.get(sharedContext) : undefined) ?? new Date();
-          const allowed = await handleUserLoginSessionCreation(newSession.userId, requestNow);
-          if (!allowed) return false;
         },
       },
     },

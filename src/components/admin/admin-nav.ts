@@ -1,3 +1,5 @@
+import { syntheticAccountLabel } from "@/lib/account-identity";
+
 export type AdminNavIconKey =
   | "overview"
   | "users"
@@ -114,7 +116,5 @@ export function formatAdminAccountIdentifier(user: {
   email: string;
   phoneNumber: string | null;
 }): string {
-  if (user.phoneNumber) return user.phoneNumber;
-  if (user.email.endsWith("@phone.bodytrace.invalid")) return "手机号注册账号";
-  return user.email;
+  return user.phoneNumber || syntheticAccountLabel(user.email) || user.email;
 }

@@ -42,18 +42,14 @@ import {
   formatShortDate,
   type EditorialModalName,
 } from "@/lib/editorial-events";
-import { maskPhoneNumber } from "@/lib/phone-number";
 import type { SupplementRecentDay } from "@/lib/supplements";
 import type { WorkoutRecentDay } from "@/lib/workouts";
 import { Brand } from "./brand";
 import { TAB_SPRING, TAP_SPRING } from "./motion-provider";
 
 export type NavUser = {
-  id: string;
   name: string;
-  email: string;
-  phoneNumber: string | null;
-  phoneNumberVerified: boolean;
+  identity: string;
 };
 
 export type RecentDaySummary = {
@@ -345,11 +341,6 @@ export function SiteNav({
       setSigningOut(false);
     }
   }
-
-  const accountIdentity =
-    user.phoneNumber && user.phoneNumberVerified
-      ? maskPhoneNumber(user.phoneNumber)
-      : user.email;
 
   return (
     <>
@@ -661,7 +652,7 @@ export function SiteNav({
               <div className="min-w-0">
                 <div className="truncate text-sm font-semibold">{user.name}</div>
                 <div className="mt-0.5 truncate font-mono text-muted-foreground">
-                  {accountIdentity}
+                  {user.identity}
                 </div>
               </div>
               <span className="shrink-0 rounded-full border border-primary/20 bg-secondary px-2.5 py-0.5 font-mono text-[11px] font-medium text-secondary-foreground">

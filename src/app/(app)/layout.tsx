@@ -7,6 +7,7 @@
  */
 import { redirect } from "next/navigation";
 import { getSession } from "@/lib/api-auth";
+import { accountIdentity } from "@/lib/account-identity";
 import { shiftDate, todayStr } from "@/lib/date";
 import { countFoods } from "@/services/foods";
 import { getDailyTotals } from "@/services/meals";
@@ -32,13 +33,7 @@ export default async function AppLayout({ children }: { children: React.ReactNod
       <div className="min-h-svh flex-1 bg-background text-foreground">
         <SiteNav
           key={session.user.id}
-          user={{
-            id: session.user.id,
-            name: session.user.name,
-            email: session.user.email,
-            phoneNumber: session.user.phoneNumber ?? null,
-            phoneNumberVerified: session.user.phoneNumberVerified ?? false,
-          }}
+          user={{ name: session.user.name, identity: accountIdentity(session.user).value }}
           today={today}
           foodsCount={foodsCount}
           recentDays={recentTotals.map((t) => ({ date: t.date, calories: t.calories }))}

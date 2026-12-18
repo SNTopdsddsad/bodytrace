@@ -72,7 +72,7 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
-      description: App 登录（sign-in/email 或 phone-number/verify）响应中的 token。
+      description: App 登录（sign-in/email、phone-number/verify 或 apple/native）响应中的 token。
   schemas:
     ApiError:
       type: object
@@ -111,7 +111,7 @@ components:
           type: string
         email:
           type: string
-          description: 手机注册用户为内部 .invalid 兼容地址
+          description: 手机注册或 Apple 未分配可用邮箱时为内部 .invalid 兼容地址
         phoneNumber:
           type:
             - string
@@ -1747,6 +1747,98 @@ paths:
                 $ref: "#/components/schemas/AuthError"
         "403":
           description: 尝试次数耗尽 TOO_MANY_ATTEMPTS
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthError"
+  /api/auth/apple/native:
+    post:
+      operationId: signInAppleNative
+      tags:
+        - 认证
+      summary: iOS 通过 Apple 登录（首次独立建号）
+      description: 每次授权生成高熵可见 ASCII rawNonce，将 SHA-256 小写十六进制摘要传给 Apple。身份令牌仅消费一次。生产环境必须换码并提交 authorizationCode，仅开发和测试环境可在未配置换码时只验签登录。按 sub 独立建号，不按邮箱合并，姓名只用于初始昵称。每 60 秒限 20 次。
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                identityToken:
+                  type: string
+                  minLength: 1
+                  maxLength: 8192
+                authorizationCode:
+                  type: string
+                  maxLength: 4096
+                rawNonce:
+                  type: string
+                  minLength: 16
+                  maxLength: 256
+                  pattern: ^[!-~]+$
+                givenName:
+                  type:
+                    - string
+                    - "null"
+                  maxLength: 120
+                familyName:
+                  type:
+                    - string
+                    - "null"
+                  maxLength: 120
+              required:
+                - identityToken
+                - rawNonce
+              additionalProperties: false
+      responses:
+        "200":
+          description: 登录成功并设置会话 cookie
+          headers:
+            set-auth-token:
+              description: 签名 Bearer 令牌
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: boolean
+                    enum:
+                      - true
+                  token:
+                    type: string
+                  user:
+                    $ref: "#/components/schemas/AuthUser"
+                required:
+                  - status
+                  - token
+                  - user
+        "400":
+          description: INVALID_APPLE_INPUT
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthError"
+        "401":
+          description: INVALID_APPLE_NONCE / INVALID_APPLE_ID_TOKEN / APPLE_TOKEN_REPLAYED / INVALID_APPLE_AUTH_CODE / UNAUTHORIZED
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthError"
+        "403":
+          description: 来源校验失败
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthError"
+        "429":
+          description: 触发频控
+        "503":
+          description: APPLE_SIGNIN_UNAVAILABLE，换码配置缺失、invalid_client、invalid_request 或服务异常
           content:
             application/json:
               schema:
@@ -5491,7 +5583,7 @@ paths:
       tags:
         - 数据管理
       summary: 申请注销当前账号（7 天冷静期）
-      description: "支持网页 Cookie（需可信 Origin）与移动 App Authorization: Bearer <token>（无需 Origin）。在用户行锁事务内记录 deletionRequestedAt、清除 deletionRestoredAt，并立即删除该用户全部 session 会话，所有旧令牌立刻失效返回 401；不删除饮食记录、餐次照片/COS 对象、食物库、身体指标、补剂或力量训练历史数据。7 天内使用原手机号或邮箱重新登录将自动撤销注销并记录 deletionRestoredAt；满 7 天未登录将正式封存旧账号、释放原手机号与邮箱，后续再用同号码登录将创建全新独立账号。"
+      description: "支持网页 Cookie（需可信 Origin）与移动 App Authorization: Bearer <token>（无需 Origin）。在用户行锁事务内记录 deletionRequestedAt、清除 deletionRestoredAt，并立即删除该用户全部 session 会话，所有旧令牌立刻失效返回 401；不删除饮食记录、餐次照片/COS 对象、食物库、身体指标、补剂或力量训练历史数据。提交后立即向 Apple 申请吊销已保存的刷新令牌，成功后仅清空令牌并保留绑定，期满封存时对残留令牌再尝试一次。仅注销申请后 7 天内重新发起的 Apple、手机号或邮箱登录可恢复账号。恢复与新会话在同一事务内提交，成功后记录 deletionRestoredAt。满 7 天未登录将正式封存旧账号、释放原手机号与邮箱，后续再用同一 Apple 账号或号码登录将创建全新独立账号。"
       responses:
         "200":
           description: 已受理注销申请并进入 7 天冷静期

@@ -31,8 +31,8 @@ import {
   formatAdminSourceLabel,
   fromDatetimeLocalInput,
   isFutureIsoTimestamp,
-  isPhoneSyntheticEmail,
 } from "@/components/admin/admin-format";
+import { syntheticAccountLabel } from "@/lib/account-identity";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -504,7 +504,7 @@ export function AdminUsersManager({
               </TableRow>
             ) : (
               items.map((u) => {
-                const syntheticEmail = isPhoneSyntheticEmail(u.email);
+                const accountLabel = syntheticAccountLabel(u.email);
                 const isArchived = u.accountStatus === "archived";
                 return (
                   <TableRow key={u.id}>
@@ -539,8 +539,8 @@ export function AdminUsersManager({
                           <span className="text-muted-foreground">未绑定手机号</span>
                         )}
                         <div className="text-muted-foreground">
-                          {syntheticEmail ? (
-                            <span className="text-[11px]">手机号注册账号</span>
+                          {accountLabel ? (
+                            <span className="text-[11px]">{accountLabel}</span>
                           ) : (
                             <span className="font-mono">{u.email}</span>
                           )}
@@ -762,9 +762,7 @@ export function AdminUsersManager({
                 <div>
                   <dt className="text-muted-foreground">邮箱</dt>
                   <dd className="mt-0.5 font-mono break-all">
-                    {isPhoneSyntheticEmail(detail.user.email)
-                      ? "手机号注册内部占位邮箱"
-                      : detail.user.email}
+                    {syntheticAccountLabel(detail.user.email) ?? detail.user.email}
                   </dd>
                 </div>
                 <div>

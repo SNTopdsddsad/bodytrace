@@ -19,8 +19,8 @@ import {
 import {
   formatAdminDateTime,
   formatAdminSourceLabel,
-  isPhoneSyntheticEmail,
 } from "@/components/admin/admin-format";
+import { formatAdminAccountIdentifier } from "@/components/admin/admin-nav";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -343,11 +343,7 @@ export function AdminSubscriptionEventsManager({
                           {evt.user.name || "未命名用户"}
                         </Link>
                         <p className="font-mono text-[11px] text-muted-foreground">
-                          {evt.user.phoneNumber
-                            ? evt.user.phoneNumber
-                            : isPhoneSyntheticEmail(evt.user.email)
-                              ? evt.user.id.slice(0, 12)
-                              : evt.user.email}
+                          {formatAdminAccountIdentifier(evt.user)}
                         </p>
                       </div>
                     ) : evt.userId ? (

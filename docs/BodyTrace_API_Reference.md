@@ -61,6 +61,7 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
 | --- | --- |
 | `POST /api/auth/phone-number/send-otp` | 发送登录验证码，`{phoneNumber}`；支持大陆 11 位号码或 `+86` 格式，内部统一为 `+86`，成功返回 `{message:"code sent"}`，不返回验证码 |
 | `POST /api/auth/phone-number/verify` | 验证并登录，`{phoneNumber, code}`；`code` 为数字字符串，位数由 `SMS_CODE_LENGTH` 决定（默认 6 位）；首次验证自动注册，成功返回 `{status:true, token, user}` 并设置会话 cookie |
+| `POST /api/auth/apple/native` | iOS 通过 Apple 登录，返回 `{status:true, token, user}`、会话 cookie 和签名响应头 `set-auth-token` |
 | `POST /api/auth/sign-up/email` | 保留的邮箱注册 API，`{name, email, password}`；网页注册入口已统一到手机号，不接受手机号相关字段 |
 | `POST /api/auth/sign-in/email` | 登录，`{email, password}`；App 可从响应取 token 供 Bearer 调用 |
 | `POST /api/auth/sign-out` | 退出登录，作废当前会话 |
@@ -79,6 +80,30 @@ Cookie 认证的写请求应携带可信 `Origin`（协议、主机、端口与�
 上述配置均为整数：`SMS_CODE_LENGTH` 允许 4–6（遵循[阿里云验证码模板变量规范](https://help.aliyun.com/zh/sms/user-guide/verification-code-template-specifications/)），`SMS_CODE_EXPIRE_MINUTES` 允许 1–30，`SMS_RATE_LIMIT_SECONDS` 允许 1–3600；非法配置会报错。登录页使用服务端传入的同一份配置。
 
 手机注册用户的 `user` 含 `phoneNumber`（规范化 `+86` 号码）和 `phoneNumberVerified:true`；`email` 为兼容认证模型而生成的内部 `.invalid` 地址，不能用于邮件联系或当作已填写邮箱展示。旧邮箱用户的 `phoneNumber` 可为 null，业务归属仍统一使用 `user.id`。请求与响应包含私人身份信息，不能记录验证码、会话 token 或完整手机号。
+
+### POST /api/auth/apple/native
+
+iOS 原生登录，无需已有会话。每次授权使用安全随机源生成新的高熵 `rawNonce`（例如 32 个随机字节编码为十六进制），将其 SHA-256 小写十六进制摘要赋给 Apple 授权请求的 `nonce`，回调后提交原始值。请求体只接受以下 JSON 字段。
+
+| 字段 | 约束 |
+| --- | --- |
+| `identityToken` | 必填，Apple 返回的 UTF-8 JWT，1–8192 字符 |
+| `rawNonce` | 必填，16–256 个可见 ASCII 字符（不含空格） |
+| `authorizationCode` | 最多 4096 字符，生产环境或已配置换码时必填且非空，建议客户端始终提交 |
+| `givenName`、`familyName` | 各最多 120 字符，可省略或为 `null`，仅首次建号用于合成昵称 |
+
+服务端使用 Apple 公钥校验 RS256 签名、签发方、包名、签发与过期时间、用户标识及 nonce。令牌签发年龄最多 1 小时，时钟偏移容差 60 秒。验签后一次性消费，换码失败也不能重用。生产环境必须向 Apple 换取刷新令牌并加密保存，缺少换码配置时在消费身份令牌前返回 503。仅 `development` 或 `test` 环境允许缺少换码配置时只验签登录。生产配置见 `.env.example`。Web 社交入口 `/api/auth/sign-in/social` 继续返回 404。
+
+首次按 Apple `sub` 建立独立账号。已验证、合法且未占用的邮箱（含 Apple 隐藏邮件转发地址）转为小写保存，否则分配 `<UUID>@apple.bodytrace.invalid` 并置 `emailVerified: false`，不用于联系或展示。不会按邮箱自动合并账号，重登不覆盖昵称或邮箱。首次姓名均为汉字时姓在前，否则名在前，最多 32 个码点，缺省为“Apple 用户”。
+
+成功返回 200 和 `{status:true, token, user}`，字段与手机号验证登录相同。App 可将签名响应头 `set-auth-token` 安全保存后放入 `Authorization: Bearer <token>`。不要记录请求体、令牌或授权码。结果未知时先核对会话，需要重试请重新发起 Apple 授权。
+
+| HTTP | 错误 |
+| --- | --- |
+| 400 | `INVALID_APPLE_INPUT`，字段错误或配置换码后缺少授权码 |
+| 401 | `INVALID_APPLE_NONCE` 随机数缺失、非法或不匹配，`INVALID_APPLE_ID_TOKEN` 身份令牌无效，`APPLE_TOKEN_REPLAYED` 已消费，`INVALID_APPLE_AUTH_CODE` 授权码被拒绝，`UNAUTHORIZED` 会话创建失败 |
+| 403 / 429 | 来源校验失败或触发 Better Auth 限流（每 60 秒 20 次） |
+| 503 | `APPLE_SIGNIN_UNAVAILABLE`，换码配置缺失、Apple 返回 `invalid_client` 或 `invalid_request`、网络或服务异常。授权码失效（`invalid_grant`）返回 401 |
 
 ## 食物库（foods）
 
@@ -1155,8 +1180,9 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 服务端与认证联动规则：
 
 - **立即登出与令牌吊销**：在 `bodytrace_user` 行锁事务内写入 `deletionRequestedAt = deletionRequestedAt ?? now`、清空 `deletionRestoredAt = null`，并硬删除该用户的全部 `bodytrace_session` 行，使所有设备上的 Bearer token 与 Cookie 立即返回 `401`；期间**不删除**饮食记录、餐次照片及 COS 对象、个人食物库、身体指标、补剂或力量训练历史记录。
-- **7 天内重新登录自动恢复**：在 `now - deletionRequestedAt < 7 天` 且 `deletedAt == null` 期间，用户通过原手机号验证码或原邮箱密码成功创建新会话时，自动清除 `deletionRequestedAt = null` 并写入 `deletionRestoredAt = now`，历史业务数据完整恢复。
-- **满 7 天惰性封存与号码/邮箱释放**：若 `now - deletionRequestedAt >= 7 天` 且 `deletedAt == null`，`requireSession` / `getSession` 直接拒绝访问（`401`），并在手机号发送/校验验证码、邮箱登录/注册/密码找回前先原子执行封存事务（`deletedAt = now`、将 `phoneNumber` 改写为脱敏封存标识并置 `phoneNumberVerified = false`、将 `email` 改写为 `deleted+<userId>@deleted.bodytrace.invalid`、清除 `session` 与 `account` 认证凭据、调用 `unbindUserSocialRelations` 解除关联绑定）。此后以同一手机号或邮箱再次登录时，将注册为全新的独立 `userId`，与已封存账号数据完全隔离。
+- **Apple 授权吊销**：注销事务提交后立即使用已加密保存的刷新令牌向 Apple 申请吊销，超时 5 秒，不阻塞注销响应。成功仅清除该令牌，保留 `sub` 绑定。期满封存时对残留令牌在事务外再尝试一次。注销响应表示申请已受理，不能据此推断 Apple 侧吊销结果。
+- **7 天内重新登录自动恢复**。手机号、邮箱和 Apple 登录均以服务端收到登录请求的时间为准。仅当 `0 < startedAt - deletionRequestedAt < 7 天` 且账号尚未封存时允许恢复。注销前或同一毫秒发起的登录返回 401，须重新登录。会话写入、账号恢复及已有 Apple 绑定的令牌更新在同一事务内提交，写入失败时保留注销申请。恢复成功后清空 `deletionRequestedAt` 并写入 `deletionRestoredAt`。
+- **满 7 天惰性封存与号码/邮箱释放**：若 `now - deletionRequestedAt >= 7 天` 且 `deletedAt == null`，`requireSession` / `getSession` 直接拒绝访问（`401`），并在 Apple 登录、手机号发送/校验验证码、邮箱登录/注册/密码找回前先原子执行封存事务（`deletedAt = now`、将 `phoneNumber` 改写为脱敏封存标识并置 `phoneNumberVerified = false`、将 `email` 改写为 `deleted+<userId>@deleted.bodytrace.invalid`、清除 `session` 与 `account` 认证凭据、调用 `unbindUserSocialRelations` 解除关联绑定）。此后以同一 Apple 账号、手机号或邮箱再次登录时，将注册为全新的独立 `userId`，与已封存账号数据完全隔离。
 
 ## 合规与协议（legal）
 

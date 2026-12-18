@@ -23,7 +23,8 @@ export function isAccountDeletionWithinGrace(
   now: Date = new Date(),
 ): boolean {
   if (deletedAt != null || !deletionRequestedAt) return false;
-  return now.getTime() - deletionRequestedAt.getTime() < ACCOUNT_DELETION_GRACE_MS;
+  const elapsed = now.getTime() - deletionRequestedAt.getTime();
+  return elapsed >= 0 && elapsed < ACCOUNT_DELETION_GRACE_MS;
 }
 
 /**
