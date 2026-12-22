@@ -21,7 +21,15 @@ export async function POST(request: Request) {
 
   try {
     const snapshot = await verifyApplePurchaseForUser(session.user.id, session.session.id, parsed.data);
-    return Response.json(snapshot, { headers: { "Cache-Control": "private, no-store" } });
+    const headers = { "Cache-Control": "private, no-store" };
+    // 旧客户端会在任意成功响应后完结订单，不能把仅有审计流水的交易作为成功返回。
+    if (snapshot.appleTransaction.recorded !== true) {
+      return Response.json({
+        code: "APPLE_TRANSACTION_NOT_RECORDED",
+        error: "暂未确认本笔交易入账，请核对购买记录后重试。",
+      }, { status: 422, headers });
+    }
+    return Response.json(snapshot, { headers });
   } catch (error) {
     if (error instanceof EntitlementError) {
       return Response.json(

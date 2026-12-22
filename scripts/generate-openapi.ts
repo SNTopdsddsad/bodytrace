@@ -1988,7 +1988,7 @@ const appleVerification = entitlementSnapshot.extend({
     environment: z.enum(appleStoreEnvironments),
     productId: z.string(),
     revoked: z.boolean().describe("本次提交的已验签交易是否已被撤销"),
-    recorded: z.boolean().describe("仅在事务中确认此交易已绑定当前账号且撤销状态一致时为 true"),
+    recorded: z.literal(true).describe("事务中已确认此交易绑定当前账号且撤销状态一致"),
   }),
 });
 const appleErrors = {
@@ -2006,7 +2006,10 @@ registry.registerPath({
   description: "提交 Apple 签名的交易 JWS。交易内 appAccountToken 必须属于当前用户。可附签名续订信息及用于核对的商品编号。事务内复核账号与会话。仅当 appleTransaction 与本次待处理交易一致且 recorded=true 时才可调用 finish()，不能只依据 200 或当前权益。",
   request: { body: jsonBody(appleVerifyInputSchema) },
   responses: {
-    "200": privateReply("权益快照和本次交易的核对回执。历史、已被覆盖或状态不匹配的交易可能返回 recorded=false。", appleVerification),
+    "200": privateReply("权益快照和已确认入账的交易回执", appleVerification),
+    "422": privateReply("已验签的交易未确认入账，保留待处理订单", z.object({
+      code: z.literal("APPLE_TRANSACTION_NOT_RECORDED"), error: z.string(),
+    })),
     "401": jsonReply("未登录或身份无效。事务内发现退出、会话过期或已申请注销时返回 SESSION_EXPIRED。", serviceError),
     ...appleErrors,
   },

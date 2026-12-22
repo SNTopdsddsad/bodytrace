@@ -6279,7 +6279,7 @@ paths:
                 - signedTransactionInfo
       responses:
         "200":
-          description: 权益快照和本次交易的核对回执。历史、已被覆盖或状态不匹配的交易可能返回 recorded=false。
+          description: 权益快照和已确认入账的交易回执
           headers:
             Cache-Control:
               schema:
@@ -6312,7 +6312,9 @@ paths:
                             description: 本次提交的已验签交易是否已被撤销
                           recorded:
                             type: boolean
-                            description: 仅在事务中确认此交易已绑定当前账号且撤销状态一致时为 true
+                            enum:
+                              - true
+                            description: 事务中已确认此交易绑定当前账号且撤销状态一致
                         required:
                           - transactionId
                           - originalTransactionId
@@ -6346,6 +6348,28 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiError"
+        "422":
+          description: 已验签的交易未确认入账，保留待处理订单
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                  - private, no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: string
+                    enum:
+                      - APPLE_TRANSACTION_NOT_RECORDED
+                  error:
+                    type: string
+                required:
+                  - code
+                  - error
         "503":
           description: 商店配置、账本或服务不可用，或续期与改购待核对（APPLE_RENEWAL_PENDING、APPLE_REPLACEMENT_PENDING）
           content:

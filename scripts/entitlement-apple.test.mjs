@@ -1,4 +1,4 @@
-import { createAppleHarness, createTestCertChain, signStoreKitJws, appleFixtures } from "./lib/apple-store-fixture.mjs";
+import { appleVerifyRequest, createAppleHarness, createTestCertChain, signStoreKitJws, appleFixtures } from "./lib/apple-store-fixture.mjs";
 import assert from "node:assert/strict";
 import * as crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
@@ -754,4 +754,28 @@ test("旧终身会员仍要入账独立的周期单，买断撤销后回落有�
   assert.equal(refund.appleTransaction.recorded, true);
   assert.equal(refund.entitlement.plan, "pro_yearly");
   assert.equal(refund.entitlement.expiresAt, new Date(newTx.expiresDate).toISOString());
+});
+
+test("验签 HTTP 入口禁止以成功状态返回未确认订单，旧端不会因现有会员提前完结", async (t) => {
+  const { service, sign, tx, refund, newTx, send, member } = scenario(t);
+  const post = appleVerifyRequest(service);
+  const accepted = await post(sign(tx));
+  assert.equal(accepted.status, 200);
+  assert.equal((await accepted.json()).appleTransaction.recorded, true);
+  await send("REFUND", refund);
+  for (const submitted of [tx, newTx, tx]) {
+    const response = await post(sign(submitted));
+    const body = await response.json();
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+    if (submitted === newTx) {
+      assert.equal(response.status, 200);
+      assert.equal(body.appleTransaction.transactionId, newTx.transactionId);
+      assert.equal(body.appleTransaction.recorded, true);
+    } else {
+      assert.equal(response.status, 422);
+      assert.equal(body.code, "APPLE_TRANSACTION_NOT_RECORDED");
+      assert.equal(body.entitlement, undefined);
+    }
+  }
+  assert.equal((await member()).isPro, true);
 });

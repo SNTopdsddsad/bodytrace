@@ -214,6 +214,9 @@ test("Apple 通知免用户会话，只有客户端验签在权益快照之外�
   assert.deepEqual(transaction.properties.environment.enum, ["Production", "Sandbox"]);
   assert.equal(transaction.properties.revoked.type, "boolean");
   assert.equal(transaction.properties.recorded.type, "boolean");
+  assert.deepEqual(transaction.properties.recorded.enum, [true]);
+  assert.deepEqual(jsonResponse(verify, 422).properties.code.enum, ["APPLE_TRANSACTION_NOT_RECORDED"]);
+  assert.equal(webhook.responses[422], undefined);
   assert.match(verify.description, /recorded=true.*finish/);
   assert.deepEqual(verify.responses[200].headers["Cache-Control"].schema.enum, ["private, no-store"]);
   assert.equal(verify.responses[404], undefined);
