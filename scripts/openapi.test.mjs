@@ -38,6 +38,14 @@ const requiredBodies = [
   ["patch", "/api/v1/workouts/logs/{id}"],
   ["delete", "/api/v1/workouts/logs/{id}"],
   ["put", "/api/v1/profile"],
+  ["post", "/api/v1/ai/consent"],
+  ["post", "/api/v1/entitlement/redeem"],
+  ["post", "/api/v1/entitlement/apple-verify"],
+  ["post", "/api/v1/webhooks/apple"],
+  ["post", "/api/v1/buddy/bind"],
+  ["patch", "/api/v1/buddy/preferences"],
+  ["post", "/api/v1/buddy/widget-nudge"],
+  ["put", "/api/v1/devices/push-token"],
 ];
 
 test("OpenAPI 必需请求体在 HTTP 层声明必填，包含版本删除和图片上传", () => {
@@ -142,4 +150,137 @@ test("Apple 原生登录的严格请求体、签名响应头及注销吊销契�
   assert.match(operation.responses["503"].description, /invalid_client/);
   assert.match(document.paths["/api/v1/account"].delete.description, /同一事务/);
   assert.match(document.paths["/api/v1/account"].delete.description, /Apple.*吊销/);
+});
+
+const jsonRequest = (operation) => operation.requestBody.content["application/json"].schema;
+const jsonResponse = (operation, status = 200) => operation.responses[status].content["application/json"].schema;
+
+test("AI 授权需要显式布尔值，核对头可选，撤回回执不能被读成同意", () => {
+  const { get, post } = document.paths["/api/v1/ai/consent"];
+  for (const operation of [get, post]) {
+    const header = operation.parameters.find((p) => p.name === "X-BodyTrace-Expected-User");
+    assert.equal(header.in, "header");
+    assert.equal(header.required, false);
+    assert.equal(header.schema.maxLength, 3060);
+    assert.equal(operation.security, undefined);
+    assert.ok(operation.responses[401]);
+    assert.ok(operation.responses[200].headers["Cache-Control"]);
+    const [grant, revoke] = jsonResponse(operation).anyOf;
+    assert.deepEqual(grant.properties.aiConsentGranted.enum, [true]);
+    assert.deepEqual(revoke.properties.aiConsentGranted.enum, [false]);
+    assert.equal(grant.properties.grantedAt.format, "date-time");
+    assert.equal(revoke.properties.grantedAt.type, "null");
+    assert.deepEqual(revoke.properties.version.enum, [0]);
+    for (const branch of [grant, revoke]) {
+      assert.deepEqual(new Set(branch.required), new Set(Object.keys(branch.properties)));
+    }
+  }
+  const request = jsonRequest(post);
+  assert.deepEqual(request.required, ["accepted"]);
+  assert.deepEqual(request.properties.accepted, { type: "boolean" });
+  assert.deepEqual(request.properties.version, { type: "integer", minimum: 1, maximum: 100, default: 1 });
+  const [grant, revoke] = jsonResponse(post).anyOf;
+  assert.deepEqual(grant.properties.accepted.enum, [true]);
+  assert.deepEqual(revoke.properties.accepted.enum, [false]);
+  assert.deepEqual(revoke.properties.ok.enum, [true]);
+  assert.ok(post.responses[400]);
+  assert.ok(post.responses[409]);
+});
+
+test("Apple 通知免用户会话，只有客户端验签在权益快照之外强制提供交易回执", () => {
+  const entitlement = document.paths["/api/v1/entitlement"].get;
+  const redeem = document.paths["/api/v1/entitlement/redeem"].post;
+  const verify = document.paths["/api/v1/entitlement/apple-verify"].post;
+  const webhook = document.paths["/api/v1/webhooks/apple"].post;
+  for (const operation of [entitlement, verify, redeem]) {
+    assert.equal(operation.security, undefined);
+    assert.ok(operation.responses[401]);
+  }
+  for (const operation of [entitlement, redeem]) {
+    assert.equal(jsonResponse(operation).$ref, "#/components/schemas/EntitlementSnapshot");
+  }
+  const snapshot = document.components.schemas.EntitlementSnapshot;
+  assert.equal(snapshot.properties.appleTransaction, undefined);
+  const [current, receipt] = jsonResponse(verify).allOf;
+  assert.equal(current.$ref, "#/components/schemas/EntitlementSnapshot");
+  assert.deepEqual(receipt.required, ["appleTransaction"]);
+  const transaction = receipt.properties.appleTransaction;
+  assert.deepEqual(transaction.required, [
+    "transactionId", "originalTransactionId", "environment", "productId", "revoked", "recorded",
+  ]);
+  for (const key of ["transactionId", "originalTransactionId", "environment", "productId"]) {
+    assert.equal(transaction.properties[key].type, "string");
+  }
+  assert.deepEqual(transaction.properties.environment.enum, ["Production", "Sandbox"]);
+  assert.equal(transaction.properties.revoked.type, "boolean");
+  assert.equal(transaction.properties.recorded.type, "boolean");
+  assert.match(verify.description, /recorded=true.*finish/);
+  assert.deepEqual(verify.responses[200].headers["Cache-Control"].schema.enum, ["private, no-store"]);
+  assert.equal(verify.responses[404], undefined);
+  assert.ok(webhook.responses[404]);
+  assert.match(verify.responses[401].description, /SESSION_EXPIRED/);
+  assert.equal(jsonResponse(verify, 401).$ref, "#/components/schemas/ServiceError");
+  assert.equal(jsonResponse(webhook).properties.appleTransaction, undefined);
+  assert.equal(webhook.responses[401], undefined);
+  assert.deepEqual(snapshot.required, ["entitlement", "quotas", "limits", "aiConsentGranted"]);
+  assert.deepEqual(snapshot.properties.quotas.required, ["vision", "text"]);
+  assert.deepEqual(snapshot.properties.limits.required, ["maxFreeTrendDays", "allowDataExport", "allowProThemes"]);
+  assert.ok(snapshot.properties.entitlement.properties.expiresAt.type.includes("null"));
+  assert.deepEqual(jsonRequest(redeem).required, ["code"]);
+  assert.ok(redeem.responses[404]);
+  assert.deepEqual(jsonRequest(verify).required, ["signedTransactionInfo"]);
+  assert.equal(jsonRequest(verify).properties.signedRenewalInfo.maxLength, 131072);
+  assert.equal(jsonRequest(verify).properties.productId.maxLength, 128);
+  assert.deepEqual(webhook.security, []);
+  assert.deepEqual(jsonRequest(webhook).required, ["signedPayload"]);
+  assert.deepEqual(jsonResponse(webhook).required, ["ok", "handledType"]);
+  assert.deepEqual(jsonResponse(webhook).properties.duplicate.enum, [true]);
+  assert.ok(webhook.responses[500]);
+  for (const operation of [verify, webhook]) {
+    for (const status of [400, 409, 413, 503]) assert.ok(operation.responses[status]);
+  }
+});
+
+test("搭子和设备写入可携带绑定编号，允许无正文的旧调用仍区分失败和幂等重放", () => {
+  const preferences = document.paths["/api/v1/buddy/preferences"].patch;
+  const nudge = document.paths["/api/v1/buddy/nudge"].post;
+  const unbind = document.paths["/api/v1/buddy"].delete;
+  const mark = document.paths["/api/v1/buddy/nudges/read"].post;
+  const devices = document.paths["/api/v1/devices/push-token"];
+  for (const operation of [preferences, nudge, unbind, mark, devices.put]) {
+    const input = jsonRequest(operation);
+    assert.equal(input.properties.expectedLinkId.format, "uuid");
+    assert.ok(!input.required?.includes("expectedLinkId"));
+    assert.equal(input.additionalProperties, false);
+    assert.match(operation.responses[409].description, /BUDDY_LINK_CHANGED/);
+    assert.ok(operation.responses[400]);
+  }
+  assert.deepEqual(jsonRequest(preferences).anyOf, [{ required: ["sharePhotos"] }, { required: ["shareCalories"] }]);
+  for (const operation of [nudge, unbind, mark, devices.delete]) {
+    assert.equal(operation.requestBody.required, false);
+    assert.ok(operation.responses[400]);
+  }
+  assert.deepEqual(jsonResponse(nudge), jsonResponse(nudge, 201));
+  assert.ok(jsonResponse(nudge).required.includes("linkId"));
+  assert.ok(nudge.responses[429].headers["Retry-After"]);
+  assert.deepEqual(jsonRequest(devices.put).required, ["deviceId"]);
+  assert.deepEqual(Object.keys(jsonRequest(devices.delete).properties), ["deviceId"]);
+  assert.ok(jsonResponse(devices.put).properties.device.required.includes("widgetToken"));
+  assert.deepEqual(jsonResponse(devices.delete).required, ["ok", "removed"]);
+});
+
+test("桌面受限令牌仅适用两个入口，邀请回执的快照可省略", () => {
+  const snapshot = document.paths["/api/v1/buddy/widget-snapshot"].get;
+  const invitation = document.paths["/api/v1/buddy/widget-nudge"].post;
+  assert.equal(document.components.securitySchemes.widgetToken.name, "X-Widget-Token");
+  assert.deepEqual(document.security, [{ cookieAuth: [] }, { bearerAuth: [] }]);
+  assert.deepEqual(snapshot.security, [{ widgetToken: [] }, ...document.security]);
+  assert.deepEqual(invitation.security, [{ widgetToken: [] }]);
+  assert.ok(snapshot.responses[409]);
+  assert.ok(document.paths["/api/v1/buddy/today"].get.responses[409]);
+  for (const status of [200, 201, 409, 429]) {
+    const reply = jsonResponse(invitation, status);
+    assert.ok(!reply.required.includes("snapshot"));
+    assert.ok(invitation.responses[status].headers["Cache-Control"]);
+  }
 });

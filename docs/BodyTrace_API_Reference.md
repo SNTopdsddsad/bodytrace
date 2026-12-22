@@ -28,12 +28,12 @@
 | 项 | 约定 |
 | --- | --- |
 | Base URL | 应用部署地址，业务接口统一前缀 `/api/v1`，认证接口前缀 `/api/auth` |
-| 认证 | 所有业务接口需登录。网页走 cookie 会话；App 登录后可携带 `Authorization: Bearer <token>`（better-auth bearer 插件已启用） |
-| 业务接口 CSRF | `/api/v1` 写方法（POST/PATCH/PUT/DELETE）拒绝 `Sec-Fetch-Site: cross-site`；携带非空 `Origin` 头时，完整 `origin`（协议 + 主机 + 端口）必须与应用地址一致，否则 401；依赖浏览器 Cookie 会话（无 `Authorization: Bearer`）的写请求必须携带同源 `Origin`，原生 App 纯 Bearer 请求无需携带 `Origin` |
+| 认证 | 除公开协议、Apple 签名通知和受限小组件接口外，业务接口需登录。网页走 cookie 会话；App 登录后可携带 `Authorization: Bearer <token>`（better-auth bearer 插件已启用） |
+| 业务接口 CSRF | `/api/v1` 依赖登录会话的写方法（POST/PATCH/PUT/DELETE）拒绝 `Sec-Fetch-Site: cross-site`；携带非空 `Origin` 头时，完整 `origin`（协议 + 主机 + 端口）必须与应用地址一致，否则 401；依赖浏览器 Cookie 会话（无 `Authorization: Bearer`）的写请求必须携带同源 `Origin`，原生 App 纯 Bearer 请求无需携带 `Origin` |
 | 认证接口 CSRF | `/api/auth` 使用 Better Auth 自身的可信源与 CSRF 校验，包含协议、Origin/Referer 与 Fetch Metadata 规则；来源校验失败返回 403，不能套用业务接口的 host 比较和 401 约定 |
 | 命名 | 请求与响应 JSON 均为 camelCase |
 | 成功响应 | 业务数据通常包在语义键里，如 `{ foods }`、`{ entry }`、`{ goals }`；summary、trends 和 measurements 面板按各自示例返回对象 |
-| 业务错误响应 | `/api/v1` 的预期业务错误为 `{ "error": "说明" }`，配合 400 / 401 / 404 / 409 等状态码；照片接口另有 413 / 502 / 503 |
+| 业务错误响应 | `/api/v1` 的预期业务错误包含 `{ "error": "说明" }`，部分接口附带 `code`，配合 400 / 401 / 404 / 409 等状态码；照片接口另有 413 / 502 / 503 |
 | 认证错误响应 | `/api/auth` 采用 Better Auth 的 `{ "code": "错误代码", "message": "说明" }`；可返回 400 / 401 / 403 / 404 / 429 / 503 等状态，详见认证章节 |
 | 业务日期 | 真实日历日期 `YYYY-MM-DD`，拒绝 `2026-02-30` 等溢出日期；按 `APP_TIMEZONE`（默认 `Asia/Shanghai`）计算"今天" |
 | 测量时间 | `HH:mm` 字符串，可空；创建/更新时间戳为 ISO-8601 UTC |
@@ -890,7 +890,7 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
    ```
 2. **图片内存即焚与 EXIF 物理剥离**：上传至 AI 网关的配料表或餐次参考图片经 `sharp` 安全解码（`limitInputPixels: 40_000_000`，缩放长边至 `1600px` 以内，重编码 JPEG 彻底剥离 EXIF/GPS 元数据）后，**仅在当前请求内存中流式转发至中国大陆境内合规商业视觉大模型（显式携带 `enable_thinking: false` 禁用推理思考链），请求结束即刻释放，0 调用腾讯云 COS、0 写临时文件、0 打印 Base64 日志**。
 3. **匿名转发与 HealthKit 5.1.3 物理隔离**：发往上游商业模型（阿里云百炼视觉模型与 DeepSeek 官方文本模型）的载荷不含 `userId`、手机号或电子邮箱，商业 API 零训练留存；AI 服务模块在代码层严禁读取或拼接 `energy`、`measurements`、`profile` 等任何健康与身体测量数据。
-4. **分层每日配额与突发防刷（`Asia/Shanghai` 自然日 `00:00` 重置）**：基于 MySQL `FOR UPDATE` 行锁与 `UTC_TIMESTAMP(3)` 先占额度（仅上游 `502/503/504` 网关故障时回退）：
+4. **分层每日配额与突发防刷（`Asia/Shanghai` 自然日 `00:00` 重置）**：基于 MySQL `FOR UPDATE` 行锁与 `UTC_TIMESTAMP(3)` 先占额度（上游 `502/503/504` 故障或调用上游前授权失效时可回退）：
    - **Free 免费档**：默认每日 **10 次识图**（`AI_FREE_DAILY_VISION_LIMIT`）、**20 次文本**（`AI_FREE_DAILY_TEXT_LIMIT`）；
    - **Pro 会员档**：默认每日 **80 次识图**（`AI_PRO_DAILY_VISION_LIMIT`，自动升档高精视觉模型 `AI_PRO_VISION_MODEL`）、**150 次文本**（`AI_PRO_DAILY_TEXT_LIMIT`）；
    - **短时突发桶**：每用户每分钟最多 **6 次**（`AI_PER_MINUTE_LIMIT`），超频返回 `429 {"code":"AI_RATE_LIMITED","error":"AI 请求过于频繁，请稍后再试"}`（带 `Retry-After`）；
@@ -907,21 +907,39 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
    { "code": "AI_UNCONFIGURED", "error": "云端 AI 服务正在维护中，请稍后再试或使用手动录入" }
    ```
 
+### GET /api/v1/ai/consent
+
+返回当前登录账号的授权状态。`200` 响应含 `aiConsentGranted`、`version` 和 `grantedAt`。已同意时分别为 `true`、告知版本（1–100 的整数）和 UTC 时间戳，未授权或已撤回时为 `false`、`0` 和 `null`。授权查询与写入成功响应均带 `Cache-Control: private, no-store`。
+
+`/api/v1/ai/*` 可携带 **可选** 请求头 `X-BodyTrace-Expected-User`。值为 `encodeURIComponent(userId)`（最多 255 个 Unicode 码点，编码后最多 3060 字符），仅用于发现旧页面与当前登录账号不一致。身份、数据归属和权限始终来自服务端会话。省略此头兼容旧客户端，显式发送但不匹配返回 `401`。不得将核对值当作凭证。
+
 ### POST /api/v1/ai/consent
 
-记录当前登录用户已阅读并同意云端 AI 匿名数据处理告知，跨设备同步生效。
+必须显式提交布尔值 `accepted`。`true` 表示同意，`false` 表示撤回。`version` 可省略，默认 `1`。若提交，必须是 1–100 的整数。无请求体、损坏的 JSON、缺少 `accepted`、字符串布尔值、`null`、无效版本均返回 `400`，不会变更授权。
 
-请求体：
+同意请求与对应的 `200` 回执
 
 ```json
 { "accepted": true, "version": 1 }
 ```
 
-成功返回 `200`：
+```json
+{ "ok": true, "accepted": true, "aiConsentGranted": true, "version": 1, "grantedAt": "2026-12-14T08:00:00.000Z" }
+```
+
+撤回请求与对应的 `200` 回执
 
 ```json
-{ "ok": true, "accepted": true, "version": 1, "grantedAt": "2026-12-14T08:00:00.000Z" }
+{ "accepted": false }
 ```
+
+```json
+{ "ok": true, "accepted": false, "aiConsentGranted": false, "version": 0, "grantedAt": null }
+```
+
+服务端在事务内重新检查账号与原会话。已退出、过期、注销冷静期或无效账号返回 `401`。撤回删除授权记录，重复撤回也会阻止更早读取旧状态的同意请求提交。发生冲突时，旧同意请求返回 `409`，客户端需重新查询并由用户再次确认。`version` 是告知版本，客户端无需传内部修订号。
+
+AI 处理前及后续关键步骤复核会话、授权和修订号。会话失效可返回 `401 AI_SESSION_EXPIRED`，缺少同意或处理中授权已变化返回 `403 AI_CONSENT_REQUIRED`。SSE 已开始后用 `error` 事件结束。撤回会阻止后续核验未通过的调用和输出，无法撤销此前已经发出的请求。
 
 ### POST /api/v1/ai/food-label
 
@@ -1087,16 +1105,16 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 ## 会员权益与订阅核验（entitlement / webhooks）
 
-采用「支付渠道」与「权益快照」解耦设计：所有业务鉴权直接点查 `bodytrace_user_entitlement` 单行快照，交易流水与通知幂等记录于 `bodytrace_subscription_event`。
+采用「支付渠道」与「权益快照」解耦设计：账号权益存于 `bodytrace_user_entitlement`，Apple 交易按原始订单分别维护，交易流水与通知幂等记录于 `bodytrace_subscription_event`。
 
 - `plan`：`free` / `pro_monthly` / `pro_yearly` / `pro_lifetime`
 - `status`：`none` / `trialing` / `active` / `grace_period` / `expired` / `revoked`
 - `source`：`app_store` / `wechat` / `alipay` / `promo_code` / `admin_grant` / `null`
-- `isPro` 判定：`status` 属于 `["trialing", "active", "grace_period"]` 且（`plan === "pro_lifetime"` 或 `currentPeriodEnd > now`）。
+- `isPro` 判定：`status` 属于 `["trialing", "active", "grace_period"]`，方案为终身或尚未过期的月度、年度方案。周期方案到期即使尚未收到通知也按 `expired` 返回，保留原方案标识。
 
 ### GET /api/v1/entitlement
 
-读取当前登录用户的会员权益快照、今日 AI 识图/文本实时配额、功能软门控参数及云端 AI 知情同意状态。
+读取当前登录账号的会员权益、今日 AI 配额、功能开关和云端 AI 授权状态。配额按当前配置计算；导出和装帧分别读取 `allowDataExport` 和 `allowProThemes`。`autoRenew` 表示已记录的自动续订状态，不能用来判断当前是否享有权益。下列三个权益接口均需有效登录，缺失会话返回 `401`。
 
 ```json
 {
@@ -1123,45 +1141,49 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 ### POST /api/v1/entitlement/redeem
 
-核销官方兑换码（`bodytrace_promo_code`）升级或顺延 BodyTrace Pro 会员权益。
+请求体必填 `code`，去除首尾空白后长度为 4–64，服务端统一转大写。iOS 不提供自研兑换码入口。
 
-请求体：
-
-```json
-{ "code": "BTPRO-2026-ABCD" }
-```
-
-- 单事务 `FOR UPDATE` 行锁校验兑换码存在、未过期且 `redeemedCount < maxRedemptions`，防止同一账号重复核销同一兑换码。
-- 若当前账号已有未到期的周期 Pro 权益，新增天数从现有 `currentPeriodEnd` 起顺延叠加；终身码直接升级为 `pro_lifetime`（`expiresAt: null`）。
-- 成功返回 `200`（结构同 `GET /api/v1/entitlement`）；兑换码无效、已过期、名额已满或已核销过返回 `400` / `409`。
+- 同一账号不能重复核销同一码。已有未到期周期权益时从现有到期时间顺延，终身码升级为 `pro_lifetime`（`expiresAt: null`）。
+- 成功返回 `200`，结构与 `GET /api/v1/entitlement` 相同。参数错误、过期或额度耗尽返回 `400`；账号或兑换码不存在返回 `404`；已核销或已享有终身权益返回 `409`。
 
 ### POST /api/v1/entitlement/apple-verify
 
-校验 iOS 客户端 StoreKit 2 购买或恢复购买提交的签名交易凭证（JWS），幂等写入订阅账本并激活/更新 Pro 权益。
+iOS 客户端购买或恢复时提交 StoreKit 2 原始签名凭证。请求体为 JSON，凭证以原始 JWS 字符串提交。此接口与通知接口请求体上限为 272 KiB，超过返回 `413`。
 
-请求体：
+| 字段 | 必填 | 校验 |
+| --- | --- | --- |
+| `signedTransactionInfo` | 是 | Apple 签名交易，去除首尾空白后 10–131072 字符 |
+| `signedRenewalInfo` | 否 | 签名续订信息，长度同上，仅适用于周期方案 |
+| `productId` | 否 | 1–128 字符，须与已签名交易一致，仅用于核对 |
 
-```json
-{
-  "signedTransactionInfo": "<Apple StoreKit 2 JWS>",
-  "signedRenewalInfo": "<可选，Apple StoreKit 2 续订状态 JWS>",
-  "productId": "com.aigcwe.bodytrace.pro.yearly"
-}
-```
+- 服务端校验 ES256 签名、`x5c` 证书链、证书用途、受信任根及签发时刻的证书有效期。交易内 `bundleId` 必须匹配 `APPLE_BUNDLE_ID`（默认 `com.aigcwe.bodytrace`），商店环境必须与 `APPLE_STORE_ENVIRONMENT`（默认 `Production`）及数据库账本一致。`Sandbox` 与 `Production` 不混用。
+- 服务端按 `APPLE_PRODUCT_*` 映射商品。默认月、年、终身依次为 `com.aigcwe.bodytrace.pro.monthly`、`com.aigcwe.bodytrace.pro.yearly`、`com.aigcwe.bodytrace.pro.lifetime`。周期交易类型为 `Auto-Renewable Subscription`，要求到期时间晚于购买时间。终身交易为 `Non-Consumable`，无到期时间。试用按已签名的 `FREE_TRIAL` 判断。
+- 已签名交易必须含 `appAccountToken`。购买时按 RFC 4122 UUID v5 的 URL 命名空间，使用 `bodytrace:user:` 与去除首尾空白的当前 `userId` 拼接作为名称生成。服务端核对当前账号及 `originalTransactionId` 归属。缺失或格式错误返回 `400 INVALID_TX_PAYLOAD`，跨账号返回 `409 SUBSCRIPTION_BOUND_TO_OTHER_ACCOUNT`。
+- 提交续订 JWS 时，额外校验签名、原始交易号、商店环境、商品、签署时间及其中可能携带的账号令牌。`autoRenewStatus` 仅接受 `0` 或 `1`。重复提交旧交易不能覆盖较新的续订状态。未提供续订凭证不能推断自动续订已开启。
+- 客户端验签事务内复核账号与原会话。已退出、会话过期或已申请注销时返回 `401 SESSION_EXPIRED`。入口未通过登录校验时也会返回 `401`，可能仅有 `error`。
+- 请求体、签名、商品、应用标识或商店环境不符返回 `400`。商店配置、账本或服务暂时不可用返回 `503`。遇到 `503 APPLE_RENEWAL_PENDING` 或 `503 APPLE_REPLACEMENT_PENDING` 表示旧账期或改购退款仍待核对，保留待完成的交易并稍后重试。业务错误可附带 `code`，参数错误或服务故障可能仅有 `error`。
 
-- 正式商品标识：`com.aigcwe.bodytrace.pro.monthly`（月度）、`com.aigcwe.bodytrace.pro.yearly`（年度）、`com.aigcwe.bodytrace.pro.lifetime`（终身买断），由服务端环境变量 `APPLE_PRODUCT_*` 映射。
-- 服务端使用 Apple Root CA G2/G3 校验整条 `x5c` 证书链（叶、中间、根证书有效期与签发关系）及 ES256 签名；当服务端已配置 `APPLE_BUNDLE_ID`（如 `com.aigcwe.bodytrace`）时，**强制要求交易凭证内的 `bundleId` 非空且严格相等**，缺失或不匹配均返回 `400 BUNDLE_ID_MISMATCH`。
-- 可选字段 `signedRenewalInfo`：传入时使用同一验签器校验其签名与 `originalTransactionId` 一致性（不一致返回 `400`），并优先依据 `autoRenewStatus === 1` 写入真实 `autoRenew` 状态，避免用户关闭自动续订后点击「恢复购买」将 `autoRenew` 误覆写回 `true`；未传入且为同订阅老交易重复验签时，保留数据库既有的 `autoRenew` 状态。交易载荷若包含 `appAccountToken`，会一并写入 `bodytrace_subscription_event.rawSummary` 审计留痕。
-- 按 `originalTransactionId`（`externalSubId` 唯一约束）绑定当前 `userId`：若同一 Apple 订阅已绑定至其他 BodyTrace 账号，返回 `409` 阻止跨账号刷取配额。
-- 按 `transactionId`（`externalEventId`）幂等记录 `bodytrace_subscription_event`，重复提交安全返回最新权益快照 `200`。
+同一交易可重放。`200` 响应带 `Cache-Control: private, no-store`。响应体除 `GET /api/v1/entitlement` 的快照字段外，还必须包含顶层 `appleTransaction`。它描述本次请求内经服务端验签的交易，可能与当前提供权益的交易不同。权益查询与兑换接口不提供这一回执。
+
+| `appleTransaction` 必填字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `transactionId` | 字符串 | 本次交易编号 |
+| `originalTransactionId` | 字符串 | 原始交易编号 |
+| `environment` | 字符串 | `Production` 或 `Sandbox` |
+| `productId` | 字符串 | 签名交易中的商品编号 |
+| `revoked` | 布尔值 | 本次提交的交易是否已撤销 |
+| `recorded` | 布尔值 | 仅在事务内确认此交易已绑定当前账号且撤销状态一致时为 `true` |
+
+客户端须将回执中的交易编号、原始交易编号、环境、商品和撤销状态与待处理的 StoreKit 交易逐项核对。只有全部一致并且 `recorded: true` 时，才可对该笔交易调用 `finish()`。历史、已被覆盖或状态不匹配的交易可能返回 `recorded: false`。此时或回执缺失时保留待处理交易，不能仅凭 HTTP `200`、当前会员权益或另一次权益查询结束交易。是否开通 Pro 仍以权益快照为准。
 
 ### POST /api/v1/webhooks/apple
 
-免登录公开 Webhook 端点，供 Apple App Store Server Notifications V2 异步回调使用。请求体为 `{ "signedPayload": "<Apple JWS>" }`：
+App Store Server Notifications V2 接收端点，不依赖用户登录会话，可独立处理退款和撤销。请求体唯一必填字段为 `signedPayload`，即 Apple 签名通知 JWS，去除首尾空白后 10–131072 字符。外层通知及所附交易、续订凭证分别验签。
 
-- 验签规则与 `apple-verify` 一致：校验全链路证书有效期与 ES256 签名；配置 `APPLE_BUNDLE_ID` 时，非 `TEST` 通知强制要求 `data.bundleId` 非空且严格相等（`TEST` 通知若携带 `data.bundleId` 亦须匹配），否则返回 `400 BUNDLE_ID_MISMATCH`；
-- 验签后按 `notificationUUID` 幂等落入 `bodytrace_subscription_event`，仅凭唯一约束 `externalSubId === originalTransactionId` 定位用户（不限定 `source === "app_store"`），确保订阅用户后续核销兑换码叠加权益后仍能正确接收续期与退款通知；
-- 自动同步续期（`DID_RENEW` / `SUBSCRIBED`）、扣款失败账单宽限期（`DID_FAIL_TO_RENEW` → `grace_period`）、到期（`EXPIRED` → `expired`）、关闭/开启自动续订（`DID_CHANGE_RENEWAL_STATUS`）以及退款/撤销回收（`REFUND` / `REVOKE` → `revoked`）；有效 `pro_lifetime` 用户收到旧周期订阅 `EXPIRED` 通知不会被降级，收到终身商品 `REFUND` / `REVOKE` 时照常吊销。
+- 按 `notificationUUID` 幂等处理。非 `TEST` 通知必须含匹配的 `data.bundleId` 和 `data.environment`。`TEST` 可省略，若提供仍需匹配。支持更新权益的通知或附带续订信息时必须提供已签名交易。先收到通知时可记录未归属的原始订单，不能仅凭通知指定任意用户。
+- 处理 `SUBSCRIBED`、`DID_RENEW`、`ONE_TIME_CHARGE`、`OFFER_REDEEMED` 等事件。`DID_FAIL_TO_RENEW` 需同时满足 `GRACE_PERIOD` 子类型和有效宽限期凭证才进入宽限期。`EXPIRED`、`GRACE_PERIOD_EXPIRED` 处理到期。`DID_CHANGE_RENEWAL_STATUS` 须与已签名续订状态一致。`REFUND`、`REVOKE` 须含有效撤销时间。保留有效的终身订单，不因旧周期到期而降级。
+- 成功返回 `200`，含 `ok: true` 和 `handledType`（通知类型），重复通知额外含 `duplicate: true`。通过验签但未支持的类型只留事件记录，不据此发放权益。响应不包含用户快照。
+- 校验、归属、大小和配置错误同上。通知已关联的账号不存在或已删除时返回 `404`，未预期的通知处理异常返回 `500`。
 
 ## 数据管理与账号注销（records / account）
 
@@ -1169,7 +1191,7 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 一键清空当前用户的**全部饮食记录、餐次照片、身体指标、补剂服用记录、力量训练打卡记录与能量汇总**：同一事务内硬删除，包含此前软删除行。个人食物库、个人补剂库配置、训练动作清单、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时返回数量 0。清空与照片写入先锁同一用户行，在事务内取得对象 key 并删除记录，COS 对象在事务提交后批量清理；对象清理失败只记录日志，不影响清空结果。
 
-同时撤销能量云同步授权，`cleared.energyDays` 为删除的汇总天数。返回的 `cleared.measurements` / `cleared.mealPhotos` / `cleared.supplementIntakes` / `cleared.workoutLogs` 包括各自已软删除的行，所以可能大于清空前界面可见的记录数。硬删除会清除测量、照片、补剂、训练记录和餐次复用的 `requestId` 占用与删除标记；清空后重放旧新增请求可能重新创建记录，客户端应停止上传、丢弃待重试的旧新增操作并刷新状态。用户行锁只保证事务串行，不会使尚在转码/上传或其他设备保留的旧请求失效；这些请求在清空后提交仍可能创建照片。跨设备阻止恢复需要另外的服务端失效机制。
+同时撤销能量云同步授权和本人的推送、小组件令牌，保留饭搭子绑定。`cleared.energyDays` 为删除的汇总天数。返回的 `cleared.measurements` / `cleared.mealPhotos` / `cleared.supplementIntakes` / `cleared.workoutLogs` 包括各自已软删除的行，所以可能大于清空前界面可见的记录数。硬删除会清除测量、照片、补剂、训练记录和餐次复用的 `requestId` 占用与删除标记；清空后重放旧新增请求可能重新创建记录，客户端应停止上传、丢弃待重试的旧新增操作并刷新状态。用户行锁只保证事务串行，不会使尚在转码/上传或其他设备保留的旧请求失效；这些请求在清空后提交仍可能创建照片。跨设备阻止恢复需要另外的服务端失效机制。
 
 ```json
 { "ok": true, "cleared": { "mealEntries": 42, "measurements": 17, "mealPhotos": 8, "supplementIntakes": 35, "workoutLogs": 24, "energyDays": 30 } }
@@ -1191,6 +1213,7 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 服务端与认证联动规则：
 
 - **立即登出与令牌吊销**：在 `bodytrace_user` 行锁事务内写入 `deletionRequestedAt = deletionRequestedAt ?? now`、清空 `deletionRestoredAt = null`，并硬删除该用户的全部 `bodytrace_session` 行，使所有设备上的 Bearer token 与 Cookie 立即返回 `401`；期间**不删除**饮食记录、餐次照片及 COS 对象、个人食物库、身体指标、补剂或力量训练历史记录。
+- **饭搭子和推送**：申请注销时在同一事务内解除配对，撤销本人及已绑定搭子的推送和小组件令牌。恢复登录不会恢复原配对，也不会自动恢复已撤销的设备令牌。
 - **Apple 授权吊销**：注销事务提交后立即使用已加密保存的刷新令牌向 Apple 申请吊销，超时 5 秒，不阻塞注销响应。成功仅清除该令牌，保留 `sub` 绑定。期满封存时对残留令牌在事务外再尝试一次。注销响应表示申请已受理，不能据此推断 Apple 侧吊销结果。
 - **7 天内重新登录自动恢复**。手机号、邮箱和 Apple 登录均以服务端收到登录请求的时间为准。仅当 `0 < startedAt - deletionRequestedAt < 7 天` 且账号尚未封存时允许恢复。注销前或同一毫秒发起的登录返回 401，须重新登录。会话写入、账号恢复及已有 Apple 绑定的令牌更新在同一事务内提交，写入失败时保留注销申请。恢复成功后清空 `deletionRequestedAt` 并写入 `deletionRestoredAt`。
 - **满 7 天惰性封存与号码/邮箱释放**：若 `now - deletionRequestedAt >= 7 天` 且 `deletedAt == null`，`requireSession` / `getSession` 直接拒绝访问（`401`），并在 Apple 登录、手机号发送/校验验证码、邮箱登录/注册/密码找回前先原子执行封存事务（`deletedAt = now`、将 `phoneNumber` 改写为脱敏封存标识并置 `phoneNumberVerified = false`、将 `email` 改写为 `deleted+<userId>@deleted.bodytrace.invalid`、清除 `session` 与 `account` 认证凭据、调用 `unbindUserSocialRelations` 解除关联绑定）。此后以同一 Apple 账号、手机号或邮箱再次登录时，将注册为全新的独立 `userId`，与已封存账号数据完全隔离。
@@ -1229,9 +1252,13 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 1 对 1 专属饭搭子共享饮食与 iOS 桌面小组件（同桌双盘、拍立得）接口。仅共享当日（`Asia/Shanghai`）饮食摘要与受隐私开关控制的餐照缩略图/热量数值；**绝不共享体重、体脂率、血压、手机号或邮箱**。
 
+除小组件专用入口外，以下接口均需登录。`PATCH /buddy/preferences`、`DELETE /buddy`、`POST /buddy/nudge`、`POST /buddy/nudges/read`、`PUT /devices/push-token` 均允许在 JSON 请求体内携带 **可选** 的 `expectedLinkId`（UUID）。新客户端应使用用户确认时看板中的 `linkId`。服务端只操作这个绑定；若已解除、换绑或已失效，返回 `409` 和 `code: "BUDDY_LINK_CHANGED"`。刷新看板后由用户重新操作，不能去掉编号自动重试。旧客户端省略编号时按当前关系处理。
+
+允许省略请求体的接口兼容完全无请求体或 `{}`。空白、损坏的 JSON、显式 `null` 和额外字段均返回 `400`。
+
 ### GET /api/v1/buddy/today
 
-`mealsCount` 是实际摘要数量，等于 `meals.length`，每天最多六组。`mealSlots` 描述早、午、晚、加四种类型的覆盖情况。多次加餐可以有多个摘要，只占一个类型。双方必须仍处于同一有效绑定中，解除或更换绑定后不返回原搭子的内容。
+成功返回 `200`，带 `Cache-Control: private, no-store`。生成看板过程中若已解绑，返回未绑定状态；换绑返回 `409 BUDDY_LINK_CHANGED`。若期间关闭了共享，按更严格的权限返回。`mealsCount` 是实际摘要数量，等于 `meals.length`，每天最多六组。`mealSlots` 描述早、午、晚、加四种类型的覆盖情况。多次加餐可以有多个摘要，只占一个类型。双方必须仍处于同一有效绑定中，解除或更换绑定后不返回原搭子的内容。
 
 查询当前用户的绑定状态、当日双人饮食摘要、共同连续打卡天数、最新收发提醒、未读提醒数、15 分钟冷却剩余秒数与本人隐私偏好（`sharePhotos` / `shareCalories`）。未绑定时返回 `isBound: false` 及当前有效的 6 位邀请码（如有）。
 
@@ -1251,40 +1278,55 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 ### POST /api/v1/buddy/invite
 
-生成 6 位数字邀请码（24 小时有效，自动作废本人旧未用码）及深链 `bodytrace://buddy/join?code=XXXXXX`；若当前已绑定饭搭子则返回 `409`。
+生成 6 位数字邀请码（24 小时有效，自动作废本人旧未用码）及深链 `bodytrace://buddy/join?code=XXXXXX`；成功返回 `201`，`invite` 含 `code`、`expiresAt`、`deepLink`。已绑定返回 `409`，生成繁忙返回 `500`。
 
 ### POST /api/v1/buddy/bind
 
-请求体：`{ "code": "482916" }`。按排序后的 `userId` 行锁在单事务内原子完成 1 对 1 绑定（防并发互绑死锁），并向邀请方异步发送 APNs 绑定通知。连续输错 5 次触发 15 分钟 `429` 防爆破频控（带 `Retry-After`）。
+请求体：`{ "code": "482916" }`。按排序后的 `userId` 行锁在单事务内原子完成 1 对 1 绑定（防并发互绑死锁），并向邀请方异步发送 APNs 绑定通知。成功返回 `201` 和今日看板。格式有误或输入自己的邀请码返回 `400`，无效或已过期返回 `404`，已有绑定或读取看板前关系再次发生变化返回 `409`。连续输错 5 次触发 15 分钟 `429` 防爆破频控（带 `Retry-After`）。
 
 ### PATCH /api/v1/buddy/preferences
 
-请求体：`{ "sharePhotos"?: boolean, "shareCalories"?: boolean }`（至少提交一项）。更新本人共享偏好，并异步静默推送刷新对方桌面小组件。
+`sharePhotos`、`shareCalories` 至少提交一个布尔值，另可传 `expectedLinkId`。成功返回 `200`，`preferences` 含更新后的两个开关，并尝试通知对方刷新桌面小组件。未指定绑定且尚未配对返回 `404`。
 
 ### DELETE /api/v1/buddy
 
-立即解除当前 1 对 1 绑定，删除双方活跃成员记录并异步静默推送清空对方桌面小组件。账号申请注销（`DELETE /api/v1/account`）与 7 天期满封存亦自动触发解绑与设备令牌吊销。
+请求体可省略，仅接受可选 `expectedLinkId`。成功返回 `200 { "ok": true }`。解绑时撤销双方的推送与小组件令牌，尝试通知原设备刷新。未指定绑定且尚未配对返回 `404`。
 
 ### POST /api/v1/buddy/nudge
 
-请求体：`{ "presetKey": "remind_meal" | "share_photo" | "remind_supplement" | "cheer", "requestId"?: "<uuid>" }`。服务端强制 15 分钟冷却与每日 6 次上限（超限返回 `429`），支持 `requestId` 幂等，并向对方发送 APNs 弹窗通知与静默小组件刷新；服务器未配置 `.p8` APNs 密钥时优雅返回 `pushStatus: "skipped_unconfigured"`。
+请求体可省略。除 `expectedLinkId` 外可传 `presetKey`（默认 `remind_meal`，另支持 `share_photo`、`remind_supplement`、`cheer`）与 `requestId`（UUID）。弱网重试复用原请求编号和同一预设。
 
-`remind_meal` 的推送标题为「昵称 喊你吃饭」，正文为「我开饭啦，你吃了吗？」。
+- 新建返回 `201`，幂等重放返回 `200`，不重复发送或计次。回执含 `nudge`、`linkId`、`cooldownSeconds`、`remainingToday` 和 `pushStatus`。推送状态为 `sent`、`skipped_unconfigured`、`no_devices` 或 `failed`。重放未再次推送，`pushStatus` 为 `no_devices`，不能据此判断首次送达情况。
+- 未指定绑定且未配对返回 `404`。绑定失效或请求编号已用于其他关系、预设时返回 `409`。默认冷却 15 分钟、每日最多 6 次，超限返回 `429`，冷却期附 `Retry-After` 秒数。
+- 推送仅使用受控预设。`remind_meal` 标题为「饭搭子 喊你吃饭」，正文为「我开饭啦，你吃了吗？」。
 
 ### POST /api/v1/buddy/nudges/read
 
-将当前用户收到的全部未读提醒标记为已读。
+请求体可省略，仅接受可选 `expectedLinkId`。只标记当前绑定中对方发给本人的未读提醒。`200` 返回 `ok: true` 和 `marked`（实际更新条数），未指定绑定且未配对时为零。
 
 ### PUT / DELETE /api/v1/devices/push-token
 
-- `PUT` 请求体：`{ "deviceId": "...", "platform": "ios" | "android", "apnsToken"?: "<hex>" | null, "apnsEnvironment": "sandbox" | "production" }`。注册/更新 APNs 令牌（同设备换号自动清理旧号残留 Token 防串号），并签发/轮换仅限搭子小组件使用的受限 `widgetToken`（客户端存入 iOS Shared Keychain，服务端只存 SHA-256 哈希）。
-- `DELETE` 请求体（可选）：`{ "deviceId"?: "..." }`。登出或切服时注销设备 APNs 令牌并立即吊销 `widgetToken`。
+登记和撤销都在写入时复核账号与原登录会话。账号已进入注销冷静期、已删除或会话已失效返回 `401`。`sessionId` 取自认证会话，客户端不得在请求体中指定。旧版未关联有效会话的登记不能用于推送或小组件访问。
+
+**PUT** 注册或更新设备，字段如下。
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `deviceId` | 是 | 去除首尾空白后 8–128 字符 |
+| `platform` | 否 | `ios`（默认）或 `android` |
+| `apnsToken` | 否 | 32–255 位十六进制字符串或 `null`。同一会话、设备和平台下省略时保留原令牌与环境，显式 `null` 清除 APNs 令牌 |
+| `apnsEnvironment` | 否 | `sandbox` 或 `production`（默认），保留原令牌时沿用原值 |
+| `expectedLinkId` | 否 | 当前已确认的绑定 UUID |
+
+成功返回 `200` 和 `Cache-Control: private, no-store`，`device` 含 `deviceId`、`platform`、`apnsEnvironment`、`hasApnsToken`、`widgetToken` 和 `apnsConfigured`。每次登记轮换受限 `widgetToken`，服务端只存令牌摘要。客户端应将新令牌保存至共享 Keychain。设备或 APNs 通道已有更新的有效会话登记、旧请求尝试恢复已撤销登记时返回 `409`，此类冲突不一定带 `code`。
+
+**DELETE** 请求体可省略，唯一可选字段为 `deviceId`（长度同上），不接受 `expectedLinkId`。登出或切服前注销推送并撤销受限令牌。仅处理当前账号原会话及历史未关联会话的设备，省略 `deviceId` 覆盖该范围内全部设备。`200` 返回 `ok: true` 和 `removed`（撤销条数）。迟到的撤销不能删除其他有效会话的新登记。
 
 ### GET /api/v1/buddy/widget-snapshot & POST /api/v1/buddy/widget-nudge
 
-供 iOS 后台静默推送处理器与 WidgetKit `AppIntent` 使用的受限端点，通过请求头 `X-Widget-Token` 鉴权（`GET` 亦兼容登录会话），不可访问任何个人饮食写入、身体指标或账号接口。
+供 iOS 静默推送和 WidgetKit `AppIntent` 使用。`X-Widget-Token` 仅允许访问这两个入口，须与有效原登记会话、账号和设备一致。显式携带失效令牌返回 `401`，不回退到登录会话。仅 `GET` 允许在未携带受限令牌时使用常规登录会话。两个接口的成功响应都禁止缓存。
 
-`snapshot.version = 2`。未绑定时 `linkId` 与 `buddy` 都为 `null`，餐食和照片地址为空。绑定后，`me` 与 `buddy` 均含 `displayName`、`photosShared` 和当日各餐的 `meals[]`（`mealType`、`foodSummary`、`timeHHmm`、`thumbKey`）。主餐按所选餐次归组，`snack` 按上海时间 05:00、21:00 分为凌晨、日间与夜间三个独立摘要。如果加餐照片未传 `mealTime`，按两分钟内最近的加餐判断是否跨界上传，距离相同时优先本时段。手动补记到其他时间的食物不参与推断。纯照片的菜名为空。关闭照片共享时不下发缩略图标识或地址。和 `/buddy/today` 一样，标识为对象键的 SHA-256 摘要。`thumbnailUrls` 按标识提供临时下载地址，客户端应在写入共享快照前移除。小组件按 `cooldownUntilUtc`、`lastNudgePreset` 和 `remainingToday` 显示邀请状态，不展示热量、连签或打卡进度。
+`GET` 成功返回 `200` 和 `snapshot`，生成快照时若换绑返回 `409 BUDDY_LINK_CHANGED`。使用受限令牌时，返回前再次核对令牌与设备。`snapshot.version = 2`。未绑定时 `linkId` 与 `buddy` 都为 `null`，餐食和照片地址为空。绑定后，`me` 与 `buddy` 均含 `displayName`、`photosShared` 和当日各餐的 `meals[]`（`mealType`、`foodSummary`、`timeHHmm`、`thumbKey`）。主餐按所选餐次归组，`snack` 按上海时间 05:00、21:00 分为凌晨、日间与夜间三个独立摘要。如果加餐照片未传 `mealTime`，按两分钟内最近的加餐判断是否跨界上传，距离相同时优先本时段。手动补记到其他时间的食物不参与推断。纯照片的菜名为空。关闭照片共享时不下发缩略图标识或地址。和 `/buddy/today` 一样，标识为对象键的 SHA-256 摘要。`thumbnailUrls` 按标识提供临时下载地址，客户端应在写入共享快照前移除。小组件按 `cooldownUntilUtc`、`lastNudgePreset` 和 `remainingToday` 显示邀请状态，不展示热量、连签或打卡进度。
 
 空餐盘邀请仅支持 `remind_meal`。请求示例
 
@@ -1298,11 +1340,11 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 }
 ```
 
-使用桌面展示该入口时的 `linkId`、`bizDate` 与 `period`。按上海时间，00:00 起为 `early`，05:00 起为 `breakfast`，11:00 起为 `lunch`，15:00 起为 `tea`，17:00 起为 `dinner`，21:00 起为 `late`。两人均未分享、本人未分享、对方已分享、换绑、解绑或跨时段时返回 `409`，不发推送，不占额度。缺少参数返回 `400`。成功创建返回 `201`，原请求重放返回 `200`，不会重复推送。`409` 和 `429` 在可用时附带最新快照。App 主动捎话仍使用 `/api/v1/buddy/nudge`。
+使用桌面展示该入口时的 `linkId`、`bizDate` 与 `period`。按上海时间，00:00 起为 `early`，05:00 起为 `breakfast`，11:00 起为 `lunch`，15:00 起为 `tea`，17:00 起为 `dinner`，21:00 起为 `late`。令牌有效时，两人均未分享、本人未分享、对方已分享、绑定不符或跨时段时返回 `409`，不发推送，不占额度。缺少参数返回 `400`。成功创建返回 `201`，原请求重放返回 `200`，不会重复推送。成功回执含 `nudge`、`cooldownSeconds`、`remainingToday`、`pushStatus`。成功和 `409`、`429` 均仅在可用时附带最新 `snapshot`，读取失败或凭证已变时省略。App 主动捎话仍使用 `/api/v1/buddy/nudge`。
 
 快照版本仍为 2。每个餐次新增 `thumbKeys`（与看板 `photos` 顺序相同，最多 3 个）、`photoCount`、`coverLowQuality`。旧字段 `thumbKey` 取首项或 `null`。`thumbnailUrls` 包含每个下发标识的临时地址。关闭共享时，搭子收到的 `thumbKeys` 为空，地址表不含该用户的照片。
 
-升级时按顺序应用迁移至 `0024_buddy_photo_cover` 后再启用后端。小组件必须采用新版邀请请求体。
+升级前按部署说明完成全部数据库迁移，包含设备与会话关联。小组件必须采用新版邀请请求体。
 
 ## 后台管理接口（admin）
 

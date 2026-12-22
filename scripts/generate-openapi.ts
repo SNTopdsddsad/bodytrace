@@ -18,6 +18,14 @@ import {
   OpenApiGeneratorV31,
 } from "@asteasolutions/zod-to-openapi";
 import { z } from "zod";
+import { appleStoreEnvironments, entitlementPlans, entitlementSources, entitlementStatuses } from "@/db/schema";
+import { AI_EXPECTED_USER } from "@/lib/ai-request-account";
+import {
+  aiConsentInputSchema,
+  appleVerifyInputSchema,
+  appleWebhookBodySchema,
+  redeemPromoCodeSchema,
+} from "@/services/entitlement";
 import { appleNativeInput } from "@/lib/apple-signin";
 import { energyConsentSchema, energySchemas } from "@/lib/energy";
 import { todayStr } from "@/lib/date";
@@ -48,6 +56,7 @@ import {
 import {
   BUDDY_NUDGE_PRESET_KEYS,
   buddyBindSchema,
+  buddyLinkMutationSchema,
   buddyNudgeSchema,
   buddyWidgetNudgeSchema,
   buddyPreferencesSchema,
@@ -1778,7 +1787,7 @@ registry.registerPath({
   tags: ["数据管理"],
   summary: "一键清空本人全部业务记录",
   description:
-    "同一事务内硬删除全部饮食记录、餐次照片、身体指标、补剂服用记录、力量训练打卡记录与能量汇总（含此前软删除行），并关闭能量云同步。个人食物库、个人补剂库配置、训练动作清单、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时数量为 0。cleared 含已软删除的行，可能大于界面可见数量。硬删除会清除幂等编号占用：清空后重放旧新增请求可能重新创建记录，客户端应停止上传并刷新状态。",
+    "同一事务内硬删除全部饮食记录、餐次照片、身体指标、补剂服用记录、力量训练打卡记录与能量汇总（含此前软删除行），并关闭能量云同步。保留搭子关系，撤销本人的推送和小组件令牌。个人食物库、个人补剂库配置、训练动作清单、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时数量为 0。cleared 含已软删除的行，可能大于界面可见数量。硬删除会清除幂等编号占用：清空后重放旧新增请求可能重新创建记录，客户端应停止上传并刷新状态。",
   responses: {
     "200": {
       description: "清空结果",
@@ -1809,7 +1818,7 @@ registry.registerPath({
   tags: ["数据管理"],
   summary: "申请注销当前账号（7 天冷静期）",
   description:
-    "支持网页 Cookie（需可信 Origin）与移动 App Authorization: Bearer <token>（无需 Origin）。在用户行锁事务内记录 deletionRequestedAt、清除 deletionRestoredAt，并立即删除该用户全部 session 会话，所有旧令牌立刻失效返回 401；不删除饮食记录、餐次照片/COS 对象、食物库、身体指标、补剂或力量训练历史数据。提交后立即向 Apple 申请吊销已保存的刷新令牌，成功后仅清空令牌并保留绑定，期满封存时对残留令牌再尝试一次。仅注销申请后 7 天内重新发起的 Apple、手机号或邮箱登录可恢复账号。恢复与新会话在同一事务内提交，成功后记录 deletionRestoredAt。满 7 天未登录将正式封存旧账号、释放原手机号与邮箱，后续再用同一 Apple 账号或号码登录将创建全新独立账号。",
+    "支持网页 Cookie（需可信 Origin）与移动 App Authorization: Bearer <token>（无需 Origin）。在用户行锁事务内记录 deletionRequestedAt、清除 deletionRestoredAt，解除饭搭子关系、撤销关联设备的推送和小组件令牌，并立即删除该用户全部 session 会话，所有旧令牌立刻失效返回 401；不删除饮食记录、餐次照片/COS 对象、食物库、身体指标、补剂或力量训练历史数据。提交后立即向 Apple 申请吊销已保存的刷新令牌，成功后仅清空令牌并保留 Apple 身份绑定，期满封存时对残留令牌再尝试一次。仅注销申请后 7 天内重新发起的 Apple、手机号或邮箱登录可恢复账号。恢复与新会话在同一事务内提交，成功后记录 deletionRestoredAt。满 7 天未登录将正式封存旧账号、释放原手机号与邮箱，后续再用同一 Apple 账号或号码登录将创建全新独立账号。",
   responses: {
     "200": {
       description: "已受理注销申请并进入 7 天冷静期",
@@ -1852,6 +1861,174 @@ registry.registerPath({
         },
       },
     },
+  },
+});
+
+/* ───────────────────────────── AI 授权、会员权益与订阅 ───────────────────────────── */
+
+function jsonReply(description: string, schema: z.ZodType) {
+  return { description, content: { "application/json": { schema } } };
+}
+function jsonBody(schema: z.ZodType, required = true) {
+  return { required, content: { "application/json": { schema } } };
+}
+
+const privateHeaders = {
+  "Cache-Control": { schema: { type: "string" as const, enum: ["private, no-store"] } },
+};
+function privateReply(description: string, schema: z.ZodType) {
+  return { ...jsonReply(description, schema), headers: privateHeaders };
+}
+
+const serviceError = registry.register(
+  "ServiceError",
+  z.object({ error: z.string(), code: z.string().optional().describe("业务错误码。参数或服务异常可能仅返回 error") }),
+);
+const aiAccountHeaders = z.object({
+  [AI_EXPECTED_USER]: z.string().max(255 * 12).optional().describe(
+    "可选的账号核对值 encodeURIComponent(userId)。仅用于检测账号切换，身份和权限仍由当前会话决定。",
+  ),
+});
+const grantedConsent = z.object({
+  aiConsentGranted: z.literal(true),
+  version: z.number().int().min(1).max(100),
+  grantedAt: dateTime,
+});
+const noConsent = z.object({
+  aiConsentGranted: z.literal(false),
+  version: z.literal(0),
+  grantedAt: z.null(),
+});
+const aiUnauthorized = jsonReply("未登录、会话失效、账号处于注销冷静期或账号核对失败", ApiError);
+registry.registerPath({
+  method: "get",
+  path: "/api/v1/ai/consent",
+  operationId: "getAiConsent",
+  tags: ["AI 知情同意"],
+  summary: "查询当前账号的云端 AI 授权状态",
+  request: { headers: aiAccountHeaders },
+  responses: {
+    "200": privateReply("当前授权状态，禁止缓存", z.union([grantedConsent, noConsent])),
+    "401": aiUnauthorized,
+  },
+});
+registry.registerPath({
+  method: "post",
+  path: "/api/v1/ai/consent",
+  operationId: "updateAiConsent",
+  tags: ["AI 知情同意"],
+  summary: "明确同意或撤回云端 AI 授权",
+  description: "accepted 必须是 JSON 布尔值。撤回删除授权记录，重复撤回也会使正在提交的旧同意失效。写入时重新校验会话。",
+  request: { headers: aiAccountHeaders, body: jsonBody(aiConsentInputSchema) },
+  responses: {
+    "200": privateReply("与操作一致的授权回执，禁止缓存", z.union([
+      grantedConsent.extend({ ok: z.literal(true), accepted: z.literal(true) }),
+      noConsent.extend({ ok: z.literal(true), accepted: z.literal(false) }),
+    ])),
+    "400": jsonReply("缺少显式布尔值、版本越界或请求体非法", ApiError),
+    "401": aiUnauthorized,
+    "409": privateReply("同意请求期间授权状态已变化，重新读取后由用户确认，勿自动重试", ApiError),
+  },
+});
+
+const aiDailyQuota = registry.register("AiDailyQuota", z.object({
+  dailyLimit: z.number().int().nonnegative(),
+  usedToday: z.number().int().nonnegative(),
+  remaining: z.number().int().nonnegative(),
+}));
+const entitlementSnapshot = registry.register("EntitlementSnapshot", z.object({
+  entitlement: z.object({
+    isPro: z.boolean(),
+    plan: z.enum(entitlementPlans),
+    status: z.enum(entitlementStatuses),
+    expiresAt: dateTime.nullable(),
+    autoRenew: z.boolean(),
+    source: z.enum(entitlementSources).nullable(),
+  }),
+  quotas: z.object({ vision: aiDailyQuota, text: aiDailyQuota }),
+  limits: z.object({
+    maxFreeTrendDays: z.literal(30),
+    allowDataExport: z.boolean(),
+    allowProThemes: z.boolean(),
+  }),
+  aiConsentGranted: z.boolean(),
+}));
+const entitlementReply = jsonReply("返回当前有效权益、今日配额、功能开关与 AI 授权状态", entitlementSnapshot);
+const noSession = jsonReply("未登录或会话无效", ApiError);
+registry.registerPath({
+  method: "get",
+  path: "/api/v1/entitlement",
+  operationId: "getEntitlement",
+  tags: ["会员权益与订阅"],
+  summary: "查询当前账号权益快照",
+  description: "周期订阅超过有效期时实时降级。以 isPro 和各功能开关判断权限，不能仅按 plan 开通。",
+  responses: { "200": entitlementReply, "401": noSession },
+});
+registry.registerPath({
+  method: "post",
+  path: "/api/v1/entitlement/redeem",
+  operationId: "redeemPromoCode",
+  tags: ["会员权益与订阅"],
+  summary: "核销兑换码（iOS 不提供自研兑换入口）",
+  request: { body: jsonBody(redeemPromoCodeSchema) },
+  responses: {
+    "200": entitlementReply,
+    "400": jsonReply("参数错误、兑换码已过期或额度耗尽", serviceError),
+    "401": noSession,
+    "404": jsonReply("账号或兑换码不存在", serviceError),
+    "409": jsonReply("同一账号已兑换该码或已有终身权益", serviceError),
+  },
+});
+
+// 仅客户端验签返回请求交易的独立回执。不能用已有会员快照确认另一笔待处理交易。
+const appleVerification = entitlementSnapshot.extend({
+  appleTransaction: z.object({
+    transactionId: z.string(),
+    originalTransactionId: z.string(),
+    environment: z.enum(appleStoreEnvironments),
+    productId: z.string(),
+    revoked: z.boolean().describe("本次提交的已验签交易是否已被撤销"),
+    recorded: z.boolean().describe("仅在事务中确认此交易已绑定当前账号且撤销状态一致时为 true"),
+  }),
+});
+const appleErrors = {
+  "400": jsonReply("请求体、签名链、交易字段、应用标识、商品或商店环境校验失败", serviceError),
+  "409": jsonReply("交易与账号归属不匹配，禁止转移权益", serviceError),
+  "413": jsonReply("请求体超过 272 KiB", ApiError),
+  "503": jsonReply("商店配置、账本或服务不可用，或续期与改购待核对（APPLE_RENEWAL_PENDING、APPLE_REPLACEMENT_PENDING）", serviceError),
+};
+registry.registerPath({
+  method: "post",
+  path: "/api/v1/entitlement/apple-verify",
+  operationId: "verifyApplePurchase",
+  tags: ["会员权益与订阅"],
+  summary: "核验 StoreKit 2 购买或恢复交易",
+  description: "提交 Apple 签名的交易 JWS。交易内 appAccountToken 必须属于当前用户。可附签名续订信息及用于核对的商品编号。事务内复核账号与会话。仅当 appleTransaction 与本次待处理交易一致且 recorded=true 时才可调用 finish()，不能只依据 200 或当前权益。",
+  request: { body: jsonBody(appleVerifyInputSchema) },
+  responses: {
+    "200": privateReply("权益快照和本次交易的核对回执。历史、已被覆盖或状态不匹配的交易可能返回 recorded=false。", appleVerification),
+    "401": jsonReply("未登录或身份无效。事务内发现退出、会话过期或已申请注销时返回 SESSION_EXPIRED。", serviceError),
+    ...appleErrors,
+  },
+});
+registry.registerPath({
+  method: "post",
+  path: "/api/v1/webhooks/apple",
+  operationId: "handleAppleNotification",
+  tags: ["会员权益与订阅"],
+  summary: "接收 App Store Server Notifications V2",
+  description: "无需用户登录，可独立处理退款。校验 Apple 签名的通知及所附交易和续订信息，按 notificationUUID 幂等处理。成功回执不表示一定授予权益。",
+  security: [],
+  request: { body: jsonBody(appleWebhookBodySchema) },
+  responses: {
+    "200": jsonReply("通知已处理，重复通知额外返回 duplicate=true", z.object({
+      ok: z.literal(true),
+      handledType: z.string(),
+      duplicate: z.literal(true).optional(),
+    })),
+    "404": jsonReply("交易所属账号不存在或已删除", serviceError),
+    "500": jsonReply("通知处理异常", ApiError),
+    ...appleErrors,
   },
 });
 
@@ -2006,6 +2183,16 @@ const BuddyWidgetSnapshot = registry.register(
   }),
 );
 
+const expectedLinkNote =
+  "新客户端可传当前看板的 expectedLinkId（UUID），仅操作已确认的绑定。关系失效时返回 409 BUDDY_LINK_CHANGED，须先刷新看板。";
+const optionalBuddyNote =
+  "兼容旧版无请求体或空对象。空白、损坏的 JSON、null 或多余字段均返回 400。";
+const invalidBuddyRequest = jsonReply("JSON 或参数校验失败", ApiError);
+const staleBuddyLink = jsonReply("绑定失效（BUDDY_LINK_CHANGED）", serviceError);
+const retryAfterHeader = {
+  "Retry-After": { description: "冷却剩余秒数，日上限错误可省略", schema: { type: "integer" as const } },
+};
+
 registry.registerPath({
   method: "get",
   path: "/api/v1/buddy/today",
@@ -2015,8 +2202,9 @@ registry.registerPath({
   description:
     "仅返回当日饮食摘要、4 餐打卡点阵、受双方隐私开关控制的餐照缩略图/热量数值、连签天数与最新提醒；绝不暴露体重/体脂/血压或联系方式。",
   responses: {
-    "200": { description: "今日双人饮食看板", content: { "application/json": { schema: BuddyTodayResponse } } },
-    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "200": privateReply("今日双人饮食看板", BuddyTodayResponse),
+    "401": noSession,
+    "409": staleBuddyLink,
   },
 });
 
@@ -2039,6 +2227,7 @@ registry.registerPath({
     },
     "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
     "409": { description: "已绑定饭搭子", content: { "application/json": { schema: ApiError } } },
+    "500": jsonReply("邀请码生成繁忙", ApiError),
   },
 });
 
@@ -2054,8 +2243,8 @@ registry.registerPath({
     "400": { description: "邀请码格式非法或绑定本人", content: { "application/json": { schema: ApiError } } },
     "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
     "404": { description: "邀请码无效或过期", content: { "application/json": { schema: ApiError } } },
-    "409": { description: "任一方已有绑定搭子", content: { "application/json": { schema: ApiError } } },
-    "429": { description: "输错次数过多触发防爆破限频", content: { "application/json": { schema: ApiError } } },
+    "409": jsonReply("任一方已有绑定或确认时关系已变化（BUDDY_LINK_CHANGED）", serviceError),
+    "429": { ...jsonReply("输错次数过多触发防爆破限频", ApiError), headers: retryAfterHeader },
   },
 });
 
@@ -2065,10 +2254,16 @@ registry.registerPath({
   operationId: "updateBuddyPreferences",
   tags: ["饭搭子与推送"],
   summary: "更新本人向搭子共享餐照缩略图或具体热量数值的隐私开关",
-  request: { body: { required: true, content: { "application/json": { schema: buddyPreferencesSchema } } } },
+  description: expectedLinkNote + "至少提交一个共享开关。",
+  request: {
+    body: jsonBody(buddyPreferencesSchema.meta({
+      // Zod 的 refine 不会自动转成 OpenAPI 条件，只提交绑定编号不能更新偏好。
+      anyOf: [{ required: ["sharePhotos"] }, { required: ["shareCalories"] }],
+    })),
+  },
   responses: {
     "200": {
-      description: "已更新并静默刷新对方桌面小组件",
+      description: "已更新并尝试通知对方刷新小组件",
       content: {
         "application/json": {
           schema: z.object({ preferences: z.object({ sharePhotos: z.boolean(), shareCalories: z.boolean() }) }),
@@ -2078,6 +2273,7 @@ registry.registerPath({
     "400": { description: "参数校验失败", content: { "application/json": { schema: ApiError } } },
     "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
     "404": { description: "尚未绑定饭搭子", content: { "application/json": { schema: ApiError } } },
+    "409": staleBuddyLink,
   },
 });
 
@@ -2087,12 +2283,24 @@ registry.registerPath({
   operationId: "unbindBuddy",
   tags: ["饭搭子与推送"],
   summary: "解除当前 1 对 1 饭搭子绑定",
+  description: expectedLinkNote + optionalBuddyNote,
+  request: { body: jsonBody(buddyLinkMutationSchema, false) },
   responses: {
-    "200": { description: "已解绑并静默清空对方小组件", content: { "application/json": { schema: OkResult } } },
-    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "200": { description: "已解绑并撤销双方的推送及小组件令牌", content: { "application/json": { schema: OkResult } } },
+    "400": invalidBuddyRequest,
+    "401": noSession,
     "404": { description: "尚未绑定饭搭子", content: { "application/json": { schema: ApiError } } },
+    "409": staleBuddyLink,
   },
 });
+
+const nudgeResult = z.object({
+  nudge: BuddyNudge,
+  cooldownSeconds: z.number().int(),
+  remainingToday: z.number().int(),
+  pushStatus: z.enum(["sent", "skipped_unconfigured", "no_devices", "failed"]),
+});
+const buddyNudgeReply = nudgeResult.extend({ linkId: uuid });
 
 registry.registerPath({
   method: "post",
@@ -2100,24 +2308,16 @@ registry.registerPath({
   operationId: "sendBuddyNudge",
   tags: ["饭搭子与推送"],
   summary: "发送预设搭子消息（APNs 弹窗 + 静默刷新）",
-  request: { body: { required: true, content: { "application/json": { schema: buddyNudgeSchema } } } },
+  description: expectedLinkNote + optionalBuddyNote + "首次发送建议提供 requestId，重试必须沿用相同编号和预设。",
+  request: { body: jsonBody(buddyNudgeSchema, false) },
   responses: {
-    "201": {
-      description: "提醒已落库并调度 APNs 推送",
-      content: {
-        "application/json": {
-          schema: z.object({
-            nudge: BuddyNudge,
-            cooldownSeconds: z.number().int(),
-            remainingToday: z.number().int(),
-            pushStatus: z.enum(["sent", "skipped_unconfigured", "no_devices", "failed"]),
-          }),
-        },
-      },
-    },
-    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
-    "404": { description: "未绑定饭搭子", content: { "application/json": { schema: ApiError } } },
-    "429": { description: "15 分钟冷却或当日 6 次上限", content: { "application/json": { schema: ApiError } } },
+    "200": jsonReply("幂等重放，不重复推送或扣减次数", buddyNudgeReply),
+    "201": jsonReply("提醒已落库，pushStatus 表示推送结果", buddyNudgeReply),
+    "400": invalidBuddyRequest,
+    "401": noSession,
+    "404": jsonReply("未绑定饭搭子", ApiError),
+    "409": jsonReply("绑定失效（BUDDY_LINK_CHANGED）或请求编号冲突", serviceError),
+    "429": { ...jsonReply("默认 15 分钟冷却或当日 6 次上限", ApiError), headers: retryAfterHeader },
   },
 });
 
@@ -2127,9 +2327,13 @@ registry.registerPath({
   operationId: "markBuddyNudgesRead",
   tags: ["饭搭子与推送"],
   summary: "将未读饭搭子提醒标为已读",
+  description: expectedLinkNote + optionalBuddyNote,
+  request: { body: jsonBody(buddyLinkMutationSchema, false) },
   responses: {
-    "200": { description: "已标为已读", content: { "application/json": { schema: z.object({ ok: z.literal(true), marked: z.number().int() }) } } },
-    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "200": { description: "当前关系标为已读的条数。未指定绑定且未配对时为 0", content: { "application/json": { schema: z.object({ ok: z.literal(true), marked: z.number().int() }) } } },
+    "400": invalidBuddyRequest,
+    "401": noSession,
+    "409": staleBuddyLink,
   },
 });
 
@@ -2139,20 +2343,18 @@ registry.registerPath({
   operationId: "getBuddyWidgetSnapshot",
   tags: ["饭搭子与推送"],
   summary: "获取 iOS 桌面小组件专用脱敏双人快照（支持 X-Widget-Token）",
+  description: "显式携带 X-Widget-Token 时仅校验该令牌，失败返回 401。未携带时使用登录会话。成功响应禁止缓存。",
+  security: [{ widgetToken: [] }, { cookieAuth: [] }, { bearerAuth: [] }],
   responses: {
-    "200": { description: "小组件脱敏快照", content: { "application/json": { schema: z.object({ snapshot: BuddyWidgetSnapshot }) } } },
+    "200": privateReply("小组件脱敏快照", z.object({ snapshot: BuddyWidgetSnapshot })),
     "401": { description: "令牌无效或已吊销", content: { "application/json": { schema: ApiError } } },
+    "409": staleBuddyLink,
   },
 });
 
-const widgetNudgeReply = z.object({
-  nudge: BuddyNudge,
-  cooldownSeconds: z.number().int(),
-  remainingToday: z.number().int(),
-  pushStatus: z.enum(["sent", "skipped_unconfigured", "no_devices", "failed"]),
-  snapshot: BuddyWidgetSnapshot,
-});
-const widgetNudgeError = z.object({ error: z.string(), snapshot: BuddyWidgetSnapshot.optional() });
+const widgetNudgeReply = nudgeResult.extend({ snapshot: BuddyWidgetSnapshot.optional() });
+const widgetNudgeError = z.object({ ...serviceError.shape, snapshot: BuddyWidgetSnapshot.optional() });
+
 
 registry.registerPath({
   method: "post",
@@ -2160,14 +2362,16 @@ registry.registerPath({
   operationId: "sendBuddyWidgetNudge",
   tags: ["饭搭子与推送"],
   summary: "空餐盘邀请搭子吃饭（仅认 X-Widget-Token）",
+  description: "必须使用快照中的 linkId、bizDate 和时段，沿用 requestId 重试。若读取失败或凭证已变，回执省略 snapshot。",
+  security: [{ widgetToken: [] }],
   request: { body: { required: true, content: { "application/json": { schema: buddyWidgetNudgeSchema } } } },
   responses: {
-    "200": { description: "幂等重放，不重复推送", content: { "application/json": { schema: widgetNudgeReply } } },
-    "201": { description: "邀请发送成功", content: { "application/json": { schema: widgetNudgeReply } } },
+    "200": privateReply("幂等重放，不重复推送", widgetNudgeReply),
+    "201": privateReply("邀请发送成功", widgetNudgeReply),
     "400": { description: "缺少邀请上下文或参数无效", content: { "application/json": { schema: ApiError } } },
     "401": { description: "X-Widget-Token 无效或已吊销", content: { "application/json": { schema: ApiError } } },
-    "409": { description: "绑定、餐次或空位已变化，或请求编号冲突", content: { "application/json": { schema: widgetNudgeError } } },
-    "429": { description: "冷却或当日上限", content: { "application/json": { schema: widgetNudgeError } } },
+    "409": privateReply("绑定、餐次或空位已变化，或请求编号冲突", widgetNudgeError),
+    "429": { ...jsonReply("冷却或当日上限", widgetNudgeError), headers: { ...retryAfterHeader, ...privateHeaders } },
   },
 });
 
@@ -2177,10 +2381,12 @@ registry.registerPath({
   operationId: "upsertDevicePushToken",
   tags: ["饭搭子与推送"],
   summary: "注册/更新设备 APNs 令牌并签发受限小组件令牌",
+  description: expectedLinkNote + "仅有效会话可登记。每次签发新 widgetToken。相同会话、设备和平台下省略 apnsToken 保留原令牌及环境，显式 null 清空。",
   request: { body: { required: true, content: { "application/json": { schema: devicePushTokenPutSchema } } } },
   responses: {
     "200": {
-      description: "设备注册成功并返回一次性受限 widgetToken",
+      description: "注册成功，仅本次返回受限 widgetToken 明文，禁止缓存",
+      headers: privateHeaders,
       content: {
         "application/json": {
           schema: z.object({
@@ -2197,7 +2403,8 @@ registry.registerPath({
       },
     },
     "400": { description: "参数校验失败", content: { "application/json": { schema: ApiError } } },
-    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "401": noSession,
+    "409": jsonReply("绑定失效（BUDDY_LINK_CHANGED）、旧会话覆盖较新登记或迟到的登记已被撤销", serviceError),
   },
 });
 
@@ -2207,10 +2414,12 @@ registry.registerPath({
   operationId: "deleteDevicePushToken",
   tags: ["饭搭子与推送"],
   summary: "退出登录/切服时注销设备 APNs 令牌并吊销受限 widgetToken",
+  description: "只撤销当前会话或旧版未绑定会话的本人登记。可按 deviceId 限定设备，省略表示该范围内全部设备。" + optionalBuddyNote,
   request: { body: { required: false, content: { "application/json": { schema: devicePushTokenDeleteSchema } } } },
   responses: {
     "200": { description: "已注销", content: { "application/json": { schema: z.object({ ok: z.literal(true), removed: z.number().int() }) } } },
-    "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
+    "400": invalidBuddyRequest,
+    "401": noSession,
   },
 });
 
@@ -2221,6 +2430,12 @@ registry.registerComponent("securitySchemes", "cookieAuth", {
   in: "cookie",
   name: "better-auth.session_token",
   description: "网页端登录会话 cookie（better-auth 默认名）；写请求还需携带可信 Origin。",
+});
+registry.registerComponent("securitySchemes", "widgetToken", {
+  type: "apiKey",
+  in: "header",
+  name: "X-Widget-Token",
+  description: "仅用于搭子小组件接口。须与有效的原登记会话、账号和设备一致。",
 });
 registry.registerComponent("securitySchemes", "bearerAuth", {
   type: "http",
@@ -2241,9 +2456,9 @@ const doc = generator.generateDocument({
       "## 通用约定",
       "",
       "- 业务接口前缀 /api/v1，认证接口前缀 /api/auth（better-auth 托管）。",
-      "- 所有业务接口需登录：网页走 cookie 会话（写请求还需携带可信 Origin）；App 登录后携带 Authorization: Bearer <token>（登录响应中的 token）。",
+      "- 除公开接口、Apple 签名通知和受限小组件接口外，业务接口需登录：网页走 cookie 会话（写请求还需携带可信 Origin）；App 登录后携带 Authorization: Bearer <token>（登录响应中的 token）。",
       "- 响应 JSON 为 camelCase，业务数据包在语义键里（{ foods }、{ entry } 等）。",
-      "- /api/v1 业务错误为 { error: 说明 }，配合 400/401/404/409（照片另有 413/502/503）；404 表示不存在或不属于当前用户，不泄露其存在。",
+      "- /api/v1 业务错误包含 { error: 说明 }，部分接口附 code，状态码见各接口；404 表示不存在或不属于当前用户，不泄露其存在。",
       "- /api/auth 错误为 { code, message }。",
       "- 业务日期为 YYYY-MM-DD，按 APP_TIMEZONE（默认 Asia/Shanghai）计算今天；记录类接口拒绝未来日期。",
       "- 营养单位：热量 kcal，蛋白质/碳水/脂肪 g；食物库按每 100g 保存，饮食记录按实际克数折算为快照。",
@@ -2274,6 +2489,8 @@ const doc = generator.generateDocument({
     { name: "个人资料", description: "性别 / 身高 / 体重 / 目标体重，null 表示未填写；含冷静期恢复时间戳" },
     { name: "数据管理", description: "一键清空本人全部业务记录与 7 天冷静期账号注销" },
     { name: "合规与协议", description: "公开免登录的《隐私政策》与《用户协议》结构化内容接口" },
+    { name: "AI 知情同意", description: "云端 AI 处理前查询、记录或撤回授权" },
+    { name: "会员权益与订阅", description: "权益与配额、兑换、StoreKit 2 交易核验和 Apple 通知" },
     { name: "饭搭子与推送", description: "1 对 1 专属饭搭子邀请绑定、每日饮食共享看板、预设搭子消息与 Apple APNs 设备注册" },
   ],
   security: [{ cookieAuth: [] }, { bearerAuth: [] }],
@@ -2283,7 +2500,7 @@ const doc = generator.generateDocument({
   },
 });
 
-const yaml = "# ⚠️ 本文件由 npm run docs:api 从真实校验 schema 生成，请勿手改。\n" + stringify(doc, { lineWidth: 0 });
+const yaml = "# ⚠️ 本文件由 npm run docs:api 从真实校验 schema 生成，请勿手改。\n" + stringify(doc, { lineWidth: 0, aliasDuplicateObjects: false });
 const outPath = join(fileURLToPath(new URL("../docs/openapi.yaml", import.meta.url)));
 writeFileSync(outPath, yaml, "utf8");
 console.log(`已生成 ${outPath}：${Object.keys(doc.paths ?? {}).length} 个路径`);
