@@ -142,6 +142,12 @@ RAM 最小发送权限为 `dysms:SendSms`（资源 `*`）；使用 STS 临时凭
 
 部署前应用 `0024_buddy_photo_cover.sql`，旧照片默认为未指定封面、无评分。饭搭子看板和 v2 小组件每个时段最多返回 3 张缩略图，看板另含当天最新 12 条纸条。详见 [API 参考](docs/BodyTrace_API_Reference.md#饭搭子与推送设备buddy--devices)。`npm run test:buddy` 和 `npm run test:meal-photo` 无需 MySQL，并发设置封面和餐次版本检查通过 `npm run test:meal-photo-integration` 在隔离库执行。
 
+### M4.5 会员、饭搭子与云端识别（0025–0026）
+
+升级前先读[本地验收与上线清单](docs/m45_review.md)。暂停旧实例写入后按序执行 `npm run db:migrate`。每套服务只连接同一商店环境的独立数据库，`APPLE_STORE_ENVIRONMENT` 默认 `Production`。不要通过修改旧库标志切换到沙盒。推送和登录签名文件仅运行时挂载，构建不会复制 `APNS_PRIVATE_KEY_PATH` 或 `APPLE_SIGNIN_PRIVATE_KEY_PATH` 指向的文件。旧设备需重新登记。
+
+使用 `npm run test:apple-store`、`npm run test:ai`、`npm run test:buddy` 做专项回归，隔离 MySQL 另跑 `npm run test:store-consent-integration` 和 `npm run test:buddy-integration`。契约变更后执行 `npm run docs:api` 和 `npm run test:openapi`。
+
 ### 按餐照片迁移与发布（0008）
 
 `0008_calm_xorn.sql` 从原食物记录回填日期与餐次，合并餐内排序，保留照片、对象 key、请求编号和删除标记；历史超过六张不删除。新接口与网页必须一起发布，旧照片路由移除。`/meals` 返回 `{ entries, photos }`，`summary.byMeal[].photos` 返回分餐照片，食物记录不再带照片字段。
