@@ -7,12 +7,13 @@
  * 3. 完整支持兑换码事务核销、试用期、账单宽限期（grace_period）、退款吊销（revoked）及跨账号防刷保护。
  */
 import { randomUUID, verify as cryptoVerify, X509Certificate } from "node:crypto";
-import { and, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNull, like, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
   aiConsent,
   session,
+  appleSubscription,
   promoCode,
   subscriptionEvent,
   user,
@@ -22,6 +23,8 @@ import {
   type entitlementStatuses,
   type UserEntitlementRow,
 } from "@/db/schema";
+import { appleAccountToken, isStoreSigningChain, advanceAppleChain, selectAppleChain, type AppleChain } from "@/lib/apple-store";
+import { assertAppleLedger } from "./apple-ledger";
 import { getAiQuotaSnapshot, type AiQuotasSnapshot } from "./ai-quota";
 
 export type EntitlementPlan = (typeof entitlementPlans)[number];
@@ -164,7 +167,7 @@ function activeAiOwner(userId: string) {
   return and(eq(user.id, userId), isNull(user.deletedAt), isNull(user.deletionRequestedAt));
 }
 
-function activeAiSession(userId: string, sessionId: string) {
+function activeSessionForUser(userId: string, sessionId: string) {
   return and(eq(session.userId, userId), eq(session.id, sessionId), gt(session.expiresAt, sql`UTC_TIMESTAMP(3)`));
 }
 
@@ -174,7 +177,7 @@ export async function readAiPermission(userId: string, sessionId: string) {
     version: aiConsent.version,
     grantedAt: aiConsent.grantedAt,
   }).from(user)
-    .innerJoin(session, activeAiSession(userId, sessionId))
+    .innerJoin(session, activeSessionForUser(userId, sessionId))
     .leftJoin(aiConsent, eq(aiConsent.userId, user.id))
     .where(activeAiOwner(userId));
   if (!row) return null;
@@ -226,7 +229,7 @@ export async function setAiConsentStatus(
       .from(user).where(activeAiOwner(userId)).for("update");
     if (!owner) return null;
     const [active] = await tx.select({ id: session.id }).from(session)
-      .where(activeAiSession(userId, sessionId)).for("update");
+      .where(activeSessionForUser(userId, sessionId)).for("update");
     if (!active) return null;
     // 同意仅在进入请求时的状态仍有效时可提交。撤回始终优先，重复撤回也使旧同意请求失效。
     if (input.accepted && owner.revision !== expectedRevision) return "conflict" as const;
@@ -421,42 +424,15 @@ const DEFAULT_APPLE_ROOT_FINGERPRINTS = new Set([
   "C2:B9:B0:42:DD:57:83:0E:7D:11:7D:AC:55:AC:8A:E1:94:07:D3:8E:41:D8:8F:32:15:BC:3A:89:04:44:A0:50",
 ]);
 
-export type StoreKitTransactionPayload = {
-  transactionId: string;
-  originalTransactionId: string;
-  productId: string;
-  bundleId?: string;
-  appAccountToken?: string;
-  purchaseDate?: number;
-  expiresDate?: number;
-  revocationDate?: number;
-  offerType?: number;
-  offerDiscountType?: string;
-  environment?: "Sandbox" | "Production" | "Xcode" | string;
-};
+type StoreEnvironment = "Production" | "Sandbox";
 
-export type StoreKitRenewalPayload = {
-  originalTransactionId?: string;
-  autoRenewProductId?: string;
-  productId?: string;
-  autoRenewStatus?: number; // 1 = 开启自动续订，0 = 关闭
-  isInBillingRetryPeriod?: boolean;
-  gracePeriodExpiresDate?: number;
-};
-
-export type AppleNotificationV2Payload = {
-  notificationType: string;
-  subtype?: string;
-  notificationUUID: string;
-  data?: {
-    bundleId?: string;
-    environment?: string;
-    signedTransactionInfo?: string;
-    signedRenewalInfo?: string;
-  };
-};
-
-export type AppleJwsVerifier = <T = Record<string, unknown>>(jws: string) => T;
+function storeEnvironment(): StoreEnvironment {
+  const environment = process.env.APPLE_STORE_ENVIRONMENT ?? "Production";
+  if (environment !== "Production" && environment !== "Sandbox") {
+    throw new EntitlementError("商店服务环境未就绪", "INVALID_STORE_CONFIGURATION", 503);
+  }
+  return environment;
+}
 
 export type VerifyStoreKitJwsOptions = {
   now?: Date;
@@ -469,38 +445,40 @@ export type VerifyStoreKitJwsOptions = {
  * 2. 逐级校验 x5c 证书链签发关系、时间有效性及根证书 SHA-256 指纹；
  * 3. 使用叶证书公钥验证 ES256（IEEE P1363）数字签名。
  */
-export function verifyStoreKitJws<T = Record<string, unknown>>(
+export function verifyStoreKitJws(
   jws: string,
   options?: VerifyStoreKitJwsOptions,
-): T {
+): unknown {
   const trimmed = jws.trim();
   const segments = trimmed.split(".");
-  if (segments.length !== 3 || segments.some((s) => !s)) {
+  if (segments.length !== 3 || trimmed.length > 131072 || segments.some((s) => !/^[A-Za-z0-9_-]+$/.test(s))) {
     throw new EntitlementError("StoreKit JWS 凭证格式不合法", "INVALID_JWS_FORMAT", 400);
   }
 
   const [headerB64, payloadB64, signatureB64] = segments;
-  let header: { alg?: unknown; x5c?: unknown };
+  let header: { alg?: unknown; x5c?: unknown; crit?: unknown };
   try {
     header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"));
   } catch {
     throw new EntitlementError("JWS Header 无法解析", "INVALID_JWS_HEADER", 400);
   }
 
-  if (header.alg !== "ES256") {
+  if (header?.alg !== "ES256" || header.crit !== undefined) {
     throw new EntitlementError("不支持的 JWS 签名算法", "UNSUPPORTED_JWS_ALG", 400);
   }
-  if (!Array.isArray(header.x5c) || header.x5c.length < 2) {
+  if (!Array.isArray(header.x5c) || header.x5c.length !== 3) {
     throw new EntitlementError("JWS 缺少完整的 Apple x5c 证书链", "MISSING_JWS_X5C", 400);
   }
 
   let certs: X509Certificate[];
   try {
     certs = header.x5c.map((item) => {
-      if (typeof item !== "string" || !item.trim()) {
+      if (typeof item !== "string" || item.length > 16384 || !/^[A-Za-z0-9+/]+={0,2}$/.test(item)) {
         throw new Error("empty cert");
       }
-      return new X509Certificate(Buffer.from(item, "base64"));
+      const decoded = new X509Certificate(Buffer.from(item, "base64"));
+      if (decoded.raw.toString("base64") !== item) throw new Error("invalid DER");
+      return decoded;
     });
   } catch {
     throw new EntitlementError("JWS x5c 证书无法解码", "INVALID_X5C_CERT", 400);
@@ -517,20 +495,33 @@ export function verifyStoreKitJws<T = Record<string, unknown>>(
     throw new EntitlementError("Apple 根证书自签名校验失败", "INVALID_ROOT_CERT", 400);
   }
 
-  const allowedRoots =
-    options?.allowedRootFingerprints ??
-    new Set([
-      ...DEFAULT_APPLE_ROOT_FINGERPRINTS,
-      ...(process.env.APPLE_ROOT_CA_SHA256
-        ? process.env.APPLE_ROOT_CA_SHA256.split(",").map((s) => s.trim().toUpperCase())
-        : []),
-    ]);
-
+  const allowedRoots = options?.allowedRootFingerprints ?? DEFAULT_APPLE_ROOT_FINGERPRINTS;
   if (!allowedRoots.has(rootCert.fingerprint256.toUpperCase())) {
     throw new EntitlementError("JWS 根证书不在受信任的 Apple Root CA 列表中", "UNTRUSTED_ROOT_CA", 400);
   }
 
-  const nowMs = (options?.now ?? new Date()).getTime();
+  if (!isStoreSigningChain(certs)) {
+    throw new EntitlementError("证书用途与商店签名不符", "INVALID_STORE_SIGNING_CHAIN", 400);
+  }
+  const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, "utf8");
+  const signatureBytes = Buffer.from(signatureB64, "base64url");
+  if (signatureBytes.length !== 64 || signatureBytes.toString("base64url") !== signatureB64 ||
+      !cryptoVerify("sha256", signingInput,
+        { key: certs[0].publicKey, dsaEncoding: "ieee-p1363" }, signatureBytes)) {
+    throw new EntitlementError("StoreKit JWS 数字签名校验未通过", "INVALID_JWS_SIGNATURE", 400);
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+  } catch {
+    throw new EntitlementError("JWS Payload JSON 解析失败", "INVALID_JWS_PAYLOAD", 400);
+  }
+  const now = (options?.now ?? new Date()).getTime();
+  // 离线验签按已签名的签发时刻校验证书，允许恢复历史购买。业务日期另行按服务器当前时间计算。
+  const nowMs = payload && typeof payload === "object" && "signedDate" in payload ? payload.signedDate : now;
+  if (typeof nowMs !== "number" || !Number.isSafeInteger(nowMs) || nowMs > now + 300_000) {
+    throw new EntitlementError("签署时间不合法", "INVALID_SIGNED_DATE", 400);
+  }
   // 对证书链中每一级证书（叶、中间、根证书）均校验有效期 validFrom <= now <= validTo
   for (let i = 0; i < certs.length; i += 1) {
     const cert = certs[i];
@@ -550,25 +541,7 @@ export function verifyStoreKitJws<T = Record<string, unknown>>(
       );
     }
   }
-  const leafCert = certs[0];
-
-  const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, "utf8");
-  const signatureBytes = Buffer.from(signatureB64, "base64url");
-  const signatureOk = cryptoVerify(
-    "sha256",
-    signingInput,
-    { key: leafCert.publicKey, dsaEncoding: "ieee-p1363" },
-    signatureBytes,
-  );
-  if (!signatureOk) {
-    throw new EntitlementError("StoreKit JWS 数字签名校验未通过", "INVALID_JWS_SIGNATURE", 400);
-  }
-
-  try {
-    return JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8")) as T;
-  } catch {
-    throw new EntitlementError("JWS Payload JSON 解析失败", "INVALID_JWS_PAYLOAD", 400);
-  }
+  return payload;
 }
 
 /** 将 Apple App Store 商品 ID 映射至内部套餐档位。 */
@@ -576,28 +549,23 @@ export function mapAppleProductIdToPlan(
   productId: string,
   env: Record<string, string | undefined> = process.env,
 ): "pro_monthly" | "pro_yearly" | "pro_lifetime" {
-  const clean = productId.trim();
-  if (env.APPLE_PRODUCT_LIFETIME && clean === env.APPLE_PRODUCT_LIFETIME.trim()) {
-    return "pro_lifetime";
+  const products = {
+    pro_lifetime: env.APPLE_PRODUCT_LIFETIME?.trim() || "com.aigcwe.bodytrace.pro.lifetime",
+    pro_yearly: env.APPLE_PRODUCT_YEARLY?.trim() || "com.aigcwe.bodytrace.pro.yearly",
+    pro_monthly: env.APPLE_PRODUCT_MONTHLY?.trim() || "com.aigcwe.bodytrace.pro.monthly",
+  };
+  if (new Set(Object.values(products)).size !== 3) {
+    throw new EntitlementError("商店商品配置重复", "INVALID_STORE_CONFIGURATION", 503);
   }
-  if (env.APPLE_PRODUCT_YEARLY && clean === env.APPLE_PRODUCT_YEARLY.trim()) {
-    return "pro_yearly";
+  for (const key of ["pro_lifetime", "pro_yearly", "pro_monthly"] as const) {
+    if (products[key] === productId) return key;
   }
-  if (env.APPLE_PRODUCT_MONTHLY && clean === env.APPLE_PRODUCT_MONTHLY.trim()) {
-    return "pro_monthly";
-  }
-
-  const lower = clean.toLowerCase();
-  if (lower.includes("lifetime") || lower.includes("forever")) return "pro_lifetime";
-  if (lower.includes("year") || lower.includes("annual")) return "pro_yearly";
-  if (lower.includes("month")) return "pro_monthly";
-
-  throw new EntitlementError(`未识别的订阅商品标识：${clean}`, "UNKNOWN_PRODUCT_ID", 400);
+  throw new EntitlementError("未识别的订阅商品标识", "UNKNOWN_PRODUCT_ID", 400);
 }
 
 /**
  * 纯函数：严格校验 Apple 交易/通知中的 bundleId 与服务端配置的 APPLE_BUNDLE_ID 是否一致。
- * 当 expectedBundleId 已配置（非空）时，默认强制要求 actualBundleId 非空且严格相等；
+ * 服务端未配置时仍严格匹配正式包名。
  * 仅在 allowMissing === true（如 Apple V2 TEST 通知未附带 bundleId）时允许缺省，但若已提供仍须严格匹配。
  */
 export function assertAppleBundleIdMatch(params: {
@@ -606,8 +574,7 @@ export function assertAppleBundleIdMatch(params: {
   allowMissing?: boolean;
   errorMessage?: string;
 }): void {
-  const expected = params.expectedBundleId?.trim();
-  if (!expected) return;
+  const expected = params.expectedBundleId?.trim() || "com.aigcwe.bodytrace";
 
   const actual = params.actualBundleId;
   if (!actual) {
@@ -627,464 +594,439 @@ export function assertAppleBundleIdMatch(params: {
   }
 }
 
-/**
- * 纯函数：在客户端提交 StoreKit 2 验签时，计算最终落库的 autoRenew 布尔值。
- * 优先级：
- * 1. 终身版或非有效状态（revoked / expired）固定为 false；
- * 2. 若已传入并验签通过 signedRenewalInfo 且含数字型 autoRenewStatus，以 autoRenewStatus === 1 为准；
- * 3. 未传 signedRenewalInfo 时，若数据库已有同 externalSubId 记录且本次为老交易/同周期重复验证，保留原有 autoRenew 不无故覆写；
- * 4. 其他新建或续期新周期交易保持原有回退逻辑（true）。
- */
-export function resolveVerifiedAutoRenew(params: {
-  plan: "pro_monthly" | "pro_yearly" | "pro_lifetime";
-  status: EntitlementStatus;
-  renewalInfo?: StoreKitRenewalPayload | null;
-  current?: Pick<UserEntitlementRow, "externalSubId" | "autoRenew" | "currentPeriodEnd"> | null;
-  originalTransactionId: string;
-  expiresAtDate: Date | null;
-  isDuplicateTransaction: boolean;
-}): boolean {
-  if (
-    params.plan === "pro_lifetime" ||
-    (params.status !== "active" && params.status !== "trialing")
-  ) {
-    return false;
-  }
-  if (typeof params.renewalInfo?.autoRenewStatus === "number") {
-    return params.renewalInfo.autoRenewStatus === 1;
-  }
-  const sameSubscription = params.current?.externalSubId === params.originalTransactionId;
-  const isOlderOrSamePeriod = Boolean(
-    params.current?.currentPeriodEnd &&
-      params.expiresAtDate &&
-      params.expiresAtDate.getTime() <= params.current.currentPeriodEnd.getTime(),
-  );
-  if (sameSubscription && (params.isDuplicateTransaction || isOlderOrSamePeriod)) {
-    return Boolean(params.current?.autoRenew);
-  }
-  return true;
-}
-
-/**
- * 纯函数：根据当前权益快照与 Apple Server Notifications V2 载荷计算待落库补丁。
- * 返回 null 表示仅审计留痕，不对现有权益行做降级或覆写（例如有效终身会员收到旧周期订阅过期通知）。
- */
-export function computeAppleWebhookEntitlementPatch(params: {
-  current: Pick<
-    UserEntitlementRow,
-    "plan" | "status" | "source" | "currentPeriodEnd" | "autoRenew"
-  >;
-  notification: Pick<AppleNotificationV2Payload, "notificationType" | "subtype">;
-  txInfo?: StoreKitTransactionPayload | null;
-  renewalInfo?: StoreKitRenewalPayload | null;
-  env?: Record<string, string | undefined>;
-  now?: Date;
-}): Partial<typeof userEntitlement.$inferInsert> | null {
-  const { current, notification, txInfo, renewalInfo } = params;
-  const now = params.now ?? new Date();
-  const isActiveLifetime =
-    current.plan === "pro_lifetime" && ACTIVE_ENTITLEMENT_STATUSES.has(current.status);
-
-  let incomingPlan: "pro_monthly" | "pro_yearly" | "pro_lifetime" | undefined;
-  if (txInfo?.productId) {
-    try {
-      incomingPlan = mapAppleProductIdToPlan(txInfo.productId, params.env);
-    } catch {
-      // 保留原 plan
-    }
-  }
-
-  const isRevokeEvent =
-    notification.notificationType === "REFUND" || notification.notificationType === "REVOKE";
-  const isExpireEvent =
-    notification.notificationType === "EXPIRED" ||
-    notification.notificationType === "GRACE_PERIOD_EXPIRED";
-
-  // 有效终身会员绝不因旧周期订阅的 EXPIRED / 宽限期 / 续订变更等通知降级或被覆写为周期套餐
-  if (isActiveLifetime && isExpireEvent) {
-    return null;
-  }
-  if (isActiveLifetime && !isRevokeEvent && incomingPlan !== "pro_lifetime") {
-    return null;
-  }
-  // 若当前有效终身权益来自非 App Store 渠道（如兑换码升级），收到旧周期订阅退款时不误吊销终身权益
-  if (
-    isActiveLifetime &&
-    isRevokeEvent &&
-    incomingPlan != null &&
-    incomingPlan !== "pro_lifetime" &&
-    current.source !== "app_store"
-  ) {
-    return null;
-  }
-
-  const patch: Partial<typeof userEntitlement.$inferInsert> = { updatedAt: now };
-  if (incomingPlan) {
-    patch.plan = incomingPlan;
-  }
-  const effectivePlan = patch.plan ?? current.plan;
-  if (typeof txInfo?.expiresDate === "number" && effectivePlan !== "pro_lifetime") {
-    patch.currentPeriodEnd = new Date(txInfo.expiresDate);
-  }
-  if (typeof renewalInfo?.autoRenewStatus === "number") {
-    patch.autoRenew = renewalInfo.autoRenewStatus === 1;
-  }
-
-  switch (notification.notificationType) {
-    case "SUBSCRIBED":
-    case "DID_RENEW":
-    case "OFFER_REDEEMED": {
-      const isTrial =
-        txInfo?.offerType === 1 ||
-        txInfo?.offerDiscountType?.toUpperCase() === "FREE_TRIAL";
-      patch.status = isTrial ? "trialing" : "active";
-      if (effectivePlan === "pro_lifetime") {
-        patch.currentPeriodEnd = null;
-        patch.autoRenew = false;
-      } else if (patch.autoRenew === undefined) {
-        patch.autoRenew = true;
-      }
-      break;
-    }
-    case "DID_FAIL_TO_RENEW": {
-      if (notification.subtype === "GRACE_PERIOD") {
-        patch.status = "grace_period";
-        if (typeof renewalInfo?.gracePeriodExpiresDate === "number") {
-          patch.currentPeriodEnd = new Date(renewalInfo.gracePeriodExpiresDate);
-        }
-      }
-      break;
-    }
-    case "DID_CHANGE_RENEWAL_STATUS": {
-      patch.autoRenew = notification.subtype === "AUTO_RENEW_ENABLED";
-      break;
-    }
-    case "EXPIRED":
-    case "GRACE_PERIOD_EXPIRED": {
-      patch.status = "expired";
-      patch.autoRenew = false;
-      break;
-    }
-    case "REFUND":
-    case "REVOKE": {
-      patch.status = "revoked";
-      patch.autoRenew = false;
-      break;
-    }
-    default:
-      break;
-  }
-
-  return patch;
-}
+const jws = z.string().trim().min(10).max(131072);
+const appleId = z.string().regex(/^[1-9]\d{0,30}$/);
+const appleTime = z.number().int().positive().max(253402300799999);
+const product = z.string().min(1).max(128);
+const token = z.uuid().transform((s) => s.toLowerCase());
 
 export const appleVerifyInputSchema = z.object({
-  signedTransactionInfo: z.string().trim().min(10, "缺少有效的 StoreKit 交易凭证"),
-  signedRenewalInfo: z.string().trim().min(10).optional(),
-  productId: z.string().trim().min(1).max(128).optional(),
+  signedTransactionInfo: jws,
+  signedRenewalInfo: jws.optional(),
+  productId: product.optional(),
 });
 
+export const appleWebhookBodySchema = z.object({ signedPayload: jws });
+
 const storeKitTxSchema = z.object({
-  transactionId: z.string().min(1),
-  originalTransactionId: z.string().min(1),
-  productId: z.string().min(1),
+  transactionId: appleId,
+  originalTransactionId: appleId,
+  productId: product,
   bundleId: z.string().optional(),
-  appAccountToken: z.string().optional(),
-  purchaseDate: z.number().optional(),
-  expiresDate: z.number().optional(),
-  revocationDate: z.number().optional(),
-  offerType: z.number().optional(),
+  appAccountToken: token,
+  signedDate: appleTime,
+  purchaseDate: appleTime,
+  expiresDate: appleTime.optional(),
+  revocationDate: appleTime.optional(),
   offerDiscountType: z.string().optional(),
-  environment: z.string().optional(),
+  type: z.enum(["Non-Consumable", "Auto-Renewable Subscription"]),
+  environment: z.string(),
+  inAppOwnershipType: z.literal("PURCHASED").optional(),
 });
 
 const storeKitRenewalSchema = z.object({
-  originalTransactionId: z.string().min(1).optional(),
-  autoRenewProductId: z.string().optional(),
-  productId: z.string().optional(),
-  autoRenewStatus: z.number().optional(),
-  isInBillingRetryPeriod: z.boolean().optional(),
-  gracePeriodExpiresDate: z.number().optional(),
+  originalTransactionId: appleId,
+  productId: product,
+  environment: z.string(),
+  appAccountToken: token.optional(),
+  signedDate: appleTime,
+  autoRenewStatus: z.union([z.literal(0), z.literal(1)]),
+  gracePeriodExpiresDate: appleTime.optional(),
 });
 
-/** 校验客户端上传的 StoreKit 2 交易凭证并幂等更新用户会员权益。 */
-export async function verifyApplePurchaseForUser(
-  userId: string,
-  input: z.infer<typeof appleVerifyInputSchema>,
-  customVerifier?: AppleJwsVerifier,
-): Promise<EntitlementFullResponse> {
-  const verifier: AppleJwsVerifier = customVerifier ?? ((jws) => verifyStoreKitJws(jws));
-  const rawPayload = verifier<unknown>(input.signedTransactionInfo);
-  const parsedTx = storeKitTxSchema.safeParse(rawPayload);
-  if (!parsedTx.success) {
-    throw new EntitlementError("StoreKit 交易载荷字段不完整", "INVALID_TX_PAYLOAD", 400);
-  }
-  const txInfo = parsedTx.data;
+const notificationSchema = z.object({
+  notificationType: z.string().regex(/^[A-Z_]{1,56}$/),
+  subtype: z.string().regex(/^[A-Z_]{1,56}$/).optional(),
+  notificationUUID: z.uuid(),
+  signedDate: appleTime,
+  data: z.object({
+    bundleId: z.string().optional(),
+    environment: z.string().optional(),
+    signedTransactionInfo: jws.optional(),
+    signedRenewalInfo: jws.optional(),
+  }).optional(),
+});
 
-  if (input.productId && input.productId.trim() !== txInfo.productId) {
-    throw new EntitlementError("提交的商品标识与交易凭证不一致", "PRODUCT_ID_MISMATCH", 400);
-  }
+type Notification = z.infer<typeof notificationSchema>;
+type VerificationInput = z.infer<typeof appleVerifyInputSchema>;
+type AppleTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
-  assertAppleBundleIdMatch({
-    actualBundleId: txInfo.bundleId,
-    expectedBundleId: process.env.APPLE_BUNDLE_ID,
-    errorMessage: "交易凭证 Bundle ID 不匹配",
-  });
-
-  // 若客户端透传了 signedRenewalInfo，使用同一验签器校验并核对 originalTransactionId 一致性
-  let renewalInfo: StoreKitRenewalPayload | null = null;
-  if (input.signedRenewalInfo) {
-    const rawRenewal = verifier<unknown>(input.signedRenewalInfo);
-    const parsedRenewal = storeKitRenewalSchema.safeParse(rawRenewal);
-    if (!parsedRenewal.success) {
-      throw new EntitlementError("StoreKit 续订凭证载荷字段不合法", "INVALID_RENEWAL_PAYLOAD", 400);
-    }
-    renewalInfo = parsedRenewal.data;
-    if (
-      renewalInfo.originalTransactionId &&
-      renewalInfo.originalTransactionId !== txInfo.originalTransactionId
-    ) {
-      throw new EntitlementError(
-        "续订凭证与交易凭证的原始交易标识不一致",
-        "RENEWAL_ORIGINAL_TX_MISMATCH",
-        400,
-      );
-    }
-  }
-
-  const plan = mapAppleProductIdToPlan(txInfo.productId);
-  const now = new Date();
-  const isTrial =
-    txInfo.offerType === 1 || txInfo.offerDiscountType?.toUpperCase() === "FREE_TRIAL";
-  const expiresAtDate =
-    plan === "pro_lifetime"
-      ? null
-      : typeof txInfo.expiresDate === "number"
-        ? new Date(txInfo.expiresDate)
-        : null;
-
-  if (plan !== "pro_lifetime" && !expiresAtDate) {
-    throw new EntitlementError("周期订阅凭证缺少到期时间", "MISSING_EXPIRES_DATE", 400);
-  }
-
-  let status: EntitlementStatus;
-  if (typeof txInfo.revocationDate === "number") {
-    status = "revoked";
-  } else if (plan === "pro_lifetime") {
-    status = "active";
-  } else if (expiresAtDate && expiresAtDate.getTime() <= now.getTime()) {
-    status = "expired";
-  } else {
-    status = isTrial ? "trialing" : "active";
-  }
-
-  await db.transaction(async (tx) => {
-    const [owner] = await tx
-      .select({ id: user.id })
-      .from(user)
-      .where(eq(user.id, userId))
-      .for("update");
-    if (!owner) {
-      throw new EntitlementError("账号不存在", "USER_NOT_FOUND", 404);
-    }
-
-    // 防跨账号刷额度：检查该 originalTransactionId 是否已被其他 BodyTrace 账号绑定
-    const [boundOther] = await tx
-      .select({ userId: userEntitlement.userId })
-      .from(userEntitlement)
-      .where(eq(userEntitlement.externalSubId, txInfo.originalTransactionId))
-      .for("update");
-    if (boundOther && boundOther.userId !== userId) {
-      throw new EntitlementError(
-        "该 Apple 订阅已绑定至其他 BodyTrace 账号，请登录原账号恢复购买",
-        "SUBSCRIPTION_BOUND_TO_OTHER_ACCOUNT",
-        409,
-      );
-    }
-
-    const eventKey = `apple_tx:${txInfo.transactionId}`;
-    const [existingTxEvent] = await tx
-      .select({ id: subscriptionEvent.id })
-      .from(subscriptionEvent)
-      .where(eq(subscriptionEvent.externalEventId, eventKey));
-    const isDuplicateTransaction = Boolean(existingTxEvent);
-
-    if (!isDuplicateTransaction) {
-      await tx
-        .insert(subscriptionEvent)
-        .values({
-          id: randomUUID(),
-          userId,
-          source: "app_store",
-          externalEventId: eventKey,
-          eventType: status === "revoked" ? "REFUND" : "PURCHASE_VERIFY",
-          rawSummary: {
-            transactionId: txInfo.transactionId,
-            originalTransactionId: txInfo.originalTransactionId,
-            productId: txInfo.productId,
-            environment: txInfo.environment ?? null,
-            appAccountToken: txInfo.appAccountToken ?? null,
-            isTrial,
-          },
-        })
-        .onDuplicateKeyUpdate({ set: { id: sql`${subscriptionEvent.id}` } });
-    }
-
-    const [current] = await tx
-      .select()
-      .from(userEntitlement)
-      .where(eq(userEntitlement.userId, userId))
-      .for("update");
-
-    // 若用户当前已是有效的终身会员，不因旧过期周期收据降级
-    if (
-      current &&
-      current.plan === "pro_lifetime" &&
-      current.status === "active" &&
-      plan !== "pro_lifetime"
-    ) {
-      return;
-    }
-
-    const trialUsedAt =
-      current?.trialUsedAt ?? (isTrial ? new Date(txInfo.purchaseDate ?? now.getTime()) : null);
-    const autoRenew = resolveVerifiedAutoRenew({
-      plan,
-      status,
-      renewalInfo,
-      current,
-      originalTransactionId: txInfo.originalTransactionId,
-      expiresAtDate,
-      isDuplicateTransaction,
-    });
-
-    if (current) {
-      await tx
-        .update(userEntitlement)
-        .set({
-          plan,
-          status,
-          source: "app_store",
-          externalSubId: txInfo.originalTransactionId,
-          trialUsedAt,
-          currentPeriodEnd: expiresAtDate,
-          autoRenew,
-          updatedAt: now,
-        })
-        .where(eq(userEntitlement.userId, userId));
-    } else {
-      await tx.insert(userEntitlement).values({
-        userId,
-        plan,
-        status,
-        source: "app_store",
-        externalSubId: txInfo.originalTransactionId,
-        trialUsedAt,
-        currentPeriodEnd: expiresAtDate,
-        autoRenew,
-        updatedAt: now,
-      });
-    }
-  });
-
-  return getEntitlementSnapshotForUser(userId);
+function rejectOwnership(): never {
+  throw new EntitlementError(
+    "无法将交易归属到当前账号，请登录购买时的 BodyTrace 账号。",
+    "SUBSCRIPTION_BOUND_TO_OTHER_ACCOUNT", 409,
+  );
 }
 
-export const appleWebhookBodySchema = z.object({
-  signedPayload: z.string().trim().min(10),
-});
+function assertEnvironment(value: string | undefined, expected: StoreEnvironment) {
+  if (value !== expected) {
+    throw new EntitlementError("交易与商店服务环境不一致", "STORE_ENVIRONMENT_MISMATCH", 400);
+  }
+}
 
-/** 处理 App Store Server Notifications V2 回调（按 notificationUUID 严格幂等）。 */
+function validateRenewal(signed: string | undefined, tx: z.infer<typeof storeKitTxSchema>, environment: StoreEnvironment) {
+  if (!signed) return null;
+  const parsed = storeKitRenewalSchema.safeParse(verifyStoreKitJws(signed));
+  if (!parsed.success) {
+    throw new EntitlementError("续订凭证字段不完整", "INVALID_RENEWAL_PAYLOAD", 400);
+  }
+  const renewal = parsed.data;
+  assertEnvironment(renewal.environment, environment);
+  if (renewal.originalTransactionId !== tx.originalTransactionId) {
+    throw new EntitlementError("续订原始交易号不一致", "RENEWAL_ORIGINAL_TX_MISMATCH", 400);
+  }
+  if (renewal.productId !== tx.productId || tx.type === "Non-Consumable" ||
+      renewal.signedDate < tx.purchaseDate) {
+    throw new EntitlementError("续订商品或账期不一致", "INVALID_RENEWAL_PAYLOAD", 400);
+  }
+  if (renewal.appAccountToken && renewal.appAccountToken !== tx.appAccountToken) rejectOwnership();
+  return renewal;
+}
+
+/** 客户端补单与通知共用证据解析。所有计费字段来自已验证的 Apple 凭证。 */
+function readAppleChain(
+  input: VerificationInput, environment: StoreEnvironment, userId: string | null, notification?: Notification,
+): { chain: AppleChain; productId: string } {
+  const parsed = storeKitTxSchema.safeParse(verifyStoreKitJws(input.signedTransactionInfo));
+  if (!parsed.success) {
+    throw new EntitlementError("交易凭证字段不完整或缺少购买账号", "INVALID_TX_PAYLOAD", 400);
+  }
+  const tx = parsed.data;
+  assertEnvironment(tx.environment, environment);
+  assertAppleBundleIdMatch({ actualBundleId: tx.bundleId, expectedBundleId: process.env.APPLE_BUNDLE_ID });
+  if (userId !== null && (!userId.trim() || tx.appAccountToken !== appleAccountToken(userId))) rejectOwnership();
+  if (input.productId && input.productId !== tx.productId) {
+    throw new EntitlementError("提交的商品标识与交易凭证不一致", "PRODUCT_ID_MISMATCH", 400);
+  }
+  const plan = mapAppleProductIdToPlan(tx.productId);
+  const lifetime = plan === "pro_lifetime";
+  const now = Date.now();
+  if (lifetime !== (tx.type === "Non-Consumable") || lifetime !== (tx.expiresDate === undefined) ||
+      tx.purchaseDate > Math.min(now, tx.signedDate) ||
+      (tx.expiresDate !== undefined && tx.expiresDate <= tx.purchaseDate) ||
+      (tx.revocationDate !== undefined && (tx.revocationDate < tx.purchaseDate ||
+        tx.revocationDate > Math.min(now, tx.signedDate)))) {
+    throw new EntitlementError("交易商品或时间不合法", "INVALID_TX_PAYLOAD", 400);
+  }
+  const renewal = validateRenewal(input.signedRenewalInfo, tx, environment);
+  const kind = notification?.notificationType;
+  if ((kind === "REFUND" || kind === "REVOKE") && !tx.revocationDate) {
+    throw new EntitlementError("退款通知缺少撤销时间", "INVALID_REVOCATION", 400);
+  }
+  if (kind === "DID_CHANGE_RENEWAL_STATUS" &&
+      (!renewal || (notification?.subtype === "AUTO_RENEW_ENABLED") !== (renewal.autoRenewStatus === 1))) {
+    throw new EntitlementError("续订状态与通知不一致", "INVALID_RENEWAL_PAYLOAD", 400);
+  }
+  const expiresDate = tx.expiresDate ? new Date(tx.expiresDate) : null;
+  let end = expiresDate;
+  let status: EntitlementStatus = !lifetime && tx.offerDiscountType === "FREE_TRIAL" ? "trialing" : "active";
+  if (tx.revocationDate) {
+    status = "revoked";
+  } else if (!lifetime) {
+    if (kind === "DID_FAIL_TO_RENEW" && notification?.subtype === "GRACE_PERIOD" &&
+        renewal?.gracePeriodExpiresDate && renewal.gracePeriodExpiresDate > (tx.expiresDate ?? now)) {
+      end = new Date(renewal.gracePeriodExpiresDate);
+      status = "grace_period";
+    }
+    if (!end || end.getTime() <= now || kind === "EXPIRED" || kind === "GRACE_PERIOD_EXPIRED") status = "expired";
+  }
+  const chain: AppleChain = {
+    userId,
+    environment,
+    appAccountToken: tx.appAccountToken,
+    transactionId: tx.transactionId,
+    originalTransactionId: tx.originalTransactionId,
+    plan,
+    status,
+    purchaseDate: new Date(tx.purchaseDate),
+    signedDate: new Date(Math.max(tx.signedDate, notification?.signedDate ?? 0)),
+    renewalSignedDate: renewal ? new Date(renewal.signedDate) : null,
+    expiresDate,
+    currentPeriodEnd: end,
+    revocationDate: tx.revocationDate ? new Date(tx.revocationDate) : null,
+    autoRenew: !lifetime && ACTIVE_ENTITLEMENT_STATUSES.has(status) && renewal?.autoRenewStatus === 1,
+  };
+  return { chain, productId: tx.productId };
+}
+
+const supportedNotifications = new Set([
+  "SUBSCRIBED", "DID_RENEW", "ONE_TIME_CHARGE", "OFFER_REDEEMED", "DID_FAIL_TO_RENEW",
+  "DID_CHANGE_RENEWAL_STATUS", "EXPIRED", "GRACE_PERIOD_EXPIRED", "REFUND", "REVOKE",
+]);
+
+class OwnerChanged extends Error {}
+
+function retryable(error: unknown): boolean {
+  if (error instanceof OwnerChanged) return true;
+  if (typeof error !== "object" || !error) return false;
+  const cause = "cause" in error && error.cause ? error.cause : error;
+  return typeof cause === "object" && cause !== null && "code" in cause &&
+    ["ER_LOCK_DEADLOCK", "ER_LOCK_WAIT_TIMEOUT", "ER_DUP_ENTRY"].includes(String(cause.code));
+}
+
+/** 先找用户再加用户行锁，与兑换码、账号注销的顺序一致。加锁前后发生首次绑定则重试。 */
+async function lockAppleOwner(tx: AppleTransaction, incoming: AppleChain, sessionId?: string) {
+  const { originalTransactionId: original, appAccountToken: account } = incoming;
+  const onChain = eq(appleSubscription.originalTransactionId, original);
+  const onLegacy = eq(userEntitlement.externalSubId, original);
+  const [hint] = await tx.select({ userId: appleSubscription.userId }).from(appleSubscription).where(onChain);
+  const [legacyHint] = await tx.select({ userId: userEntitlement.userId }).from(userEntitlement).where(onLegacy);
+  const userId = incoming.userId ?? hint?.userId ?? legacyHint?.userId ?? null;
+  if (userId) {
+    if (account !== appleAccountToken(userId)) rejectOwnership();
+    const [owner] = await tx.select({ deletedAt: user.deletedAt, deletionRequestedAt: user.deletionRequestedAt })
+      .from(user).where(eq(user.id, userId)).for("update");
+    // 客户端提交期间可能退出或申请注销。Apple 独立通知仍须在冷静期处理退款。
+    if (incoming.userId !== null) {
+      const [active] = owner && !owner.deletedAt && !owner.deletionRequestedAt && sessionId
+        ? await tx.select({ id: session.id }).from(session)
+          .where(activeSessionForUser(userId, sessionId)).for("update")
+        : [];
+      if (!active) throw new EntitlementError("登录已失效，请重新登录", "SESSION_EXPIRED", 401);
+    } else if (!owner || owner.deletedAt) {
+      throw new EntitlementError("账号不存在", "USER_NOT_FOUND", 404);
+    }
+  }
+  const [previous] = await tx.select().from(appleSubscription).where(onChain).for("update");
+  const [legacy] = await tx.select({ userId: userEntitlement.userId })
+    .from(userEntitlement).where(onLegacy).for("update");
+  if (!incoming.userId && (previous?.userId ?? legacy?.userId ?? null) !== userId) throw new OwnerChanged();
+  if ((legacy && legacy.userId !== userId) || (previous && (
+      previous.environment !== incoming.environment || previous.appAccountToken !== account ||
+      (previous.userId && previous.userId !== userId)))) rejectOwnership();
+  const [existing] = await tx.select({ original: appleSubscription.originalTransactionId })
+    .from(appleSubscription).where(eq(appleSubscription.transactionId, incoming.transactionId)).for("update");
+  if (existing && existing.original !== original) rejectOwnership();
+  if (previous?.transactionId === incoming.transactionId &&
+      (previous.plan !== incoming.plan || previous.purchaseDate.getTime() !== incoming.purchaseDate.getTime() ||
+       previous.expiresDate?.getTime() !== incoming.expiresDate?.getTime())) {
+    throw new EntitlementError("同一交易的静态字段不一致", "APPLE_TRANSACTION_MISMATCH", 400);
+  }
+  return { previous, userId };
+}
+
+/** 历史库只有权益快照，无法从原始订单号推断当前交易号。只采信匹配账期或确证的新购。 */
+function mayAdoptLegacy(current: UserEntitlementRow, incoming: AppleChain, now: Date): boolean {
+  const same = current.externalSubId === incoming.originalTransactionId && current.plan === incoming.plan &&
+    current.currentPeriodEnd?.getTime() === incoming.expiresDate?.getTime();
+  if (current.status === "revoked") {
+    return (same && incoming.status === "revoked") || incoming.purchaseDate > current.updatedAt;
+  }
+  if (computeEntitlementState(current, now).isPro) return same;
+  const end = current.currentPeriodEnd;
+  if (!end || end > now) return false;
+  // 商店有时会在旧账期结束前扣续订款。只有同一原始订单且确证续至更晚日期才接受。
+  return incoming.purchaseDate >= end ||
+    (current.externalSubId === incoming.originalTransactionId && incoming.purchaseDate > current.updatedAt &&
+      incoming.expiresDate !== null && incoming.expiresDate > end && incoming.expiresDate > now);
+}
+
+/** 旧版通知只有审计流水，不能靠新表为空推断从未退款。旧记录只读，不回填签名时间。 */
+async function hadLegacyRefund(tx: AppleTransaction, chain: AppleChain) {
+  const owner = chain.userId ? eq(subscriptionEvent.userId, chain.userId) : undefined;
+  const [refund] = await tx.select({ id: subscriptionEvent.id })
+    .from(subscriptionEvent)
+    .where(and(
+      or(owner, isNull(subscriptionEvent.userId)),
+      eq(subscriptionEvent.source, "app_store"),
+      or(eq(subscriptionEvent.eventType, "REFUND"), like(subscriptionEvent.eventType, "REFUND:%"),
+        eq(subscriptionEvent.eventType, "REVOKE"), like(subscriptionEvent.eventType, "REVOKE:%")),
+      sql`${subscriptionEvent.rawSummary} ->> '$.transactionId' = ${chain.transactionId}`,
+      sql`${subscriptionEvent.rawSummary} ->> '$.originalTransactionId' = ${chain.originalTransactionId}`,
+      sql`coalesce(nullif(${subscriptionEvent.rawSummary} ->> '$.environment', 'null'), ${chain.environment}) = ${chain.environment}`,
+    )).limit(1);
+  return Boolean(refund);
+}
+
+async function applyAppleChain(tx: AppleTransaction, incoming: AppleChain, previous?: AppleChain) {
+  const { userId } = incoming;
+  const now = new Date();
+  const [current] = userId ? await tx.select().from(userEntitlement)
+    .where(eq(userEntitlement.userId, userId)).for("update") : [];
+  const chains = userId ? await tx.select().from(appleSubscription)
+    .where(eq(appleSubscription.userId, userId)).for("update") : [];
+  const currentChain = chains.find((chain) => chain.originalTransactionId === current?.externalSubId);
+  const legacy = current?.source === "app_store" && !currentChain;
+  // 旧库只保留一份展示快照。买断和独立周期可同时存在，不能因当前展示另一方案就跳过入账。
+  const independent = legacy && current.status !== "revoked" &&
+    current.externalSubId !== incoming.originalTransactionId &&
+    (current.plan === "pro_lifetime") !== (incoming.plan === "pro_lifetime");
+  if (legacy && !independent && !mayAdoptLegacy(current, incoming, now)) {
+    if (current.externalSubId === incoming.originalTransactionId && current.currentPeriodEnd &&
+        current.currentPeriodEnd > now && incoming.expiresDate && incoming.expiresDate > current.currentPeriodEnd &&
+        incoming.purchaseDate > current.updatedAt && ACTIVE_ENTITLEMENT_STATUSES.has(incoming.status)) {
+      throw new EntitlementError("原账期尚未结束，请稍后重试续期", "APPLE_RENEWAL_PENDING", 503);
+    }
+    return;
+  }
+  if (legacy && !incoming.renewalSignedDate && current.externalSubId === incoming.originalTransactionId &&
+      ACTIVE_ENTITLEMENT_STATUSES.has(incoming.status)) {
+    incoming.autoRenew = current.autoRenew;
+  }
+  const next = { ...advanceAppleChain(previous, incoming, now), userId };
+  // 先到通知可能比认领它的客户端票据更晚，以实际候选交易核对旧退款。
+  if (next.status !== "revoked" && (previous?.transactionId !== next.transactionId || !previous.userId) &&
+      await hadLegacyRefund(tx, next)) return;
+  if (previous && previous.transactionId !== incoming.transactionId && next.transactionId !== incoming.transactionId &&
+      previous.status !== "revoked" && previous.plan === "pro_yearly" && incoming.plan === "pro_monthly" &&
+      incoming.purchaseDate > previous.purchaseDate && ACTIVE_ENTITLEMENT_STATUSES.has(incoming.status)) {
+    // 短期改购可能早于年费退款送达。回滚本次通知幂等键，让 Apple 或未完结订单稍后重投。
+    throw new EntitlementError("正在核对上次购买的退款状态，请稍后重试", "APPLE_REPLACEMENT_PENDING", 503);
+  }
+  if (previous) {
+    await tx.update(appleSubscription).set(next)
+      .where(eq(appleSubscription.originalTransactionId, next.originalTransactionId));
+  } else {
+    await tx.insert(appleSubscription).values(next);
+  }
+  // 通知先于客户端到达时保存已验证的交易链。只有本人首次验签才能建立用户绑定。
+  if (!userId) return;
+  // 被退款的买断不能挤掉仍有效的旧年费。旧买断撤销时会重新选出已经核验的有效周期。
+  if (independent && computeEntitlementState(current, now).isPro &&
+      (current.plan === "pro_lifetime" || next.status !== "active")) return;
+
+  // 管理员撤权会保留原支付来源。每次计算都剔除撤权前购买的链，避免后续改购时旧终身权益复活。
+  const [manual] = await tx.select({ at: subscriptionEvent.createdAt }).from(subscriptionEvent)
+    .where(and(eq(subscriptionEvent.userId, userId), eq(subscriptionEvent.source, "admin_grant"),
+      eq(subscriptionEvent.eventType, "ADMIN_REVOKE")))
+    .orderBy(desc(subscriptionEvent.createdAt)).limit(1).for("update");
+  const blockedUntil = current?.status === "revoked" && currentChain?.status !== "revoked"
+    ? current.updatedAt : manual?.at;
+  const candidates = [...chains.filter((chain) => chain.originalTransactionId !== next.originalTransactionId), next];
+  const chosen = selectAppleChain(candidates.filter((item) => !blockedUntil || item.purchaseDate > blockedUntil),
+    now, current?.externalSubId);
+  if (!chosen) return;
+  if (current && current.source !== "app_store") {
+    // 不能用无关的退款/过期交易覆盖人工授权或兑换码延长的权益。
+    if (current.status === "revoked" && chosen.purchaseDate <= current.updatedAt) return;
+    if (computeEntitlementState(current, now).isPro) {
+      if (current.source !== "promo_code" || current.plan === "pro_lifetime" ||
+          !ACTIVE_ENTITLEMENT_STATUSES.has(chosen.status) ||
+          (chosen.currentPeriodEnd && current.currentPeriodEnd && chosen.currentPeriodEnd <= current.currentPeriodEnd)) return;
+    }
+  }
+  const trialUsedAt = current?.trialUsedAt ?? (chosen.status === "trialing" ? chosen.purchaseDate : null);
+  if (current && current.source === "app_store" && current.externalSubId === chosen.originalTransactionId &&
+      current.plan === chosen.plan && current.status === chosen.status && current.autoRenew === chosen.autoRenew &&
+      current.currentPeriodEnd?.getTime() === chosen.currentPeriodEnd?.getTime() &&
+      current.trialUsedAt?.getTime() === trialUsedAt?.getTime()) return;
+  const patch = {
+    source: "app_store" as const,
+    externalSubId: chosen.originalTransactionId,
+    plan: chosen.plan,
+    status: chosen.status,
+    currentPeriodEnd: chosen.currentPeriodEnd,
+    autoRenew: chosen.autoRenew,
+    trialUsedAt,
+    updatedAt: now,
+  };
+  if (current) {
+    await tx.update(userEntitlement).set(patch).where(eq(userEntitlement.userId, userId));
+  } else {
+    await tx.insert(userEntitlement).values({ userId, ...patch });
+  }
+}
+
+async function saveAppleEvent(
+  environment: StoreEnvironment, chain: AppleChain | null, source: { sessionId: string } | { notification: Notification },
+) {
+  const notification = "notification" in source ? source.notification : undefined;
+  const sessionId = "sessionId" in source ? source.sessionId : undefined;
+  const key = notification ? `apple_notif:${notification.notificationUUID}` :
+    `apple_${chain?.status === "revoked" ? "refund" : "tx"}:${chain?.transactionId}`;
+  const kind = notification ? [notification.notificationType, notification.subtype].filter(Boolean).join(":") :
+    chain?.status === "revoked" ? "REFUND" : "PURCHASE_VERIFY";
+
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await db.transaction(async (tx) => {
+        try {
+          await assertAppleLedger(tx, environment);
+        } catch {
+          throw new EntitlementError("当前商店账本不可用，请稍后重试", "STORE_LEDGER_UNAVAILABLE", 503);
+        }
+        const { previous, userId } = chain ? await lockAppleOwner(tx, chain, sessionId) : { previous: undefined, userId: null };
+        const [prior] = await tx.select().from(subscriptionEvent)
+          .where(eq(subscriptionEvent.externalEventId, key)).for("update");
+        if (prior) {
+          if (prior.userId && prior.userId !== userId) rejectOwnership();
+          if (prior.rawSummary?.environment && prior.rawSummary.environment !== environment) rejectOwnership();
+          if (notification) return { duplicate: true, recorded: false };
+          if (prior.rawSummary?.originalTransactionId !== chain?.originalTransactionId) rejectOwnership();
+        } else {
+          await tx.insert(subscriptionEvent).values({
+            id: randomUUID(), userId, source: "app_store", externalEventId: key, eventType: kind.slice(0, 64),
+            rawSummary: {
+              environment, originalTransactionId: chain?.originalTransactionId ?? null,
+              transactionId: chain?.transactionId ?? null, plan: chain?.plan ?? null,
+              signedDate: chain?.signedDate.getTime() ?? notification?.signedDate,
+              purchaseDate: chain?.purchaseDate.getTime() ?? null,
+              revocationDate: chain?.revocationDate?.getTime() ?? null,
+              notificationType: notification?.notificationType ?? null,
+              subtype: notification?.subtype ?? null, isTrial: chain?.status === "trialing",
+            },
+          });
+        }
+        if (chain && prior?.eventType !== "REFUND" && (!notification || supportedNotifications.has(notification.notificationType))) {
+          await applyAppleChain(tx, { ...chain, userId }, previous);
+        }
+        // 审计流水和当前展示方案都不能证明这笔订单已入账。锁内回读避免用别的订单完结本单。
+        let recorded = false;
+        if (!notification && chain && userId) {
+          const [entry] = await tx.select({ status: appleSubscription.status }).from(appleSubscription)
+            .where(and(eq(appleSubscription.userId, userId),
+              eq(appleSubscription.originalTransactionId, chain.originalTransactionId),
+              eq(appleSubscription.transactionId, chain.transactionId),
+              eq(appleSubscription.environment, environment),
+              eq(appleSubscription.appAccountToken, chain.appAccountToken),
+              eq(appleSubscription.plan, chain.plan))).for("share");
+          recorded = !!entry && (entry.status === "revoked") === (chain.status === "revoked");
+        }
+        return { duplicate: Boolean(prior), recorded };
+      });
+    } catch (error) {
+      if (!retryable(error) || attempt >= 2) throw error;
+    }
+  }
+}
+
+export async function verifyApplePurchaseForUser(
+  userId: string, sessionId: string, input: VerificationInput,
+) {
+  const environment = storeEnvironment();
+  const { chain, productId } = readAppleChain(input, environment, userId);
+  const { recorded } = await saveAppleEvent(environment, chain, { sessionId });
+  return {
+    ...await getEntitlementSnapshotForUser(userId),
+    appleTransaction: {
+      transactionId: chain.transactionId,
+      originalTransactionId: chain.originalTransactionId,
+      environment, productId, revoked: chain.status === "revoked", recorded,
+    },
+  };
+}
+
 export async function handleAppleWebhookNotification(
   signedPayload: string,
-  customVerifier?: AppleJwsVerifier,
 ): Promise<{ ok: true; duplicate?: boolean; handledType: string }> {
-  const verifier: AppleJwsVerifier = customVerifier ?? ((jws) => verifyStoreKitJws(jws));
-  const notification = verifier<AppleNotificationV2Payload>(signedPayload);
-
-  if (!notification?.notificationUUID || !notification?.notificationType) {
-    throw new EntitlementError("Apple 通知载荷缺少必要字段", "INVALID_APPLE_NOTIFICATION", 400);
+  const environment = storeEnvironment();
+  const parsed = notificationSchema.safeParse(verifyStoreKitJws(signedPayload));
+  if (!parsed.success) {
+    throw new EntitlementError("Apple 通知载荷字段不完整", "INVALID_APPLE_NOTIFICATION", 400);
   }
-
+  const notification = parsed.data;
+  const { notificationType, data } = notification;
+  const test = notificationType === "TEST";
   assertAppleBundleIdMatch({
-    actualBundleId: notification.data?.bundleId,
-    expectedBundleId: process.env.APPLE_BUNDLE_ID,
-    allowMissing: notification.notificationType === "TEST",
-    errorMessage: "Apple 通知 Bundle ID 不匹配",
+    actualBundleId: data?.bundleId, expectedBundleId: process.env.APPLE_BUNDLE_ID, allowMissing: test,
   });
-
-  const txInfo = notification.data?.signedTransactionInfo
-    ? verifier<StoreKitTransactionPayload>(notification.data.signedTransactionInfo)
-    : null;
-  if (txInfo?.bundleId) {
-    assertAppleBundleIdMatch({
-      actualBundleId: txInfo.bundleId,
-      expectedBundleId: process.env.APPLE_BUNDLE_ID,
-      errorMessage: "Apple 通知交易凭证 Bundle ID 不匹配",
-    });
+  if (!test || data?.environment !== undefined) assertEnvironment(data?.environment, environment);
+  if (!data?.signedTransactionInfo && (supportedNotifications.has(notificationType) || data?.signedRenewalInfo)) {
+    throw new EntitlementError("Apple 通知缺少交易凭证", "INVALID_APPLE_NOTIFICATION", 400);
   }
-  const renewalInfo = notification.data?.signedRenewalInfo
-    ? verifier<StoreKitRenewalPayload>(notification.data.signedRenewalInfo)
-    : null;
-
-  const originalTransactionId =
-    txInfo?.originalTransactionId ?? renewalInfo?.originalTransactionId ?? null;
-  const eventKey = `apple_notif:${notification.notificationUUID}`;
-
-  return db.transaction(async (tx) => {
-    const [existingEvent] = await tx
-      .select({ id: subscriptionEvent.id })
-      .from(subscriptionEvent)
-      .where(eq(subscriptionEvent.externalEventId, eventKey));
-    if (existingEvent) {
-      return { ok: true as const, duplicate: true, handledType: notification.notificationType };
-    }
-
-    // 仅凭唯一约束 externalSubId 定位用户，避免用户核销兑换码将 source 变更为 promo_code 后 Webhook 失配
-    const [ent] = originalTransactionId
-      ? await tx
-          .select()
-          .from(userEntitlement)
-          .where(eq(userEntitlement.externalSubId, originalTransactionId))
-          .for("update")
-      : [];
-
-    await tx.insert(subscriptionEvent).values({
-      id: randomUUID(),
-      userId: ent?.userId ?? null,
-      source: "app_store",
-      externalEventId: eventKey,
-      eventType: notification.subtype
-        ? `${notification.notificationType}:${notification.subtype}`
-        : notification.notificationType,
-      rawSummary: {
-        notificationType: notification.notificationType,
-        subtype: notification.subtype ?? null,
-        originalTransactionId,
-        transactionId: txInfo?.transactionId ?? null,
-        productId: txInfo?.productId ?? renewalInfo?.productId ?? null,
-      },
-    });
-
-    if (!ent) {
-      return { ok: true as const, handledType: notification.notificationType };
-    }
-
-    const patch = computeAppleWebhookEntitlementPatch({
-      current: ent,
-      notification,
-      txInfo,
-      renewalInfo,
-    });
-    if (!patch) {
-      return { ok: true as const, handledType: notification.notificationType };
-    }
-
-    await tx
-      .update(userEntitlement)
-      .set(patch)
-      .where(eq(userEntitlement.userId, ent.userId));
-
-    return { ok: true as const, handledType: notification.notificationType };
-  });
+  const chain = data?.signedTransactionInfo ? readAppleChain({
+    signedTransactionInfo: data.signedTransactionInfo, signedRenewalInfo: data.signedRenewalInfo,
+  }, environment, null, notification).chain : null;
+  const { duplicate } = await saveAppleEvent(environment, chain, { notification });
+  return { ok: true, handledType: notificationType, ...(duplicate ? { duplicate } : {}) };
 }

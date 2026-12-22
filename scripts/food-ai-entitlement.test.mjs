@@ -435,9 +435,13 @@ test("Pro 会员权益：状态机精准覆盖试用、宽限期、自动过期�
   );
 
   // 商品标识映射与非法 JWS 拦截
-  assert.equal(mapAppleProductIdToPlan("com.bodytrace.pro.monthly"), "pro_monthly");
-  assert.equal(mapAppleProductIdToPlan("com.bodytrace.pro.yearly"), "pro_yearly");
-  assert.equal(mapAppleProductIdToPlan("com.bodytrace.pro.lifetime"), "pro_lifetime");
+  assert.throws(
+    () => mapAppleProductIdToPlan("com.bodytrace.pro.monthly"),
+    (err) => err instanceof EntitlementError && err.code === "UNKNOWN_PRODUCT_ID",
+  );
+  assert.equal(mapAppleProductIdToPlan("com.aigcwe.bodytrace.pro.monthly"), "pro_monthly");
+  assert.equal(mapAppleProductIdToPlan("com.aigcwe.bodytrace.pro.yearly"), "pro_yearly");
+  assert.equal(mapAppleProductIdToPlan("com.aigcwe.bodytrace.pro.lifetime"), "pro_lifetime");
   assert.throws(
     () => verifyStoreKitJws("not-a-jws"),
     (err) => err instanceof EntitlementError && err.code === "INVALID_JWS_FORMAT",

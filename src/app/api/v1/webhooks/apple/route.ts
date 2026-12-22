@@ -2,6 +2,7 @@
  * POST /api/v1/webhooks/apple
  * Apple App Store Server Notifications V2 异步通知接收端点（JWS 离线证书链验签 + notificationUUID 幂等处理）。
  */
+import { readAppleRequest } from "@/lib/apple-store";
 import { invalidBody } from "@/lib/api-auth";
 import {
   appleWebhookBodySchema,
@@ -10,7 +11,9 @@ import {
 } from "@/services/entitlement";
 
 export async function POST(request: Request) {
-  const parsed = appleWebhookBodySchema.safeParse(await request.json().catch(() => null));
+  const body = await readAppleRequest(request);
+  if (body instanceof Response) return body;
+  const parsed = appleWebhookBodySchema.safeParse(body);
   if (!parsed.success) return invalidBody(parsed.error);
 
   try {

@@ -1,26 +1,22 @@
+import { createAppleHarness, createTestCertChain, signStoreKitJws, appleFixtures } from "./lib/apple-store-fixture.mjs";
 import assert from "node:assert/strict";
 import * as crypto from "node:crypto";
-import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import vm from "node:vm";
 import * as orm from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql-proxy";
 import { require as requireTs } from "tsx/cjs/api";
-import ts from "typescript";
-import { z } from "zod";
 
 // 为导入包含 src/db/index.ts 的服务模块提供惰性连接池配置（纯逻辑单测不发起真实 TCP 连接）
-process.env.DATABASE_URL ??= "mysql://unit_test:unit_test@127.0.0.1:3306/bodytrace_unit_test";
+process.env.DATABASE_URL = "mysql://unit_test:unit_test@127.0.0.1:3306/bodytrace_unit_test";
 
+const appleStore = requireTs("../src/lib/apple-store.ts", import.meta.url);
 const schema = requireTs("../src/db/schema.ts", import.meta.url);
 const {
   appleVerifyInputSchema,
   assertAppleBundleIdMatch,
-  computeAppleWebhookEntitlementPatch,
   EntitlementError,
   mapAppleProductIdToPlan,
-  resolveVerifiedAutoRenew,
   verifyStoreKitJws,
 } = requireTs("../src/services/entitlement.ts", import.meta.url);
 
@@ -30,193 +26,28 @@ test.after(async () => {
   }
 });
 
-/* ==================== 纯 node:crypto EC P-256 X.509 证书链与 JWS 构造工具 ==================== */
-
-function derLength(length) {
-  if (length < 0x80) return Buffer.from([length]);
-  const bytes = [];
-  let n = length;
-  while (n > 0) {
-    bytes.unshift(n & 0xff);
-    n >>= 8;
-  }
-  return Buffer.from([0x80 | bytes.length, ...bytes]);
-}
-
-function derTag(tag, content) {
-  return Buffer.concat([Buffer.from([tag]), derLength(content.length), content]);
-}
-
-function derSequence(...items) {
-  return derTag(0x30, Buffer.concat(items));
-}
-
-function derSet(...items) {
-  return derTag(0x31, Buffer.concat(items));
-}
-
-function derInteger(value) {
-  let n = BigInt(value);
-  if (n === 0n) return derTag(0x02, Buffer.from([0x00]));
-  const bytes = [];
-  while (n > 0n) {
-    bytes.unshift(Number(n & 0xffn));
-    n >>= 8n;
-  }
-  if (bytes[0] & 0x80) bytes.unshift(0x00);
-  return derTag(0x02, Buffer.from(bytes));
-}
-
-function derOid(oid) {
-  const parts = oid.split(".").map(Number);
-  const bytes = [40 * parts[0] + parts[1]];
-  for (let i = 2; i < parts.length; i += 1) {
-    let val = parts[i];
-    const encoded = [val & 0x7f];
-    val >>= 7;
-    while (val > 0) {
-      encoded.unshift((val & 0x7f) | 0x80);
-      val >>= 7;
-    }
-    bytes.push(...encoded);
-  }
-  return derTag(0x06, Buffer.from(bytes));
-}
-
-function derUtf8String(text) {
-  return derTag(0x0c, Buffer.from(text, "utf8"));
-}
-
-function derBitString(content) {
-  return derTag(0x03, Buffer.concat([Buffer.from([0x00]), content]));
-}
-
-function derTime(date) {
-  const pad = (v) => String(v).padStart(2, "0");
-  const year = date.getUTCFullYear();
-  const body =
-    pad(date.getUTCMonth() + 1) +
-    pad(date.getUTCDate()) +
-    pad(date.getUTCHours()) +
-    pad(date.getUTCMinutes()) +
-    pad(date.getUTCSeconds()) +
-    "Z";
-  if (year >= 1950 && year <= 2049) {
-    return derTag(0x17, Buffer.from(String(year).slice(-2) + body, "ascii"));
-  }
-  return derTag(0x18, Buffer.from(String(year) + body, "ascii"));
-}
-
-function derName(commonName) {
-  return derSequence(derSet(derSequence(derOid("2.5.4.3"), derUtf8String(commonName))));
-}
-
-/** 使用 node:crypto 动态签发真实 X.509 v3 EC P-256 证书（ecdsa-with-SHA256）。 */
-function issueEcP256Cert({
-  subjectCN,
-  issuerCN,
-  publicKey,
-  issuerPrivateKey,
-  serial,
-  notBefore,
-  notAfter,
-}) {
-  const ecdsaSha256Alg = derSequence(derOid("1.2.840.10045.4.3.2"));
-  const spkiDer = publicKey.export({ type: "spki", format: "der" });
-  const tbs = derSequence(
-    derTag(0xa0, derInteger(2)), // v3
-    derInteger(serial),
-    ecdsaSha256Alg,
-    derName(issuerCN),
-    derSequence(derTime(notBefore), derTime(notAfter)),
-    derName(subjectCN),
-    spkiDer,
-  );
-  const signatureDer = crypto.sign("sha256", tbs, issuerPrivateKey);
-  const certDer = derSequence(tbs, ecdsaSha256Alg, derBitString(signatureDer));
-  return {
-    der: certDer,
-    base64: certDer.toString("base64"),
-    x509: new crypto.X509Certificate(certDer),
-  };
-}
-
-/** 构造三级 EC P-256 证书链（Root -> Intermediate -> Leaf），各证书有效期可独立定制。 */
-function createTestCertChain(windows = {}) {
-  const defaultFrom = new Date("2026-01-01T00:00:00.000Z");
-  const defaultTo = new Date("2027-01-01T00:00:00.000Z");
-
-  const rootKeys = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  const interKeys = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  const leafKeys = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-
-  const root = issueEcP256Cert({
-    subjectCN: "BodyTrace Test Apple Root CA",
-    issuerCN: "BodyTrace Test Apple Root CA",
-    publicKey: rootKeys.publicKey,
-    issuerPrivateKey: rootKeys.privateKey,
-    serial: 1,
-    notBefore: windows.root?.notBefore ?? defaultFrom,
-    notAfter: windows.root?.notAfter ?? defaultTo,
-  });
-
-  const intermediate = issueEcP256Cert({
-    subjectCN: "BodyTrace Test Apple Intermediate CA",
-    issuerCN: "BodyTrace Test Apple Root CA",
-    publicKey: interKeys.publicKey,
-    issuerPrivateKey: rootKeys.privateKey,
-    serial: 2,
-    notBefore: windows.intermediate?.notBefore ?? defaultFrom,
-    notAfter: windows.intermediate?.notAfter ?? defaultTo,
-  });
-
-  const leaf = issueEcP256Cert({
-    subjectCN: "BodyTrace Test StoreKit Leaf",
-    issuerCN: "BodyTrace Test Apple Intermediate CA",
-    publicKey: leafKeys.publicKey,
-    issuerPrivateKey: interKeys.privateKey,
-    serial: 3,
-    notBefore: windows.leaf?.notBefore ?? defaultFrom,
-    notAfter: windows.leaf?.notAfter ?? defaultTo,
-  });
-
-  return {
-    root,
-    intermediate,
-    leaf,
-    leafPrivateKey: leafKeys.privateKey,
-    x5c: [leaf.base64, intermediate.base64, root.base64],
-    allowedRootFingerprints: new Set([root.x509.fingerprint256.toUpperCase()]),
-  };
-}
-
-function signStoreKitJws(payload, leafPrivateKey, x5c, headerExtra = {}) {
-  const headerB64 = Buffer.from(
-    JSON.stringify({ alg: "ES256", x5c, ...headerExtra }),
-    "utf8",
-  ).toString("base64url");
-  const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const signingInput = `${headerB64}.${payloadB64}`;
-  const sig = crypto.sign("sha256", Buffer.from(signingInput, "utf8"), {
-    key: leafPrivateKey,
-    dsaEncoding: "ieee-p1363",
-  });
-  return `${signingInput}.${sig.toString("base64url")}`;
-}
-
 /* ==================== 内存 SQLite + Drizzle 沙箱夹具（真实执行服务事务逻辑） ==================== */
 
 function createEntitlementServiceHarness(t, envOverrides = {}) {
   const sqlite = new DatabaseSync(":memory:");
   t.after(() => sqlite.close());
 
-  for (const key of ["user", "userEntitlement", "subscriptionEvent", "promoCode", "aiConsent"]) {
+  for (const key of ["user", "session", "userEntitlement", "subscriptionEvent", "promoCode", "aiConsent", "appleSubscription", "appleStoreLedger"]) {
     const table = schema[key];
     const cols = Object.values(orm.getTableColumns(table)).map((col) => `"${col.name}"`);
     sqlite.exec(`CREATE TABLE "${orm.getTableName(table)}" (${cols.join(", ")})`);
   }
 
+  sqlite.function("UTC_TIMESTAMP", (precision) => new Date().toISOString().slice(0, 20 + Number(precision)).replace("T", " "));
   sqlite.exec(`
+    INSERT INTO bodytrace_session(id, user_id, expires_at)
+      VALUES ('sid-user-a','user-a','2099-12-31'), ('sid-user-b','user-b','2099-12-31');
+    CREATE UNIQUE INDEX event_key ON bodytrace_subscription_event(external_event_id);
+    CREATE UNIQUE INDEX original_tx ON bodytrace_apple_subscription(original_transaction_id);
+    CREATE UNIQUE INDEX apple_tx ON bodytrace_apple_subscription(transaction_id);
+    CREATE UNIQUE INDEX member ON bodytrace_user_entitlement(user_id);
+    CREATE UNIQUE INDEX owner ON bodytrace_user_entitlement(external_sub_id);
+    INSERT INTO bodytrace_apple_store_ledger(id, environment) VALUES (1, 'Production');
     INSERT INTO "bodytrace_user"("id", "name", "email", "email_verified")
       VALUES ('user-a', '林小满', 'a@example.com', 1),
              ('user-b', '周小川', 'b@example.com', 1);
@@ -234,7 +65,7 @@ function createEntitlementServiceHarness(t, envOverrides = {}) {
 
   const db = drizzle(async (query, params, method) => {
     const plain = query
-      .replace(/\s+for update$/i, "")
+      .replace(/\s+for (?:update|share)$/i, "")
       .replace(/\s+on duplicate key update[\s\S]*$/i, " on conflict do nothing")
       .replace(/,\s*default(?=[,\s)])/gi, ", null");
     const bound = params.map(normalizeParam);
@@ -244,10 +75,16 @@ function createEntitlementServiceHarness(t, envOverrides = {}) {
       return { rows: [{ insertId: info.lastInsertRowid, affectedRows: info.changes }] };
     }
     stmt.setReturnArrays(true);
-    return { rows: stmt.all(...bound) };
+    // mysql2 直接按 JSON 列解码，SQLite 代理需显式还原该驱动行为。
+    const summary = stmt.columns().findIndex((column) => column.name === "raw_summary");
+    const rows = stmt.all(...bound);
+    if (summary >= 0) for (const row of rows) if (row[summary]) row[summary] = JSON.parse(row[summary]);
+    return { rows };
   });
 
-  db.transaction = async (run) => {
+  // 单连接内存测试库按提交顺序串行；并发场景分别覆盖两种到达顺序。
+  let queue = Promise.resolve();
+  const transaction = async (run) => {
     sqlite.exec("BEGIN");
     try {
       const res = await run(db);
@@ -259,53 +96,12 @@ function createEntitlementServiceHarness(t, envOverrides = {}) {
     }
   };
 
-  const rawSource = readFileSync(
-    new URL("../src/services/entitlement.ts", import.meta.url),
-    "utf8",
-  );
-  const { outputText } = ts.transpileModule(rawSource, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  });
-
-  const env = {
-    APPLE_BUNDLE_ID: "com.aigcwe.bodytrace",
-    APPLE_PRODUCT_MONTHLY: "com.aigcwe.bodytrace.pro.monthly",
-    APPLE_PRODUCT_YEARLY: "com.aigcwe.bodytrace.pro.yearly",
-    APPLE_PRODUCT_LIFETIME: "com.aigcwe.bodytrace.pro.lifetime",
-    ...envOverrides,
+  db.transaction = (run) => {
+    const next = queue.then(() => transaction(run));
+    queue = next.catch(() => {});
+    return next;
   };
-
-  const modules = {
-    "node:crypto": crypto,
-    "drizzle-orm": orm,
-    zod: { z },
-    "@/db": { db },
-    "@/db/schema": schema,
-    "./ai-quota": {
-      getAiQuotaSnapshot: async (_userId, isPro) => ({
-        vision: { dailyLimit: isPro ? 80 : 10, usedToday: 0, remaining: isPro ? 80 : 10 },
-        text: { dailyLimit: isPro ? 150 : 20, usedToday: 0, remaining: isPro ? 150 : 20 },
-      }),
-    },
-  };
-
-  const exportsObj = {};
-  vm.runInNewContext(outputText, {
-    exports: exportsObj,
-    module: { exports: exportsObj },
-    Buffer,
-    Date,
-    Set,
-    Map,
-    URL,
-    process: { env },
-    require(id) {
-      if (!(id in modules)) throw new Error(`未提供测试依赖模块: ${id}`);
-      return modules[id];
-    },
-  });
-
-  return { sqlite, env, service: exportsObj };
+  return { sqlite, ...createAppleHarness(db, envOverrides) };
 }
 
 /* ==================== 1. verifyStoreKitJws 动态 EC P-256 证书链与全链有效期校验 ==================== */
@@ -483,427 +279,479 @@ test("mapAppleProductIdToPlan 与 appleVerifyInputSchema 覆盖正式商品 ID �
   );
 });
 
-test("纯辅助函数：严格 bundleId 校验、autoRenew 优先级回退与终身版防降级补丁计算", () => {
-  // 严格 bundleId：已配置 APPLE_BUNDLE_ID 时缺失或不相等均抛 400
-  assert.doesNotThrow(() =>
-    assertAppleBundleIdMatch({
-      actualBundleId: "com.aigcwe.bodytrace",
-      expectedBundleId: "com.aigcwe.bodytrace",
-    }),
-  );
-  assert.throws(
-    () =>
-      assertAppleBundleIdMatch({
-        actualBundleId: undefined,
-        expectedBundleId: "com.aigcwe.bodytrace",
-      }),
-    (err) => err instanceof EntitlementError && err.code === "BUNDLE_ID_MISMATCH" && err.httpStatus === 400,
-  );
-  assert.throws(
-    () =>
-      assertAppleBundleIdMatch({
-        actualBundleId: "com.other.app",
-        expectedBundleId: "com.aigcwe.bodytrace",
-      }),
-    (err) => err instanceof EntitlementError && err.code === "BUNDLE_ID_MISMATCH",
-  );
-  // TEST 通知允许无 bundleId，但若携带了错误的 bundleId 仍拒绝
-  assert.doesNotThrow(() =>
-    assertAppleBundleIdMatch({
-      actualBundleId: undefined,
-      expectedBundleId: "com.aigcwe.bodytrace",
-      allowMissing: true,
-    }),
-  );
-  assert.throws(
-    () =>
-      assertAppleBundleIdMatch({
-        actualBundleId: "com.other.app",
-        expectedBundleId: "com.aigcwe.bodytrace",
-        allowMissing: true,
-      }),
-    (err) => err instanceof EntitlementError && err.code === "BUNDLE_ID_MISMATCH",
-  );
-
-  // resolveVerifiedAutoRenew
-  const periodEnd = new Date("2027-01-01T00:00:00.000Z");
-  assert.equal(
-    resolveVerifiedAutoRenew({
-      plan: "pro_yearly",
-      status: "active",
-      renewalInfo: { autoRenewStatus: 0 },
-      current: { externalSubId: "orig-1", autoRenew: true, currentPeriodEnd: periodEnd },
-      originalTransactionId: "orig-1",
-      expiresAtDate: periodEnd,
-      isDuplicateTransaction: false,
-    }),
-    false,
-  );
-  assert.equal(
-    resolveVerifiedAutoRenew({
-      plan: "pro_yearly",
-      status: "active",
-      renewalInfo: null,
-      current: { externalSubId: "orig-1", autoRenew: false, currentPeriodEnd: periodEnd },
-      originalTransactionId: "orig-1",
-      expiresAtDate: periodEnd,
-      isDuplicateTransaction: true,
-    }),
-    false,
-  );
-  assert.equal(
-    resolveVerifiedAutoRenew({
-      plan: "pro_yearly",
-      status: "active",
-      renewalInfo: null,
-      current: { externalSubId: "orig-1", autoRenew: false, currentPeriodEnd: periodEnd },
-      originalTransactionId: "orig-1",
-      expiresAtDate: new Date("2028-01-01T00:00:00.000Z"),
-      isDuplicateTransaction: false,
-    }),
-    true,
-  );
-
-  // computeAppleWebhookEntitlementPatch：终身会员免疫旧周期 EXPIRED，但对终身 REFUND 正常吊销
-  const lifetimeRow = {
-    plan: "pro_lifetime",
-    status: "active",
-    source: "app_store",
-    currentPeriodEnd: null,
-    autoRenew: false,
-  };
-  assert.equal(
-    computeAppleWebhookEntitlementPatch({
-      current: lifetimeRow,
-      notification: { notificationType: "EXPIRED" },
-      txInfo: {
-        transactionId: "tx-old",
-        originalTransactionId: "orig-old",
-        productId: "com.aigcwe.bodytrace.pro.yearly",
-        expiresDate: Date.parse("2026-05-01T00:00:00.000Z"),
-      },
-    }),
-    null,
-  );
-  const lifetimeRefundPatch = computeAppleWebhookEntitlementPatch({
-    current: lifetimeRow,
-    notification: { notificationType: "REFUND" },
-    txInfo: {
-      transactionId: "tx-life",
-      originalTransactionId: "orig-life",
-      productId: "com.aigcwe.bodytrace.pro.lifetime",
-    },
-  });
-  assert.equal(lifetimeRefundPatch?.status, "revoked");
-  assert.equal(lifetimeRefundPatch?.autoRenew, false);
-});
-
-/* ==================== 3. verifyApplePurchaseForUser 全链路事务测试 ==================== */
-
-test("verifyApplePurchaseForUser：严格校验 bundleId、signedRenewalInfo 保真 autoRenew 及记录 appAccountToken", async (t) => {
-  const { sqlite, service } = createEntitlementServiceHarness(t);
+test("商店证书用途、签署时刻、固定信任锚与签名环境独立校验", () => {
+  const now = new Date("2026-06-15");
+  for (const role of ["leaf", "intermediate"]) {
+    const chain = createTestCertChain({ [role]: { signingPurpose: false } });
+    const input = signStoreKitJws({ signedDate: now.getTime() }, chain.leafPrivateKey, chain.x5c);
+    assert.throws(() => verifyStoreKitJws(input, { now, allowedRootFingerprints: chain.allowedRootFingerprints }),
+      { code: "INVALID_STORE_SIGNING_CHAIN" });
+  }
   const chain = createTestCertChain();
-  const futureMs = Date.now() + 30 * 24 * 60 * 60 * 1000;
-  const verifier = (jws) =>
-    service.verifyStoreKitJws(jws, {
-      now: new Date("2026-06-15T00:00:00.000Z"),
-      allowedRootFingerprints: chain.allowedRootFingerprints,
-    });
-
-  // 1) 缺失 bundleId 时必须返回 400 BUNDLE_ID_MISMATCH（封堵旧逻辑漏洞）
-  const missingBundleJws = signStoreKitJws(
-    {
-      transactionId: "tx-missing-bundle",
-      originalTransactionId: "orig-missing-bundle",
-      productId: "com.aigcwe.bodytrace.pro.yearly",
-      expiresDate: futureMs,
-    },
-    chain.leafPrivateKey,
-    chain.x5c,
-  );
-  await assert.rejects(
-    () =>
-      service.verifyApplePurchaseForUser(
-        "user-a",
-        { signedTransactionInfo: missingBundleJws },
-        verifier,
-      ),
-    (err) => err.code === "BUNDLE_ID_MISMATCH" && err.httpStatus === 400,
-  );
-
-  // 2) signedRenewalInfo 的 originalTransactionId 不匹配时返回 400
-  const txJws = signStoreKitJws(
-    {
-      transactionId: "tx-year-1",
-      originalTransactionId: "orig-year-1",
-      productId: "com.aigcwe.bodytrace.pro.yearly",
-      bundleId: "com.aigcwe.bodytrace",
-      appAccountToken: "550e8400-e29b-41d4-a716-446655440000",
-      expiresDate: futureMs,
-      environment: "Sandbox",
-    },
-    chain.leafPrivateKey,
-    chain.x5c,
-  );
-  const mismatchRenewalJws = signStoreKitJws(
-    { originalTransactionId: "orig-other", autoRenewStatus: 0 },
-    chain.leafPrivateKey,
-    chain.x5c,
-  );
-  await assert.rejects(
-    () =>
-      service.verifyApplePurchaseForUser(
-        "user-a",
-        { signedTransactionInfo: txJws, signedRenewalInfo: mismatchRenewalJws },
-        verifier,
-      ),
-    (err) => err.code === "RENEWAL_ORIGINAL_TX_MISMATCH" && err.httpStatus === 400,
-  );
-
-  // 3) 传入 signedRenewalInfo(autoRenewStatus=0) 恢复购买时，autoRenew 精准保持 false 且 rawSummary 记录 appAccountToken
-  const offRenewalJws = signStoreKitJws(
-    { originalTransactionId: "orig-year-1", autoRenewStatus: 0 },
-    chain.leafPrivateKey,
-    chain.x5c,
-  );
-  const firstRes = await service.verifyApplePurchaseForUser(
-    "user-a",
-    {
-      signedTransactionInfo: txJws,
-      signedRenewalInfo: offRenewalJws,
-      productId: "com.aigcwe.bodytrace.pro.yearly",
-    },
-    verifier,
-  );
-  assert.equal(firstRes.entitlement.isPro, true);
-  assert.equal(firstRes.entitlement.plan, "pro_yearly");
-  assert.equal(firstRes.entitlement.autoRenew, false);
-
-  const eventRow = sqlite
-    .prepare("SELECT raw_summary FROM bodytrace_subscription_event WHERE external_event_id = ?")
-    .get("apple_tx:tx-year-1");
-  const rawSummary = JSON.parse(eventRow.raw_summary);
-  assert.equal(rawSummary.appAccountToken, "550e8400-e29b-41d4-a716-446655440000");
-
-  // 4) 同一老交易在不传 signedRenewalInfo 的情况下再次验证，不得将已关闭的 autoRenew=false 误覆写回 true
-  const repeatRes = await service.verifyApplePurchaseForUser(
-    "user-a",
-    { signedTransactionInfo: txJws },
-    verifier,
-  );
-  assert.equal(repeatRes.entitlement.autoRenew, false);
-
-  // 5) 其他账号尝试提交同一 originalTransactionId 必须 409 拦截
-  await assert.rejects(
-    () => service.verifyApplePurchaseForUser("user-b", { signedTransactionInfo: txJws }, verifier),
-    (err) => err.code === "SUBSCRIPTION_BOUND_TO_OTHER_ACCOUNT" && err.httpStatus === 409,
-  );
+  const input = signStoreKitJws({ signedDate: now.getTime() }, chain.leafPrivateKey, chain.x5c);
+  const options = { allowedRootFingerprints: chain.allowedRootFingerprints };
+  assert.throws(() => verifyStoreKitJws(input, { now }), { code: "UNTRUSTED_ROOT_CA" });
+  assert.throws(() => verifyStoreKitJws(input, { ...options, now: new Date("2026-05-01") }), { code: "INVALID_SIGNED_DATE" });
+  assert.equal(verifyStoreKitJws(input, { ...options, now: new Date("2029-02-04") }).signedDate, now.getTime());
 });
 
-/* ==================== 4. Webhook V2 加固与兑换码叠加回归测试 ==================== */
+test("账号标识与 Swift、Flutter UUID v5 相同；商品、应用须精确匹配", () => {
+  assert.equal(appleStore.appleAccountToken("  user-001\n"), "2830a552-dd94-5cdf-91fc-b9730eab1705");
+  assert.equal(appleStore.appleAccountToken("你好🌿"), "5f306974-4b17-5875-a0e3-fd19d3e5d021");
+  for (const id of ["com.bodytrace.pro.yearly", "other.monthly", "premium.forever", "lifetime", "annual"]) {
+    assert.throws(() => mapAppleProductIdToPlan(id), { code: "UNKNOWN_PRODUCT_ID" });
+  }
+  assert.throws(() => assertAppleBundleIdMatch({}), { code: "BUNDLE_ID_MISMATCH" });
+  assert.throws(() => assertAppleBundleIdMatch({ actualBundleId: "wrong", allowMissing: true }), { code: "BUNDLE_ID_MISMATCH" });
+});
 
-test("handleAppleWebhookNotification：严格 bundleId、兑换码改写 source 后仍精准命中续期/退款、且终身版不被旧 EXPIRED 降级", async (t) => {
-  const { sqlite, service } = createEntitlementServiceHarness(t);
-  const nowMs = Date.now();
-  const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
-  const mockVerifier = (raw) => JSON.parse(raw);
+const day = 86_400_000;
+const now = Date.now() - 1000;
+const account = appleStore.appleAccountToken("user-a");
+const bundle = "com.aigcwe.bodytrace";
+const monthly = bundle + ".pro.monthly";
 
-  // 1) 非 TEST 通知缺失 bundleId -> 400 BUNDLE_ID_MISMATCH
-  await assert.rejects(
-    () =>
-      service.handleAppleWebhookNotification(
-        JSON.stringify({
-          notificationType: "DID_RENEW",
-          notificationUUID: "notif-missing-bundle",
-          data: {},
-        }),
-        mockVerifier,
-      ),
-    (err) => err.code === "BUNDLE_ID_MISMATCH" && err.httpStatus === 400,
-  );
+function scenario(t, environment = "Production") {
+  const harness = createEntitlementServiceHarness(t, { APPLE_STORE_ENVIRONMENT: environment });
+  const { service, sign, sqlite } = harness;
+  const { tx, renew, refund, newTx, lifetimeTx } = appleFixtures("user-a", environment, "10001", now);
+  const submit = (transaction = tx, renewal, user = "user-a", productId) =>
+    service.verifyApplePurchaseForUser(user, "sid-" + user, {
+      productId,
+      signedTransactionInfo: sign(transaction),
+      signedRenewalInfo: renewal && sign(renewal),
+    });
+  const notice = (kind, transaction, renewal, extra = {}) => sign({
+    notificationUUID: crypto.randomUUID(), notificationType: kind, signedDate: now,
+    data: { bundleId: bundle, environment, signedTransactionInfo: transaction && sign(transaction),
+      signedRenewalInfo: renewal && sign(renewal) },
+    ...extra,
+  });
+  const send = (...params) => service.handleAppleWebhookNotification(notice(...params));
+  const member = async () => (await service.getEntitlementSnapshotForUser("user-a")).entitlement;
+  const count = (table) => sqlite.prepare("SELECT count(*) AS n FROM bodytrace_" + table).get().n;
+  return { ...harness, tx, renew, lifetimeTx, newTx, refund, submit, notice, send, member, count };
+}
 
-  // 2) Apple TEST 通知无 bundleId 允许通过；带错误 bundleId 拒绝
-  const testOk = await service.handleAppleWebhookNotification(
-    JSON.stringify({
-      notificationType: "TEST",
-      notificationUUID: "notif-test-no-bundle",
-    }),
-    mockVerifier,
-  );
-  assert.equal(testOk.ok, true);
-  assert.equal(testOk.handledType, "TEST");
+test("购买凭据须绑定本账号。先到者、未带账号、伪造商品、错误类型和未来支付一律拒绝", async (t) => {
+  const { submit, tx, count, service, sign } = scenario(t);
+  await assert.rejects(submit(tx, undefined, "user-b"), { httpStatus: 409 });
+  const invalid = [
+    [{ appAccountToken: undefined }, "INVALID_TX_PAYLOAD"],
+    [{ bundleId: undefined }, "BUNDLE_ID_MISMATCH"],
+    [{ bundleId: "com.other" }, "BUNDLE_ID_MISMATCH"],
+    [{ productId: "x.monthly" }, "UNKNOWN_PRODUCT_ID"],
+    [{ type: "Non-Consumable" }, "INVALID_TX_PAYLOAD"],
+    [{ expiresDate: undefined }, "INVALID_TX_PAYLOAD"],
+    [{ purchaseDate: now + day }, "INVALID_TX_PAYLOAD"],
+    [{ originalTransactionId: "" }, "INVALID_TX_PAYLOAD"],
+    [{ inAppOwnershipType: "FAMILY_SHARED" }, "INVALID_TX_PAYLOAD"],
+  ];
+  for (const [delta, code] of invalid) await assert.rejects(submit({ ...tx, ...delta }), { code });
+  await assert.rejects(submit(tx, undefined, "user-a", monthly), { code: "PRODUCT_ID_MISMATCH" });
+  await assert.rejects(service.verifyApplePurchaseForUser("user-a", "sid-user-a", {
+    signedTransactionInfo: sign(tx).split(".").slice(0, 2).join(".") + ".invalid",
+  }), { code: "INVALID_JWS_SIGNATURE" });
+  assert.equal(count("apple_subscription"), 0);
+  assert.equal(count("subscription_event"), 0);
+  assert.equal((await submit({ ...tx, appAccountToken: account.toUpperCase() })).entitlement.isPro, true);
+  await assert.rejects(submit({ ...tx, appAccountToken: appleStore.appleAccountToken("user-b") }, undefined, "user-b"),
+    { code: "SUBSCRIPTION_BOUND_TO_OTHER_ACCOUNT" });
+});
 
-  await assert.rejects(
-    () =>
-      service.handleAppleWebhookNotification(
-        JSON.stringify({
-          notificationType: "TEST",
-          notificationUUID: "notif-test-wrong-bundle",
-          data: { bundleId: "com.wrong.bundle" },
-        }),
-        mockVerifier,
-      ),
-    (err) => err.code === "BUNDLE_ID_MISMATCH" && err.httpStatus === 400,
-  );
+test("交易、续订、内外通知、数据库与服务五层必须同环境，禁止 Xcode 和配置错误", async (t) => {
+  const { tx, renew, submit, send, sqlite, count, env } = scenario(t);
+  delete env.APPLE_STORE_ENVIRONMENT;
+  for (const other of ["Sandbox", "Xcode", "LocalTesting", "production"]) {
+    await assert.rejects(submit({ ...tx, environment: other }), { code: "STORE_ENVIRONMENT_MISMATCH" });
+    await assert.rejects(submit(tx, { ...renew, environment: other }), { code: "STORE_ENVIRONMENT_MISMATCH" });
+    await assert.rejects(send("DID_RENEW", { ...tx, environment: other }), { code: "STORE_ENVIRONMENT_MISMATCH" });
+    await assert.rejects(send("TEST", undefined, undefined, { data: { environment: other } }),
+      { code: "STORE_ENVIRONMENT_MISMATCH" });
+  }
+  env.APPLE_STORE_ENVIRONMENT = "Xcode";
+  await assert.rejects(submit(), { httpStatus: 503 });
+  env.APPLE_STORE_ENVIRONMENT = "Sandbox";
+  const sandbox = { ...tx, environment: "Sandbox" };
+  await assert.rejects(submit(sandbox), { code: "STORE_LEDGER_UNAVAILABLE" });
+  await assert.rejects(send("TEST", undefined, undefined, { data: undefined }), { code: "STORE_LEDGER_UNAVAILABLE" });
+  assert.equal(count("subscription_event"), 0);
+  sqlite.exec("UPDATE bodytrace_apple_store_ledger SET environment = 'Sandbox'");
+  assert.equal((await submit(sandbox)).entitlement.isPro, true);
+  await assert.rejects(submit(tx), { code: "STORE_ENVIRONMENT_MISMATCH" });
+});
 
-  // 3) 场景回归：user-a 先开通 Apple 年订，随后核销 30 天兑换码（source 被改为 promo_code，externalSubId 仍保留 orig-sub-a）
-  await service.verifyApplePurchaseForUser(
-    "user-a",
-    {
-      signedTransactionInfo: JSON.stringify({
-        transactionId: "tx-a-1",
-        originalTransactionId: "orig-sub-a",
-        productId: "com.aigcwe.bodytrace.pro.yearly",
-        bundleId: "com.aigcwe.bodytrace",
-        expiresDate: nowMs + thirtyDaysMs,
-      }),
-    },
-    mockVerifier,
-  );
+test("免费试用只认可 FREE_TRIAL，签名续期信息须一致且不能由过期版本重新开启", async (t) => {
+  const { tx, renew, submit, send, member, sqlite, count } = scenario(t);
+  for (const [delta, code] of [
+    [{ originalTransactionId: "20002" }, "RENEWAL_ORIGINAL_TX_MISMATCH"],
+    [{ productId: monthly }, "INVALID_RENEWAL_PAYLOAD"],
+    [{ autoRenewStatus: 2 }, "INVALID_RENEWAL_PAYLOAD"],
+    [{ appAccountToken: appleStore.appleAccountToken("user-b") }, "SUBSCRIPTION_BOUND_TO_OTHER_ACCOUNT"],
+  ]) {
+    await assert.rejects(submit(tx, { ...renew, ...delta }), { code });
+    await assert.rejects(send("DID_RENEW", tx, { ...renew, ...delta }), { code });
+  }
+  const result = await submit({ ...tx, offerType: 1, offerDiscountType: "PAY_AS_YOU_GO" });
+  assert.equal(result.entitlement.status, "active");
+  assert.equal(result.entitlement.autoRenew, false);
+  assert.equal(sqlite.prepare("SELECT trial_used_at FROM bodytrace_user_entitlement").get().trial_used_at, null);
+  assert.equal((await submit(tx, renew)).entitlement.autoRenew, true);
+  await send("DID_CHANGE_RENEWAL_STATUS", tx, { ...renew, signedDate: now, autoRenewStatus: 0 },
+    { subtype: "AUTO_RENEW_DISABLED" });
+  await submit(tx);
+  await submit(tx, renew);
+  assert.equal((await member()).autoRenew, false);
+  assert.equal(count("subscription_event"), 2);
+  const second = scenario(t);
+  assert.equal((await second.submit({ ...tx, offerDiscountType: "FREE_TRIAL" })).entitlement.status, "trialing");
+  assert.ok(second.sqlite.prepare("SELECT trial_used_at FROM bodytrace_user_entitlement").get().trial_used_at);
+});
 
-  sqlite
-    .prepare(
-      `INSERT INTO bodytrace_promo_code(code, grant_plan, duration_days, max_redemptions, redeemed_count, expires_at)
-       VALUES ('BT-EXTEND-30', 'pro_monthly', 30, 10, 0, NULL)`,
-    )
-    .run();
+test("Webhook 外层、内层交易与续订分别验签；TEST、未知事件不产生权益", async (t) => {
+  const { send, tx, sign, service, count } = scenario(t);
+  for (const data of [{}, { bundleId: "wrong.id" }]) {
+    await assert.rejects(send("DID_RENEW", tx, undefined, { data }), { code: "BUNDLE_ID_MISMATCH" });
+  }
+  await assert.rejects(send("TEST", undefined, undefined, { data: { bundleId: "wrong" } }), { code: "BUNDLE_ID_MISMATCH" });
+  await assert.rejects(send("DID_RENEW", { ...tx, bundleId: undefined }), { code: "BUNDLE_ID_MISMATCH" });
+  await assert.rejects(send("DID_RENEW", undefined), { code: "INVALID_APPLE_NOTIFICATION" });
+  await assert.rejects(send("REFUND", tx), { code: "INVALID_REVOCATION" });
+  const data = { bundleId: bundle, environment: "Production", signedTransactionInfo: sign(tx) };
+  for (const field of ["signedTransactionInfo", "signedRenewalInfo"]) {
+    await assert.rejects(send("DID_RENEW", tx, undefined, { data: { ...data, [field]: "tampered.bad.signature" } }));
+  }
+  await assert.rejects(service.handleAppleWebhookNotification("tampered.bad.signature"));
+  assert.equal(count("subscription_event"), 0);
+  assert.equal((await send("TEST", undefined, undefined, { data: undefined })).ok, true);
+  assert.equal((await send("UNSUPPORTED", tx)).ok, true);
+  assert.equal(count("apple_subscription"), 0);
+  assert.equal(count("user_entitlement"), 0);
+});
+
+test("先到通知暂存不发放，首次本人验签后才对账；先到退款拒绝旧购买重放", async (t) => {
+  for (const kind of ["SUBSCRIBED", "REFUND"]) {
+    const { submit, tx, refund, send, sqlite, count, member } = scenario(t);
+    const refunded = kind === "REFUND";
+    await send(kind, refunded ? refund : tx);
+    assert.equal(count("user_entitlement"), 0);
+    assert.equal(sqlite.prepare("SELECT user_id FROM bodytrace_apple_subscription").get().user_id, null);
+    await assert.rejects(submit(tx, undefined, "user-b"), { httpStatus: 409 });
+    await submit(tx);
+    assert.equal((await member()).isPro, !refunded);
+    assert.equal((await member()).status, refunded ? "revoked" : "active");
+    assert.equal(sqlite.prepare("SELECT user_id FROM bodytrace_apple_subscription").get().user_id, "user-a");
+  }
+});
+
+test("同一退款交易无论先后到达都保留撤权；两次相同通知只入账一次", async (t) => {
+  for (const order of ["first", "last"]) {
+    const { tx, notice, submit, service, member, refund, count } = scenario(t);
+    const signed = notice("REFUND", refund);
+    const revoke = () => service.handleAppleWebhookNotification(signed);
+    await Promise.all(order === "first" ? [revoke(), submit(tx)] : [submit(tx), revoke()]);
+    assert.equal((await revoke()).duplicate, true);
+    const newerCopy = { ...tx, signedDate: now };
+    await submit(newerCopy);
+    assert.equal(count("subscription_event"), 2);
+    assert.equal((await member()).status, "revoked");
+    assert.equal((await member()).isPro, false);
+    assert.equal((await member()).autoRenew, false);
+  }
+});
+
+test("续期后拒绝旧交易、旧退款、旧到期，即使旧交易重新签名也不能夺回当前周期", async (t) => {
+  const { submit, tx, newTx, send, member, refund, renew, sqlite } = scenario(t);
+  await submit(tx);
+  await send("DID_RENEW", newTx, { ...renew, signedDate: now });
+  await submit({ ...tx, signedDate: now });
+  await send("EXPIRED", tx);
+  await send("REFUND", refund);
+  await submit(refund);
+  const history = sqlite.prepare("SELECT transaction_id FROM bodytrace_apple_subscription").get();
+  assert.equal(history.transaction_id, newTx.transactionId);
+  assert.equal((await member()).autoRenew, true);
+  assert.equal((await member()).expiresAt, new Date(newTx.expiresDate).toISOString());
+  assert.equal((await member()).status, "active");
+  await assert.rejects(submit({ ...newTx, expiresDate: newTx.expiresDate + 1 }), { code: "APPLE_TRANSACTION_MISMATCH" });
+});
+
+test("年费退款后可改购较短月费，同原单与不同原单均防止回放", async (t) => {
+  for (const original of ["10001", "20001"]) {
+    const { submit, tx, send, refund, member, newTx } = scenario(t);
+    const recent = { ...newTx, originalTransactionId: original, productId: monthly, expiresDate: now + 28 * day };
+    await submit(tx);
+    if (original === tx.originalTransactionId) {
+      await assert.rejects(submit(recent), { code: "APPLE_REPLACEMENT_PENDING", httpStatus: 503 });
+    } else {
+      await submit(recent);
+    }
+    assert.equal((await member()).plan, "pro_yearly");
+    await send("REFUND", refund);
+    await submit(recent);
+    assert.equal((await member()).plan, "pro_monthly");
+    await send("REFUND", refund);
+    await submit(tx);
+    assert.equal((await member()).status, "active");
+    assert.equal((await member()).expiresAt, new Date(recent.expiresDate).toISOString());
+  }
+});
+
+test("旧跨链长账期及退款前购买的交易不能覆盖新月费或复活撤销订阅", async (t) => {
+  const { submit, tx, send, refund, member, newTx } = scenario(t);
+  const recent = { ...newTx, originalTransactionId: "20001", productId: monthly, expiresDate: now + 28 * day };
+  await submit(recent);
+  await submit(tx);
+  assert.equal((await member()).plan, "pro_monthly");
+  await send("REFUND", { ...recent, revocationDate: now });
+  await submit(tx);
+  await submit(refund);
+  assert.equal((await member()).status, "revoked");
+  assert.equal((await member()).plan, "pro_monthly");
+});
+
+test("终身版忽略周期到期及退款，只接受本单撤销及撤销后真正的新购", async (t) => {
+  const { submit, send, member, tx, refund, lifetimeTx } = scenario(t);
+  await submit(lifetimeTx);
+  await send("EXPIRED", tx);
+  await send("REFUND", refund);
+  assert.equal((await member()).plan, "pro_lifetime");
+  assert.equal((await member()).status, "active");
+  await send("REVOKE", { ...lifetimeTx, revocationDate: now - 2 * day });
+  await submit(lifetimeTx);
+  assert.equal((await member()).status, "revoked");
+  await submit({ ...lifetimeTx, transactionId: "90002", purchaseDate: now - day, signedDate: now });
+  assert.equal((await member()).isPro, true);
+  assert.equal((await member()).plan, "pro_lifetime");
+});
+
+test("现有兑换码顺延不被旧退款冲掉，超过顺延日期的新续期入账且能正常撤销", async (t) => {
+  const { submit, tx, send, member, sqlite, service, newTx, renew } = scenario(t);
+  await submit(tx);
+  sqlite.exec(`INSERT INTO bodytrace_promo_code(code, grant_plan, duration_days, max_redemptions, redeemed_count)
+    VALUES ('BT-EXTEND-30', 'pro_monthly', 30, 10, 0)`);
   await service.redeemPromoCodeForUser("user-a", "BT-EXTEND-30");
+  await submit(tx);
+  assert.equal((await member()).source, "promo_code");
+  const longer = { ...newTx, expiresDate: now + 700 * day };
+  await send("DID_RENEW", longer, { ...renew, signedDate: now });
+  assert.equal((await member()).autoRenew, true);
+  assert.equal((await member()).source, "app_store");
+  await send("REFUND", { ...longer, revocationDate: now });
+  assert.equal((await member()).isPro, false);
+});
 
-  const afterPromo = sqlite
-    .prepare("SELECT source, external_sub_id FROM bodytrace_user_entitlement WHERE user_id = ?")
-    .get("user-a");
-  assert.equal(afterPromo.source, "promo_code");
-  assert.equal(afterPromo.external_sub_id, "orig-sub-a");
+test("宽限期必须由同一订阅的已签名续订时限证明，同一条旧回执不能抹掉宽限期", async (t) => {
+  const { submit, tx, send, member, renew } = scenario(t);
+  const ending = { ...tx, expiresDate: now - day };
+  await submit(ending);
+  assert.equal((await member()).isPro, false);
+  await send("DID_FAIL_TO_RENEW", ending, { ...renew, signedDate: now, gracePeriodExpiresDate: now + day },
+    { subtype: "GRACE_PERIOD" });
+  await submit(ending);
+  assert.equal((await member()).status, "grace_period");
+  assert.equal((await member()).expiresAt, new Date(now + day).toISOString());
+});
 
-  // 此时收到 Apple DID_RENEW Webhook，即使 source 已变为 promo_code 也必须精准命中 user-a
-  const renewedEndMs = nowMs + 12 * thirtyDaysMs;
-  const renewResult = await service.handleAppleWebhookNotification(
-    JSON.stringify({
-      notificationType: "DID_RENEW",
-      notificationUUID: "notif-renew-after-promo",
-      data: {
-        bundleId: "com.aigcwe.bodytrace",
-        signedTransactionInfo: JSON.stringify({
-          transactionId: "tx-a-2",
-          originalTransactionId: "orig-sub-a",
-          productId: "com.aigcwe.bodytrace.pro.yearly",
-          bundleId: "com.aigcwe.bodytrace",
-          expiresDate: renewedEndMs,
-        }),
-        signedRenewalInfo: JSON.stringify({
-          originalTransactionId: "orig-sub-a",
-          autoRenewStatus: 1,
-        }),
-      },
-    }),
-    mockVerifier,
-  );
-  assert.equal(renewResult.ok, true);
+test("无交易链的老权益不接受较早凭据、无关退款或重复激活", async (t) => {
+  const { submit, tx, member, sqlite, refund } = scenario(t);
+  const end = new Date(now + 500 * day).toISOString().replace("T", " ").replace("Z", "");
+  const updated = new Date(now).toISOString().replace("T", " ").replace("Z", "");
+  sqlite.prepare(`INSERT INTO bodytrace_user_entitlement
+    (user_id, source, plan, status, external_sub_id, current_period_end, auto_renew, updated_at)
+    VALUES ('user-a', 'app_store', 'pro_yearly', 'active', '10001', ?, 1, ?)`).run(end, updated);
+  await submit(tx);
+  await submit(refund);
+  assert.equal((await member()).status, "active");
+  assert.equal((await member()).expiresAt, new Date(now + 500 * day).toISOString());
+  sqlite.exec("UPDATE bodytrace_user_entitlement SET status = 'revoked', auto_renew = 0");
+  await submit(tx);
+  assert.equal((await member()).isPro, false);
+});
 
-  const afterRenew = await service.getEntitlementSnapshotForUser("user-a");
-  assert.equal(afterRenew.entitlement.isPro, true);
-  assert.equal(afterRenew.entitlement.plan, "pro_yearly");
-  assert.equal(afterRenew.entitlement.status, "active");
-  assert.equal(afterRenew.entitlement.autoRenew, true);
-  assert.equal(
-    new Date(afterRenew.entitlement.expiresAt).getTime(),
-    renewedEndMs,
-  );
+test("交易请求体按实收字节设限，伪造较小 Content-Length 和分块发送均不能绕过", async () => {
+  const read = (body, headers) => appleStore.readAppleRequest(new Request("https://example.invalid/", {
+    method: "POST", body, headers,
+  }));
+  assert.deepEqual(await read('{"signedPayload":"local"}'), { signedPayload: "local" });
+  assert.equal(await read("{"), null);
+  const body = "x".repeat(300 * 1024);
+  assert.equal((await read(body)).status, 413);
+  assert.equal((await read(body, { "content-length": "1" })).status, 413);
+  assert.equal((await read("{}", { "content-length": "500000" })).status, 413);
+});
 
-  // 收到 Apple REFUND Webhook，即使 source 仍是 promo_code 也必须成功吊销
-  await service.handleAppleWebhookNotification(
-    JSON.stringify({
+test("旧交易号不得改变原始订单归属，遗留退款流水不能被同一活跃凭证复活", async (t) => {
+  const { submit, tx, sqlite, count } = scenario(t);
+  await submit(tx);
+  await assert.rejects(submit({ ...tx, originalTransactionId: "10101" }), { httpStatus: 409 });
+  assert.equal(count("apple_subscription"), 1);
+  const older = scenario(t);
+  older.sqlite.prepare(`INSERT INTO bodytrace_subscription_event
+      (id, user_id, source, external_event_id, event_type, raw_summary)
+      VALUES ('old', 'user-a', 'app_store', 'apple_tx:10001', 'REFUND', ?)`)
+    .run(JSON.stringify({ originalTransactionId: tx.originalTransactionId, environment: "Production" }));
+  assert.equal((await older.submit(tx)).entitlement.isPro, false);
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM bodytrace_subscription_event").get().n, 1);
+});
+
+const databaseTime = (time) => new Date(time).toISOString().slice(0, -1).replace("T", " ");
+
+test("管理员保留 app_store 来源撤权后，客户端和通知都不能恢复旧单，真正新购可用", async (t) => {
+  const { submit, sqlite, member, lifetimeTx, newTx, send } = scenario(t);
+  await submit(lifetimeTx);
+  const when = databaseTime(now - 3 * day);
+  sqlite.prepare("UPDATE bodytrace_user_entitlement SET status = 'revoked', auto_renew = 0, updated_at = ?").run(when);
+  sqlite.prepare(`INSERT INTO bodytrace_subscription_event
+      (id, user_id, source, external_event_id, event_type, created_at)
+      VALUES ('test', 'user-a', 'admin_grant', 'admin_revoke:old', 'ADMIN_REVOKE', ?)`).run(when);
+  await submit(lifetimeTx);
+  await send("ONE_TIME_CHARGE", lifetimeTx);
+  assert.equal((await member()).status, "revoked");
+  await submit(newTx);
+  assert.equal((await member()).status, "active");
+  assert.equal((await member()).plan, "pro_yearly");
+  await submit(lifetimeTx);
+  assert.equal((await member()).plan, "pro_yearly");
+});
+
+test("旧版 apple_notif 退款流水只读核查，跨链、未绑定和后续通知都不能重放终身交易", async (t) => {
+  for (const owner of [null, "user-a"]) {
+    const { submit, sqlite, member, tx, lifetimeTx, send } = scenario(t);
+    await submit(tx);
+    const summary = JSON.stringify({
+      originalTransactionId: lifetimeTx.originalTransactionId,
+      transactionId: lifetimeTx.transactionId,
       notificationType: "REFUND",
-      notificationUUID: "notif-refund-after-promo",
-      data: {
-        bundleId: "com.aigcwe.bodytrace",
-        signedTransactionInfo: JSON.stringify({
-          transactionId: "tx-a-2",
-          originalTransactionId: "orig-sub-a",
-          productId: "com.aigcwe.bodytrace.pro.yearly",
-          bundleId: "com.aigcwe.bodytrace",
-        }),
-      },
-    }),
-    mockVerifier,
-  );
-  const afterRefund = sqlite
-    .prepare("SELECT status, auto_renew FROM bodytrace_user_entitlement WHERE user_id = ?")
-    .get("user-a");
-  assert.equal(afterRefund.status, "revoked");
-  assert.equal(afterRefund.auto_renew, 0);
+      productId: lifetimeTx.productId,
+    });
+    sqlite.prepare(`INSERT INTO bodytrace_subscription_event
+      (id, user_id, source, external_event_id, event_type, raw_summary)
+      VALUES ('historical', ?, 'app_store', 'apple_notif:old', 'REFUND', ?)`).run(owner, summary);
+    await send("ONE_TIME_CHARGE", lifetimeTx);
+    await submit(lifetimeTx);
+    assert.equal((await member()).plan, "pro_yearly");
+    assert.equal(sqlite.prepare("SELECT raw_summary FROM bodytrace_subscription_event WHERE id = 'historical'").get().raw_summary, summary);
+    const repurchased = { ...lifetimeTx, transactionId: "90002", purchaseDate: now - day, signedDate: now };
+    await submit(repurchased);
+    assert.equal((await member()).plan, "pro_lifetime");
+    await submit(lifetimeTx);
+    assert.equal(sqlite.prepare("SELECT transaction_id FROM bodytrace_apple_subscription WHERE plan = 'pro_lifetime'").get().transaction_id, "90002");
+  }
+});
 
-  // 4) 终身会员保护：user-b 购买终身版后，若收到旧周期订阅的 EXPIRED 通知绝不降级；但收到终身版 REFUND 照常吊销
-  await service.verifyApplePurchaseForUser(
-    "user-b",
-    {
-      signedTransactionInfo: JSON.stringify({
-        transactionId: "tx-b-life",
-        originalTransactionId: "orig-life-b",
-        productId: "com.aigcwe.bodytrace.pro.lifetime",
-        bundleId: "com.aigcwe.bodytrace",
-      }),
-    },
-    mockVerifier,
-  );
+test("同原单月费通知先于年费退款时回滚并要求重试，同一 UUID 在退款后能顺利补入", async (t) => {
+  const { submit, tx, refund, newTx, service, member, notice, send, count } = scenario(t);
+  await submit(tx);
+  const replacement = { ...newTx, productId: monthly, expiresDate: now + 28 * day };
+  const pending = notice("SUBSCRIBED", replacement);
+  await assert.rejects(service.handleAppleWebhookNotification(pending), { httpStatus: 503, code: "APPLE_REPLACEMENT_PENDING" });
+  assert.equal(count("subscription_event"), 1);
+  await send("REFUND", refund);
+  assert.equal((await member()).status, "revoked");
+  await service.handleAppleWebhookNotification(pending);
+  assert.equal((await member()).plan, "pro_monthly");
+  assert.equal((await service.handleAppleWebhookNotification(pending)).duplicate, true);
+  await send("REVOKE", refund);
+  assert.equal((await member()).status, "active");
+});
 
-  await service.handleAppleWebhookNotification(
-    JSON.stringify({
-      notificationType: "EXPIRED",
-      notificationUUID: "notif-old-expired-on-lifetime",
-      data: {
-        bundleId: "com.aigcwe.bodytrace",
-        signedTransactionInfo: JSON.stringify({
-          transactionId: "tx-b-old-monthly",
-          originalTransactionId: "orig-life-b",
-          productId: "com.aigcwe.bodytrace.pro.monthly",
-          bundleId: "com.aigcwe.bodytrace",
-          expiresDate: nowMs - 1000,
-        }),
-      },
-    }),
-    mockVerifier,
-  );
-  const stillLifetime = sqlite
-    .prepare("SELECT plan, status, current_period_end FROM bodytrace_user_entitlement WHERE user_id = ?")
-    .get("user-b");
-  assert.equal(stillLifetime.plan, "pro_lifetime");
-  assert.equal(stillLifetime.status, "active");
-  assert.equal(stillLifetime.current_period_end, null);
+test("不同原单月费改购先到时须本人验签认领，已认领的月费在退款到达时自动重算", async (t) => {
+  for (const claimed of [true, false]) {
+    const { submit, tx, refund, newTx, member, send } = scenario(t);
+    await submit(tx);
+    const replacement = { ...newTx, originalTransactionId: "20001", productId: monthly, expiresDate: now + 28 * day };
+    await send("SUBSCRIBED", replacement);
+    if (claimed) await submit(replacement);
+    assert.equal((await member()).plan, "pro_yearly");
+    await send("REFUND", refund);
+    assert.equal((await member()).isPro, claimed);
+    if (!claimed) await submit(replacement);
+    await submit(tx);
+    assert.equal((await member()).plan, "pro_monthly");
+    assert.equal((await member()).status, "active");
+  }
+});
 
-  // 终身版收到 REVOKE / REFUND 正常吊销
-  await service.handleAppleWebhookNotification(
-    JSON.stringify({
-      notificationType: "REVOKE",
-      notificationUUID: "notif-revoke-lifetime",
-      data: {
-        bundleId: "com.aigcwe.bodytrace",
-        signedTransactionInfo: JSON.stringify({
-          transactionId: "tx-b-life",
-          originalTransactionId: "orig-life-b",
-          productId: "com.aigcwe.bodytrace.pro.lifetime",
-          bundleId: "com.aigcwe.bodytrace",
-        }),
-      },
-    }),
-    mockVerifier,
-  );
-  const revokedLifetime = sqlite
-    .prepare("SELECT plan, status, auto_renew FROM bodytrace_user_entitlement WHERE user_id = ?")
-    .get("user-b");
-  assert.equal(revokedLifetime.plan, "pro_lifetime");
-  assert.equal(revokedLifetime.status, "revoked");
-  assert.equal(revokedLifetime.auto_renew, 0);
+test("旧版提前续费扣款不抢占未结束账期，到期后同通知可重试，旧购买或其他原单不能冒领", async (t) => {
+  const { submit, sqlite, member, tx, notice, service } = scenario(t);
+  sqlite.prepare(`INSERT INTO bodytrace_user_entitlement
+      (user_id, source, plan, status, external_sub_id, current_period_end, auto_renew, updated_at)
+      VALUES ('user-a', 'app_store', 'pro_yearly', 'active', '10001', ?, 1, ?)`)
+    .run(databaseTime(now + day), databaseTime(now - 360 * day));
+  const renewal = { ...tx, purchaseDate: now - day - 3600000, transactionId: "10002" };
+  const pending = notice("DID_RENEW", renewal);
+  await assert.rejects(service.handleAppleWebhookNotification(pending), { httpStatus: 503, code: "APPLE_RENEWAL_PENDING" });
+  sqlite.prepare("UPDATE bodytrace_user_entitlement SET current_period_end = ?").run(databaseTime(now - day));
+  await submit({ ...renewal, originalTransactionId: "20001", transactionId: "20001" });
+  assert.equal((await member()).isPro, false);
+  await submit({ ...renewal, purchaseDate: now - 361 * day, transactionId: "9999" });
+  assert.equal((await member()).isPro, false);
+  await service.handleAppleWebhookNotification(pending);
+  assert.equal((await member()).isPro, true);
+  assert.equal((await member()).expiresAt, new Date(renewal.expiresDate).toISOString());
+});
 
-  // 相同 notificationUUID 重放幂等返回 duplicate: true
-  const replay = await service.handleAppleWebhookNotification(
-    JSON.stringify({
-      notificationType: "REVOKE",
-      notificationUUID: "notif-revoke-lifetime",
-      data: { bundleId: "com.aigcwe.bodytrace" },
-    }),
-    mockVerifier,
-  );
-  assert.equal(replay.ok, true);
-  assert.equal(replay.duplicate, true);
+test("退出、错用其他账号会话或进入注销冷静期后拒绝补单，合法的退款通知仍生效", async (t) => {
+  const { tx, submit, send, service, sign, sqlite, count, refund, member } = scenario(t);
+  const invalid = { code: "SESSION_EXPIRED", httpStatus: 401 };
+  await assert.rejects(service.verifyApplePurchaseForUser("user-a", "sid-user-b", {
+    signedTransactionInfo: sign(tx),
+  }), invalid);
+  sqlite.exec("UPDATE bodytrace_session SET expires_at = '2010-01-01' WHERE user_id = 'user-a'");
+  await assert.rejects(submit(), invalid);
+  assert.equal(count("subscription_event"), 0);
+  sqlite.exec("UPDATE bodytrace_session SET expires_at = '2099-12-31' WHERE user_id = 'user-a'");
+  assert.equal((await submit()).appleTransaction.recorded, true);
+  sqlite.exec("UPDATE bodytrace_user SET deletion_requested_at = '2026-01-01' WHERE id = 'user-a'");
+  await assert.rejects(submit(), invalid);
+  await send("REFUND", refund);
+  assert.equal((await member()).status, "revoked");
+});
+
+test("旧年费期间独立购买终身版，通知先到或未到均可认领，回执只确认本单", async (t) => {
+  for (const noticeFirst of [false, true]) {
+    const { sqlite, lifetimeTx, submit, tx, send, member, count } = scenario(t);
+    sqlite.prepare(`INSERT INTO bodytrace_user_entitlement
+        (user_id, source, plan, status, external_sub_id, current_period_end, auto_renew, updated_at)
+        VALUES ('user-a', 'app_store', 'pro_yearly', 'active', '10001', ?, 1, ?)`)
+      .run(databaseTime(tx.expiresDate), databaseTime(now - 56 * day));
+    if (noticeFirst) await send("ONE_TIME_CHARGE", lifetimeTx);
+    assert.equal((await member()).plan, "pro_yearly");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await submit(lifetimeTx);
+      assert.equal(result.entitlement.plan, "pro_lifetime");
+      assert.deepEqual({ ...result.appleTransaction }, {
+        transactionId: lifetimeTx.transactionId, originalTransactionId: lifetimeTx.originalTransactionId,
+        productId: lifetimeTx.productId, environment: "Production", revoked: false, recorded: true,
+      });
+      assert.equal(count("apple_subscription"), 1);
+      assert.equal(sqlite.prepare("SELECT user_id FROM bodytrace_apple_subscription").get().user_id, "user-a");
+    }
+    await submit(tx);
+    const refund = { ...lifetimeTx, revocationDate: now, signedDate: now };
+    const result = await submit(refund);
+    assert.equal(result.entitlement.plan, "pro_yearly");
+    assert.equal(result.appleTransaction.recorded, true);
+    assert.equal(result.appleTransaction.revoked, true);
+    assert.equal((await submit(refund)).appleTransaction.recorded, true);
+    assert.equal((await submit(lifetimeTx)).appleTransaction.recorded, false);
+  }
+});
+
+test("旧终身会员仍要入账独立的周期单，买断撤销后回落有效周期，覆盖掉的旧账期不确认", async (t) => {
+  const { sqlite, submit, lifetimeTx, newTx, tx } = scenario(t);
+  sqlite.prepare(`INSERT INTO bodytrace_user_entitlement
+      (user_id, source, plan, status, external_sub_id, auto_renew, updated_at)
+      VALUES ('user-a', 'app_store', 'pro_lifetime', 'active', ?, 0, ?)`)
+    .run(lifetimeTx.originalTransactionId, databaseTime(now - 56 * day));
+  const first = await submit(tx);
+  assert.equal(first.entitlement.plan, "pro_lifetime");
+  assert.equal(first.appleTransaction.recorded, true);
+  assert.equal((await submit(newTx)).appleTransaction.recorded, true);
+  assert.equal((await submit(tx)).appleTransaction.recorded, false);
+  const refund = await submit({ ...lifetimeTx, revocationDate: now, signedDate: now });
+  assert.equal(refund.appleTransaction.recorded, true);
+  assert.equal(refund.entitlement.plan, "pro_yearly");
+  assert.equal(refund.entitlement.expiresAt, new Date(newTx.expiresDate).toISOString());
 });
