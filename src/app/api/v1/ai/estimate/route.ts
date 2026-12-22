@@ -2,10 +2,12 @@
  * POST /api/v1/ai/estimate
  * 云端托管多轮饮食营养估算（同时支持纯文本 JSON 与携带最多 3 张参考餐照的 multipart/form-data）。
  */
+import { matchesAiAccount } from "@/lib/ai-request-account";
 import { invalidBody, requireSession, unauthorized } from "@/lib/api-auth";
 import { LABEL_PHOTO_MAX_BYTES } from "@/lib/label-photo-image";
 import {
   aiGatewayErrorToResponse,
+  bindAiPermission,
   chatTurnSchema,
   estimateJsonInputSchema,
   estimateMealForUser,
@@ -30,7 +32,9 @@ function parseJsonArrayField<T>(raw: FormDataEntryValue | null, schema: z.ZodTyp
 
 export async function POST(request: Request) {
   const session = await requireSession(request);
-  if (!session) return unauthorized();
+  if (!session || !matchesAiAccount(request, session.user.id)) return unauthorized();
+  const checkPermission = await bindAiPermission(session.user.id, session.session.id).catch(aiGatewayErrorToResponse);
+  if (checkPermission instanceof Response) return checkPermission;
 
   const contentLength = Number(request.headers.get("content-length") ?? 0);
   if (contentLength > MULTIPART_MAX_TOTAL_BYTES) {
@@ -90,6 +94,7 @@ export async function POST(request: Request) {
         ).trim();
         const result = await estimateMealForUser({
           userId: session.user.id,
+          checkPermission,
           text,
           rawImages,
           previousDrafts: parsed.data.previousDrafts,
@@ -116,6 +121,7 @@ export async function POST(request: Request) {
 
       const result = await estimateMealForUser({
         userId: session.user.id,
+        checkPermission,
         text,
         rawImages,
         previousDrafts,
@@ -138,6 +144,7 @@ export async function POST(request: Request) {
 
     const result = await estimateMealForUser({
       userId: session.user.id,
+      checkPermission,
       text,
       rawImages: parsed.data.images,
       previousDrafts: parsed.data.previousDrafts,

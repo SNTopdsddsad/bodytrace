@@ -17,6 +17,7 @@ import vm from "node:vm";
 import sharp from "sharp";
 import ts from "typescript";
 import { z } from "zod";
+import { matchesAiAccount } from "../src/lib/ai-request-account";
 import {
   formatSseEvent,
   IncrementalMealEstimateSniffer,
@@ -812,7 +813,7 @@ test("前置同步 HTTP JSON 错误（401 / 403 知情同意 / 413 超限 / 429 
             auth: {
               api: {
                 getSession: async () =>
-                  options.loggedIn ? { user: { id: "user-route-1" } } : null,
+                  options.loggedIn ? { user: { id: "user-route-1" }, session: { id: "session-route-1" } } : null,
               },
             },
           };
@@ -831,10 +832,12 @@ test("前置同步 HTTP JSON 错误（401 / 403 知情同意 / 413 超限 / 429 
         require: (name: string) => {
           if (name === "zod") return { z };
           if (name === "@/lib/api-auth") return apiAuthExports;
+          if (name === "@/lib/ai-request-account") return { matchesAiAccount };
           if (name === "@/lib/label-photo-image") return { LABEL_PHOTO_MAX_BYTES };
           if (name === "@/services/ai") {
             return {
               aiGatewayErrorToResponse: aiModule.aiGatewayErrorToResponse,
+              bindAiPermission: async () => async () => {},
               chatTurnSchema: aiModule.chatTurnSchema,
               estimateJsonInputSchema: aiModule.estimateJsonInputSchema,
               previousDraftContextSchema: aiModule.previousDraftContextSchema,

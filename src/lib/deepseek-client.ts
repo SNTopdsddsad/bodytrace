@@ -1,3 +1,4 @@
+import { AI_EXPECTED_USER, encodeAiAccount } from "@/lib/ai-request-account";
 import { z } from "zod";
 import { round1, type MacroLike } from "@/lib/nutrition";
 
@@ -365,7 +366,14 @@ async function postHostedAiJson(
   body: Record<string, unknown>,
   timeoutMs: number,
   externalSignal?: AbortSignal,
+  expectedUserId?: string,
 ): Promise<unknown> {
+  const accountHeader: Record<string, string> = {};
+  if (expectedUserId !== undefined) {
+    const account = encodeAiAccount(expectedUserId);
+    if (!account) throw new DeepSeekClientError("账号状态无效，请重新登录", "config");
+    accountHeader[AI_EXPECTED_USER] = account;
+  }
   const controller = new AbortController();
   let timedOut = false;
   const onExternalAbort = () => controller.abort();
@@ -381,11 +389,36 @@ async function postHostedAiJson(
   }, timeoutMs);
 
   try {
+    // 同意状态可能已在其他设备上撤回。只有拿到当前账号的有效回执才可发送餐食内容。
+    if (path !== "/api/v1/ai/consent") {
+      const status = await fetch("/api/v1/ai/consent", {
+        headers: accountHeader,
+        method: "GET", credentials: "same-origin", mode: "same-origin",
+        cache: "no-store", redirect: "error", signal: controller.signal,
+      });
+      if (!status.ok) {
+        throw new DeepSeekClientError(
+          status.status === 401 ? "登录已失效，请重新登录" : "暂时无法核实 AI 授权，请稍后重试",
+          "api", status.status,
+        );
+      }
+      const permission: unknown = await status.json();
+      if (!permission || typeof permission !== "object" || !("aiConsentGranted" in permission)
+        || permission.aiConsentGranted !== true || !("version" in permission)
+        || typeof permission.version !== "number" || !Number.isInteger(permission.version)
+        || permission.version < 1 || permission.version > 100) {
+        throw new DeepSeekClientError("请先阅读并同意云端 AI 数据处理说明", "consent_required", 403,
+          { apiCode: "AI_CONSENT_REQUIRED" });
+      }
+    }
     const res = await fetch(path, {
       method: "POST",
+      redirect: "error",
+      mode: "same-origin",
       credentials: "same-origin",
       signal: controller.signal,
       headers: {
+        ...accountHeader,
         "Content-Type": "application/json",
       },
       body: JSON.stringify(body),
@@ -471,26 +504,34 @@ async function postHostedAiJson(
 
 /** 记录用户同意云端 AI 匿名数据处理说明（POST /api/v1/ai/consent），跨设备同步生效。 */
 export async function acceptAiConsent(params?: {
+  expectedUserId?: string;
   version?: number;
   signal?: AbortSignal;
 }): Promise<{ accepted: boolean; version: number; grantedAt?: string }> {
   const version = params?.version ?? 1;
-  const data = (await postHostedAiJson(
+  const data: unknown = await postHostedAiJson(
     "/api/v1/ai/consent",
     { accepted: true, version },
     AI_CONSENT_TIMEOUT_MS,
     params?.signal,
-  )) as { accepted?: boolean; version?: number; grantedAt?: string } | null;
-
+    params?.expectedUserId,
+  );
+  if (!data || typeof data !== "object" || !("ok" in data) || data.ok !== true
+    || !("accepted" in data) || data.accepted !== true
+    || !("version" in data) || data.version !== version
+    || ("aiConsentGranted" in data && data.aiConsentGranted !== true)) {
+    throw new DeepSeekClientError("未能确认云端 AI 授权，请重新核对。", "parse");
+  }
   return {
-    accepted: data?.accepted ?? true,
-    version: typeof data?.version === "number" ? data.version : version,
-    grantedAt: typeof data?.grantedAt === "string" ? data.grantedAt : undefined,
+    accepted: true,
+    version,
+    grantedAt: "grantedAt" in data && typeof data.grantedAt === "string" ? data.grantedAt : undefined,
   };
 }
 
 /** 对话式饮食营养估算：请求同源后端托管网关 POST /api/v1/ai/estimate 并返回结构化草稿。 */
 export async function estimateNutritionWithDeepSeek(params: {
+  expectedUserId?: string;
   userMessage: string;
   previousDrafts?: Array<NutritionDraft & { localId?: string }>;
   history?: DeepSeekChatTurn[];
@@ -528,6 +569,7 @@ export async function estimateNutritionWithDeepSeek(params: {
     },
     AI_ESTIMATE_TIMEOUT_MS,
     params.signal,
+    params.expectedUserId,
   );
 
   const payloadObj =
@@ -565,6 +607,7 @@ const prefillDirectSchema = z.object({
 
 /** 自定义食物表单的「AI 帮填」：请求同源后端托管网关 POST /api/v1/ai/prefill-food。 */
 export async function prefillFoodWithDeepSeek(params: {
+  expectedUserId?: string;
   foodName: string;
   brand?: string;
   signal?: AbortSignal;
@@ -592,6 +635,7 @@ export async function prefillFoodWithDeepSeek(params: {
     },
     AI_PREFILL_TIMEOUT_MS,
     params.signal,
+    params.expectedUserId,
   );
 
   const quota = parseQuotaFromPayload(data);

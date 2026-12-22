@@ -186,6 +186,12 @@ const modelItem = { name: "鸡蛋", source: "personal", matchedFoodId: "egg", gr
 test("同源托管接口调用：consent、estimate 与 prefill-food 严禁直连外部第三方域名", async (t) => {
   const calls = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(init.redirect, "error");
+    if (init.method === "GET") {
+      assert.equal(url, "/api/v1/ai/consent");
+      assert.equal(init.body, undefined);
+      return Response.json({ aiConsentGranted: true, version: 1 });
+    }
     calls.push({ url, method: init.method, headers: init.headers, body: JSON.parse(init.body) });
     assert.ok(String(url).startsWith("/api/v1/ai/"), `请求必须发往同源 /api/v1/ai/*，实际为 ${url}`);
     assert.equal(init.headers?.Authorization, undefined, "浏览器同源调用不得携带任何本地第三方 API Key");
@@ -249,7 +255,8 @@ test("同源托管接口调用：consent、estimate 与 prefill-food 严禁直�
 
 test("遇到 403 AI_CONSENT_REQUIRED 与 429 AI_QUOTA_EXCEEDED 时精确映射错误类型与剩余额度", async (t) => {
   let step = 0;
-  t.mock.method(globalThis, "fetch", async () => {
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    if (init.method === "GET") return Response.json({ aiConsentGranted: true, version: 1 });
     step += 1;
     if (step === 1) {
       return Response.json(
@@ -360,6 +367,7 @@ test("只改份量时沿用已核验的来源和数值，改配方时使用新�
   const unrelated = { ...egg, id: "private-food", name: "无关菜品" };
   const requests = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (init.method === "GET") return Response.json({ aiConsentGranted: true, version: 1 });
     requests.push({ url, body: JSON.parse(init.body) });
     return Response.json({
       reply: "已调整为半份",
@@ -441,4 +449,69 @@ test("帮填按字段合并，保留等待时输入的标签值、零和手动�
   assert.equal(prefillUnchangedField("0", "18", 7), "0");
   assert.equal(prefillUnchangedField("", "80", 50), "");
   assert.equal(prefillUnchangedField("", "", 7.5), "7.5");
+});
+
+test("网页在取得当前账号的有效同意前只查询状态，不发送餐食或帮填内容", async (t) => {
+  const seen = [];
+  const replies = [
+    { aiConsentGranted: false, version: 0 }, { aiConsentGranted: "true", version: 1 },
+    { aiConsentGranted: 1, version: 1 }, { aiConsentGranted: true, version: 0 },
+    { aiConsentGranted: true, version: null }, { aiConsentGranted: true }, null,
+  ];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    seen.push({ url, init });
+    return Response.json(replies[seen.length - 1]);
+  });
+  for (let i = 0; i < replies.length; i++) {
+    await assert.rejects(i % 2
+      ? prefillFoodWithDeepSeek({ foodName: "测试包装" })
+      : estimateNutritionWithDeepSeek({ userMessage: "不应提交的餐食描述" }),
+    { code: "consent_required" });
+  }
+  assert.equal(seen.length, replies.length);
+  for (const { url, init } of seen) {
+    assert.equal(url, "/api/v1/ai/consent");
+    assert.equal(init.method, "GET");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.mode, "same-origin");
+    assert.equal(init.cache, "no-store");
+    assert.equal(init.body, undefined);
+  }
+});
+
+test("网页明确确认同意后仍须核实回执，错误类型、撤回回执和错误版本均不能继续", async (t) => {
+  const valid = { ok: true, accepted: true, version: 1, aiConsentGranted: true };
+  const invalid = [null, {}, { ...valid, ok: 1 }, { ...valid, accepted: 1 }, { ...valid, accepted: false },
+    { ...valid, version: 0 }, { ...valid, version: true }, { ...valid, aiConsentGranted: null },
+    { ...valid, aiConsentGranted: 1 }, { ...valid, aiConsentGranted: false }];
+  let index = 0;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, "/api/v1/ai/consent");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.mode, "same-origin");
+    assert.deepEqual(JSON.parse(init.body), { accepted: true, version: 1 });
+    return Response.json(index < invalid.length ? invalid[index++] : valid);
+  });
+  for (let i = 0; i < invalid.length; i++) {
+    await assert.rejects(acceptAiConsent(), { code: "parse" });
+  }
+  assert.equal((await acceptAiConsent()).accepted, true);
+});
+
+test("网页确认、预检和正式请求均绑定原页面账号，账号不放入识别正文", async (t) => {
+  const seen = [];
+  const id = "测试号 / #+🍱";
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    seen.push(url);
+    assert.equal(init.headers["X-BodyTrace-Expected-User"], encodeURIComponent(id));
+    assert.equal(init.body?.includes(id) ?? false, false);
+    if (init.method === "GET") return Response.json({ version: 1, aiConsentGranted: true });
+    if (url.endsWith("/consent")) return Response.json({ accepted: true, ok: true, version: 1 });
+    return Response.json({ items: [modelItem] });
+  });
+  await acceptAiConsent({ expectedUserId: id });
+  await estimateNutritionWithDeepSeek({ expectedUserId: id, userMessage: "白饭" });
+  assert.deepEqual(seen, ["/api/v1/ai/consent", "/api/v1/ai/consent", "/api/v1/ai/estimate"]);
+  await assert.rejects(acceptAiConsent({ expectedUserId: "字".repeat(256) }), { code: "config" });
+  assert.equal(seen.length, 3);
 });

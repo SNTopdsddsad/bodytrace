@@ -2,9 +2,10 @@
  * POST /api/v1/ai/food-label
  * 拍配料表 / 营养成分表自动提取每 100g 食物草稿（1~2 张图片，单张 <= 4 MiB，内存即焚零落盘）。
  */
+import { matchesAiAccount } from "@/lib/ai-request-account";
 import { requireSession, unauthorized } from "@/lib/api-auth";
 import { LABEL_PHOTO_MAX_BYTES } from "@/lib/label-photo-image";
-import { aiGatewayErrorToResponse, parseFoodLabelForUser } from "@/services/ai";
+import { aiGatewayErrorToResponse, bindAiPermission, parseFoodLabelForUser } from "@/services/ai";
 
 export const runtime = "nodejs";
 
@@ -12,7 +13,9 @@ const MULTIPART_MAX_TOTAL_BYTES = 2 * LABEL_PHOTO_MAX_BYTES + 1024 * 1024;
 
 export async function POST(request: Request) {
   const session = await requireSession(request);
-  if (!session) return unauthorized();
+  if (!session || !matchesAiAccount(request, session.user.id)) return unauthorized();
+  const checkPermission = await bindAiPermission(session.user.id, session.session.id).catch(aiGatewayErrorToResponse);
+  if (checkPermission instanceof Response) return checkPermission;
 
   const contentLength = Number(request.headers.get("content-length") ?? 0);
   if (contentLength > MULTIPART_MAX_TOTAL_BYTES) {
@@ -75,6 +78,7 @@ export async function POST(request: Request) {
   try {
     const result = await parseFoodLabelForUser({
       userId: session.user.id,
+      checkPermission,
       rawImages,
       hint,
     });

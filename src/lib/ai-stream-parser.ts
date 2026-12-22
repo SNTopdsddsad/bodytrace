@@ -235,7 +235,7 @@ export async function consumeUpstreamChatCompletionStream(
   body: ReadableStream<Uint8Array>,
   options: {
     contentType?: string | null;
-    onContentDelta: (delta: string) => void;
+    onContentDelta: (delta: string) => void | Promise<void>;
   },
 ): Promise<string> {
   const isPlainJson =
@@ -266,13 +266,14 @@ export async function consumeUpstreamChatCompletionStream(
     const { delta } = extractUpstreamChunkDelta(rawJson);
     if (delta) {
       accumulated += delta;
-      options.onContentDelta(delta);
+      await options.onContentDelta(delta);
     }
     return accumulated;
   }
 
   const parser = new SseFrameParser();
   let sawDone = false;
+  let delivering = false;
 
   try {
     while (!sawDone) {
@@ -285,7 +286,9 @@ export async function consumeUpstreamChatCompletionStream(
         const parsed = extractUpstreamChunkDelta(frame.data);
         if (parsed.delta) {
           accumulated += parsed.delta;
-          options.onContentDelta(parsed.delta);
+          delivering = true;
+          await options.onContentDelta(parsed.delta);
+          delivering = false;
         }
         if (parsed.done) {
           sawDone = true;
@@ -299,7 +302,9 @@ export async function consumeUpstreamChatCompletionStream(
         const parsed = extractUpstreamChunkDelta(frame.data);
         if (parsed.delta) {
           accumulated += parsed.delta;
-          options.onContentDelta(parsed.delta);
+          delivering = true;
+          await options.onContentDelta(parsed.delta);
+          delivering = false;
         }
         if (parsed.done) break;
       }
@@ -307,6 +312,11 @@ export async function consumeUpstreamChatCompletionStream(
       await reader.cancel().catch(() => {});
     }
   } catch (error) {
+    if (delivering) {
+      // 消费方因授权变化而拒绝交付时停止读取，保留业务错误，不能伪装成断流。
+      await reader.cancel().catch(() => {});
+      throw error;
+    }
     if (error instanceof UpstreamStreamError) throw error;
     throw new UpstreamStreamError("AI 识别服务连接超时或网络中断，请稍后重试", true);
   } finally {

@@ -7,11 +7,12 @@
  * 3. 完整支持兑换码事务核销、试用期、账单宽限期（grace_period）、退款吊销（revoked）及跨账号防刷保护。
  */
 import { randomUUID, verify as cryptoVerify, X509Certificate } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
   aiConsent,
+  session,
   promoCode,
   subscriptionEvent,
   user,
@@ -150,9 +151,41 @@ export function computePromoPeriodEnd(params: {
 /* ==================== 云端 AI 知情同意（Apple 5.1.2(i)） ==================== */
 
 export const aiConsentInputSchema = z.object({
-  accepted: z.boolean().optional().default(true),
+  accepted: z.boolean(),
   version: z.number().int().min(1).max(100).optional().default(1),
 });
+
+function validConsentVersion(version: number | null | undefined): version is number {
+  return typeof version === "number" && Number.isInteger(version) && version >= 1 && version <= 100;
+}
+
+/** 会话和同意必须属于同一个仍有效的账号。仅内部核验时使用修订号，不向模型传递。 */
+function activeAiOwner(userId: string) {
+  return and(eq(user.id, userId), isNull(user.deletedAt), isNull(user.deletionRequestedAt));
+}
+
+function activeAiSession(userId: string, sessionId: string) {
+  return and(eq(session.userId, userId), eq(session.id, sessionId), gt(session.expiresAt, sql`UTC_TIMESTAMP(3)`));
+}
+
+export async function readAiPermission(userId: string, sessionId: string) {
+  const [row] = await db.select({
+    revision: user.aiConsentRevision,
+    version: aiConsent.version,
+    grantedAt: aiConsent.grantedAt,
+  }).from(user)
+    .innerJoin(session, activeAiSession(userId, sessionId))
+    .leftJoin(aiConsent, eq(aiConsent.userId, user.id))
+    .where(activeAiOwner(userId));
+  if (!row) return null;
+  const granted = validConsentVersion(row.version) && row.grantedAt !== null;
+  return {
+    revision: row.revision,
+    granted,
+    version: granted ? row.version : 0,
+    grantedAt: granted ? row.grantedAt?.toISOString() ?? null : null,
+  };
+}
 
 export async function getAiConsentStatus(userId: string): Promise<{
   granted: boolean;
@@ -163,7 +196,7 @@ export async function getAiConsentStatus(userId: string): Promise<{
     .select()
     .from(aiConsent)
     .where(eq(aiConsent.userId, userId));
-  if (!row) {
+  if (!validConsentVersion(row?.version)) {
     return { granted: false, version: 0, grantedAt: null };
   }
   return {
@@ -178,52 +211,41 @@ export async function hasAiConsent(userId: string): Promise<boolean> {
     .select({ version: aiConsent.version })
     .from(aiConsent)
     .where(eq(aiConsent.userId, userId));
-  return Boolean(row);
+  return validConsentVersion(row?.version);
 }
 
 export async function setAiConsentStatus(
   userId: string,
+  sessionId: string,
   input: z.infer<typeof aiConsentInputSchema>,
-): Promise<{
-  ok: true;
-  accepted: boolean;
-  aiConsentGranted: boolean;
-  version: number;
-  grantedAt: string | null;
-}> {
-  if (!input.accepted) {
-    await db.delete(aiConsent).where(eq(aiConsent.userId, userId));
+  expectedRevision: number,
+) {
+  return db.transaction(async (tx) => {
+    // 与注销保持一致的加锁顺序，已退出或处在冷静期的旧会话无权恢复授权。
+    const [owner] = await tx.select({ revision: user.aiConsentRevision })
+      .from(user).where(activeAiOwner(userId)).for("update");
+    if (!owner) return null;
+    const [active] = await tx.select({ id: session.id }).from(session)
+      .where(activeAiSession(userId, sessionId)).for("update");
+    if (!active) return null;
+    // 同意仅在进入请求时的状态仍有效时可提交。撤回始终优先，重复撤回也使旧同意请求失效。
+    if (input.accepted && owner.revision !== expectedRevision) return "conflict" as const;
+    await tx.update(user).set({ aiConsentRevision: owner.revision + 1 }).where(eq(user.id, userId));
+    if (!input.accepted) {
+      await tx.delete(aiConsent).where(eq(aiConsent.userId, userId));
+      return { ok: true, accepted: false, aiConsentGranted: false, version: 0, grantedAt: null };
+    }
+    const now = new Date();
+    await tx.insert(aiConsent).values({ userId, version: input.version, grantedAt: now })
+      .onDuplicateKeyUpdate({ set: { version: input.version, grantedAt: now } });
     return {
       ok: true,
-      accepted: false,
-      aiConsentGranted: false,
-      version: 0,
-      grantedAt: null,
-    };
-  }
-
-  const now = new Date();
-  await db
-    .insert(aiConsent)
-    .values({
-      userId,
+      accepted: true,
+      aiConsentGranted: true,
       version: input.version,
-      grantedAt: now,
-    })
-    .onDuplicateKeyUpdate({
-      set: {
-        version: input.version,
-        grantedAt: now,
-      },
-    });
-
-  return {
-    ok: true,
-    accepted: true,
-    aiConsentGranted: true,
-    version: input.version,
-    grantedAt: now.toISOString(),
-  };
+      grantedAt: now.toISOString(),
+    };
+  });
 }
 
 /* ==================== 用户权益查询 ==================== */

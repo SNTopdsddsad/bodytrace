@@ -5,10 +5,12 @@
  * 鉴权、图像 sharp 洗净、AI 知情同意与每日配额预占均在建立 SSE 数据流前同步完成，
  * 确保 400 / 401 / 403 / 413 / 429 / 503 沿用标准 HTTP JSON 错误响应。
  */
+import { matchesAiAccount } from "@/lib/ai-request-account";
 import { invalidBody, requireSession, unauthorized } from "@/lib/api-auth";
 import { LABEL_PHOTO_MAX_BYTES } from "@/lib/label-photo-image";
 import {
   aiGatewayErrorToResponse,
+  bindAiPermission,
   chatTurnSchema,
   estimateJsonInputSchema,
   estimateMealStreamForUser,
@@ -44,7 +46,9 @@ function parseJsonArrayField<T>(
 
 export async function POST(request: Request) {
   const session = await requireSession(request);
-  if (!session) return unauthorized();
+  if (!session || !matchesAiAccount(request, session.user.id)) return unauthorized();
+  const checkPermission = await bindAiPermission(session.user.id, session.session.id).catch(aiGatewayErrorToResponse);
+  if (checkPermission instanceof Response) return checkPermission;
 
   const contentLength = Number(request.headers.get("content-length") ?? 0);
   if (contentLength > MULTIPART_MAX_TOTAL_BYTES) {
@@ -108,6 +112,7 @@ export async function POST(request: Request) {
 
         const stream = await estimateMealStreamForUser({
           userId: session.user.id,
+          checkPermission,
           text,
           rawImages: rawImages.length > 0 ? rawImages : parsed.data.images,
           previousDrafts: parsed.data.previousDrafts,
@@ -135,6 +140,7 @@ export async function POST(request: Request) {
 
       const stream = await estimateMealStreamForUser({
         userId: session.user.id,
+        checkPermission,
         text,
         rawImages,
         previousDrafts,
@@ -158,6 +164,7 @@ export async function POST(request: Request) {
 
     const stream = await estimateMealStreamForUser({
       userId: session.user.id,
+      checkPermission,
       text,
       rawImages: parsed.data.images,
       previousDrafts: parsed.data.previousDrafts,

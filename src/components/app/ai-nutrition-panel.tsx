@@ -82,7 +82,12 @@ function clampField(raw: string, min: number, max: number, fallback: number): nu
   return round1(Math.min(max, Math.max(min, num)));
 }
 
-export function AiNutritionPanel({
+export function AiNutritionPanel(props: React.ComponentProps<typeof AiNutritionPanelContent>) {
+  return <AiNutritionPanelContent key={props.userId} {...props} />;
+}
+
+function AiNutritionPanelContent({
+  userId,
   date,
   canRecord,
   targetMeal,
@@ -185,6 +190,7 @@ export function AiNutritionPanel({
 
       try {
         const result = await estimateNutritionWithDeepSeek({
+          expectedUserId: userId,
           userMessage: text,
           previousDrafts: latestDrafts,
           history,
@@ -259,24 +265,28 @@ export function AiNutritionPanel({
         }
       }
     },
-    [promptBlocked, myFoods, messages, latestDrafts, latestEstimate, revisePending, scrollToBottom],
+    [promptBlocked, myFoods, messages, latestDrafts, latestEstimate, revisePending, scrollToBottom, userId],
   );
 
   async function handleConfirmConsent() {
-    if (acceptingConsent || !consentPromptText) return;
+    if (acceptingConsent || !consentPromptText || abortRef.current) return;
     const pendingText = consentPromptText;
+    const controller = new AbortController();
+    abortRef.current = controller;
     setAcceptingConsent(true);
     try {
-      await acceptAiConsent({ version: 1 });
+      await acceptAiConsent({ version: 1, expectedUserId: userId, signal: controller.signal });
+      if (controller.signal.aborted) return;
       setConsentPromptText(null);
-      setAcceptingConsent(false);
-      // 授权完成后自动无缝继续刚才的估算请求
-      setTimeout(() => {
-        void sendPrompt(pendingText, { skipUserBubble: true });
-      }, 0);
+      abortRef.current = null;
+      void sendPrompt(pendingText, { skipUserBubble: true });
     } catch (err) {
+      if (!controller.signal.aborted) {
+        toast.error(err instanceof Error ? err.message : "知情确认提交失败，请稍后重试");
+      }
+    } finally {
+      if (abortRef.current === controller) abortRef.current = null;
       setAcceptingConsent(false);
-      toast.error(err instanceof Error ? err.message : "知情确认提交失败，请稍后重试");
     }
   }
 
@@ -1043,7 +1053,12 @@ export function AiNutritionPanel({
   );
 }
 
-export function AiPrefillButton({
+export function AiPrefillButton(props: React.ComponentProps<typeof AiPrefillButtonContent>) {
+  return <AiPrefillButtonContent key={props.userId} {...props} />;
+}
+
+function AiPrefillButtonContent({
+  userId,
   foodName,
   brand,
   disabled,
@@ -1084,6 +1099,7 @@ export function AiPrefillButton({
     setBusy(true);
     try {
       const values = await prefillFoodWithDeepSeek({
+        expectedUserId: userId,
         foodName: trimmed,
         brand,
         signal: controller.signal,
@@ -1116,16 +1132,23 @@ export function AiPrefillButton({
   }
 
   async function handleAcceptAndRetry() {
-    if (accepting) return;
+    if (accepting || request.current || disabled || !present) return;
+    const controller = new AbortController();
+    request.current = controller;
     setAccepting(true);
     try {
-      await acceptAiConsent({ version: 1 });
+      await acceptAiConsent({ version: 1, expectedUserId: userId, signal: controller.signal });
+      if (controller.signal.aborted) return;
       setConsentOpen(false);
-      setAccepting(false);
+      request.current = null;
       void runPrefill();
     } catch (err) {
+      if (!controller.signal.aborted) {
+        toast.error(err instanceof Error ? err.message : "知情确认提交失败，请重试");
+      }
+    } finally {
+      if (request.current === controller) request.current = null;
       setAccepting(false);
-      toast.error(err instanceof Error ? err.message : "知情确认提交失败，请重试");
     }
   }
 

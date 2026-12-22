@@ -45,7 +45,7 @@ import {
   type AiQuotaKind,
   type AiQuotaUsage,
 } from "./ai-quota";
-import { hasAiConsent, resolveUserEntitlement } from "./entitlement";
+import { hasAiConsent, readAiPermission, resolveUserEntitlement } from "./entitlement";
 import {
   findExistingFoodByNameAndBrand,
   listFoods,
@@ -62,6 +62,7 @@ export const SEARCH_FALLBACK_WARNING = "联网检索暂不可用，已改用模�
 
 export type AiGatewayErrorCode =
   | "AI_CONSENT_REQUIRED"
+  | "AI_SESSION_EXPIRED"
   | "AI_QUOTA_EXCEEDED"
   | "AI_RATE_LIMITED"
   | "AI_INVALID_INPUT"
@@ -310,7 +311,7 @@ async function postUpstreamJson(params: {
     }
     return await response.json();
   } catch (error) {
-    if (error instanceof UpstreamHttpError) throw error;
+    if (error instanceof UpstreamHttpError || error instanceof AiGatewayError) throw error;
     throw new UpstreamHttpError("AI 识别服务连接超时或网络繁忙，请稍后重试", null, true);
   } finally {
     clearTimeout(timer);
@@ -346,17 +347,58 @@ function extractChatCompletionText(data: unknown): string {
   throw new AiGatewayError("AI 服务返回内容为空，请重试", "AI_PARSE_ERROR", 502);
 }
 
+type CheckAiPermission = () => Promise<void>;
+
+function consentRequired() {
+  return new AiGatewayError(AI_CONSENT_REQUIRED_MESSAGE, "AI_CONSENT_REQUIRED", 403);
+}
+
+/** 从已验证的会话取得快照。跨端撤回后即使又同意，旧请求也不得借用新授权继续处理。 */
+export async function bindAiPermission(userId: string, sessionId: string): Promise<CheckAiPermission> {
+  async function readRevision() {
+    const state = await readAiPermission(userId, sessionId).catch(() => {
+      throw new AiGatewayError("暂时无法核实 AI 授权，请稍后重试", "AI_UPSTREAM_ERROR", 503);
+    });
+    if (!state) throw new AiGatewayError("登录已失效，请重新登录", "AI_SESSION_EXPIRED", 401);
+    if (!state.granted) throw consentRequired();
+    return state.revision;
+  }
+  const revision = await readRevision();
+  return async () => {
+    if (revision !== await readRevision()) throw consentRequired();
+  };
+}
+
+function checkConsentForUser(userId: string, check = hasAiConsent): CheckAiPermission {
+  return async () => {
+    if (!await check(userId)) throw consentRequired();
+  };
+}
+
+/** 搜索与模型生成是独立的外部调用，每次发出前都检查。尚未外发即停止时退回已预占的额度。 */
+function checkedAiFetch(check: CheckAiPermission, refund: () => Promise<void>, send = fetch): typeof fetch {
+  let contacted = false;
+  return async (input, init) => {
+    try {
+      await check();
+    } catch (error) {
+      if (!contacted) await refund();
+      throw error;
+    }
+    contacted = true;
+    return send(input, init);
+  };
+}
+
 async function ensureConsentAndReserveQuota(
   userId: string,
   kind: AiQuotaKind,
   env: Record<string, string | undefined> | undefined,
   runtime: EffectiveAiRuntimeConfig,
+  checkPermission: CheckAiPermission,
 ): Promise<{ isPro: boolean; quota: AiQuotaUsage }> {
   assertAiServiceEnabled(runtime);
-  const consented = await hasAiConsent(userId);
-  if (!consented) {
-    throw new AiGatewayError(AI_CONSENT_REQUIRED_MESSAGE, "AI_CONSENT_REQUIRED", 403);
-  }
+  await checkPermission();
   const entitlement = await resolveUserEntitlement(userId);
   // 校验对应模型密钥与安全地址已配置后再扣额度，避免服务未配置或维护时白扣用户次数
   if (kind === "vision") {
@@ -407,6 +449,7 @@ const FOOD_LABEL_SYSTEM_PROMPT = [
 
 export async function parseFoodLabelForUser(params: {
   userId: string;
+  checkPermission?: CheckAiPermission;
   rawImages: (File | Buffer | string)[];
   hint?: string | null;
   env?: Record<string, string | undefined>;
@@ -426,12 +469,17 @@ export async function parseFoodLabelForUser(params: {
     sanitizedImages.push(await sanitizeIncomingVisionInput(img));
   }
 
+  const check = params.checkPermission ?? checkConsentForUser(params.userId);
   const { isPro, quota } = await ensureConsentAndReserveQuota(
     params.userId,
     "vision",
     params.env,
     runtimeConfig,
+    check,
   );
+  const send = checkedAiFetch(check, () => refundAiQuotaBestEffort(
+    params.userId, "vision", { env: params.env },
+  ), params.fetchImpl);
   const visionConfig = resolveVisionModelConfig(isPro, params.env, runtimeConfig);
 
   const userContent: Record<string, unknown>[] = [
@@ -453,7 +501,7 @@ export async function parseFoodLabelForUser(params: {
       url: visionConfig.chatUrl,
       apiKey: visionConfig.apiKey,
       timeoutMs: VISION_TIMEOUT_MS,
-      fetchImpl: params.fetchImpl,
+      fetchImpl: send,
       body: {
         model: visionConfig.model,
         // 默认显式关闭视觉思考链以压降延迟与输出 Token 成本，支持后台热配置动态切换
@@ -498,6 +546,7 @@ export async function parseFoodLabelForUser(params: {
     preliminary.brand,
   );
 
+  await check();
   return {
     draft: {
       ...preliminary,
@@ -875,7 +924,8 @@ async function tryOfficialDeepSeekSearch(params: {
       if (sources.length >= 3) break;
     }
     return { sources, warning: null };
-  } catch {
+  } catch (error) {
+    if (error instanceof AiGatewayError) throw error;
     return { sources: [], warning: SEARCH_FALLBACK_WARNING };
   }
 }
@@ -1084,6 +1134,7 @@ export function parseHostedEstimateOutput(
 /** 承接多轮文字/餐照饮食营养估算（POST /api/v1/ai/estimate）。 */
 export async function estimateMealForUser(params: {
   userId: string;
+  checkPermission?: CheckAiPermission;
   text: string;
   rawImages?: (File | Buffer | string)[];
   previousDrafts?: z.infer<typeof previousDraftContextSchema>[];
@@ -1109,12 +1160,17 @@ export async function estimateMealForUser(params: {
   }
 
   const quotaKind: AiQuotaKind = useVision ? "vision" : "text";
+  const check = params.checkPermission ?? checkConsentForUser(params.userId);
   const { isPro, quota } = await ensureConsentAndReserveQuota(
     params.userId,
     quotaKind,
     params.env,
     runtimeConfig,
+    check,
   );
+  const send = checkedAiFetch(check, () => refundAiQuotaBestEffort(
+    params.userId, quotaKind, { env: params.env },
+  ), params.fetchImpl);
 
   // 服务端内聚直查个人食物库与公共成分表上下文
   const previous = params.previousDrafts ?? [];
@@ -1173,7 +1229,7 @@ export async function estimateMealForUser(params: {
     const searchRes = await tryOfficialDeepSeekSearch({
       textConfig: modelConfig,
       topic,
-      fetchImpl: params.fetchImpl,
+      fetchImpl: send,
     });
     sources = searchRes.sources;
     searchWarning = searchRes.warning;
@@ -1197,7 +1253,7 @@ export async function estimateMealForUser(params: {
       url: modelConfig.chatUrl,
       apiKey: modelConfig.apiKey,
       timeoutMs: useVision ? VISION_TIMEOUT_MS : TEXT_TIMEOUT_MS,
-      fetchImpl: params.fetchImpl,
+      fetchImpl: send,
       body: requestBody,
     });
     completionText = extractChatCompletionText(responseData);
@@ -1223,6 +1279,7 @@ export async function estimateMealForUser(params: {
     revising,
   });
 
+  await check();
   return {
     reply: parsed.reply,
     items: parsed.items,
@@ -1272,6 +1329,7 @@ const defaultEstimateStreamDeps: EstimateMealStreamDeps = {
  */
 export async function estimateMealStreamForUser(params: {
   userId: string;
+  checkPermission?: CheckAiPermission;
   text: string;
   rawImages?: (File | Buffer | string)[];
   previousDrafts?: z.infer<typeof previousDraftContextSchema>[];
@@ -1306,16 +1364,14 @@ export async function estimateMealStreamForUser(params: {
   let quota: AiQuotaUsage;
   let modelConfig: ModelEndpointConfig;
   const quotaKind: AiQuotaKind = useVision ? "vision" : "text";
+  const check = params.checkPermission ?? checkConsentForUser(params.userId, deps.hasAiConsent);
 
   try {
     for (const img of incomingImages) {
       sanitizedImages.push(await sanitizeIncomingVisionInput(img));
     }
 
-    const consented = await deps.hasAiConsent(params.userId);
-    if (!consented) {
-      throw new AiGatewayError(AI_CONSENT_REQUIRED_MESSAGE, "AI_CONSENT_REQUIRED", 403);
-    }
+    await check();
 
     const entitlement = await deps.resolveUserEntitlement(params.userId);
     isPro = entitlement.isPro;
@@ -1337,7 +1393,9 @@ export async function estimateMealStreamForUser(params: {
   const previous = params.previousDrafts ?? [];
   const history = params.history ?? [];
   const revising = previous.length > 0;
-  const fetchFn = params.fetchImpl ?? fetch;
+  const fetchFn = checkedAiFetch(check, () => deps.refundAiQuotaBestEffort(
+    params.userId, quotaKind, { env: params.env },
+  ), params.fetchImpl);
   const timeoutMs = useVision ? VISION_TIMEOUT_MS : TEXT_TIMEOUT_MS;
   const encoder = new TextEncoder();
 
@@ -1424,7 +1482,7 @@ export async function estimateMealStreamForUser(params: {
           const searchRes = await tryOfficialDeepSeekSearch({
             textConfig: modelConfig,
             topic,
-            fetchImpl: params.fetchImpl,
+            fetchImpl: fetchFn,
           });
           sources = searchRes.sources;
           searchWarning = searchRes.warning;
@@ -1457,7 +1515,8 @@ export async function estimateMealStreamForUser(params: {
             },
             body: serializedBody,
           });
-        } catch {
+        } catch (error) {
+          if (error instanceof AiGatewayError) throw error;
           throw new UpstreamHttpError(
             "AI 识别服务连接超时或网络繁忙，请稍后重试",
             null,
@@ -1498,14 +1557,17 @@ export async function estimateMealStreamForUser(params: {
 
         await consumeUpstreamChatCompletionStream(response.body, {
           contentType: response.headers.get("content-type"),
-          onContentDelta: (delta) => {
+          onContentDelta: async (delta) => {
             const progressiveEvents = sniffer.feed(delta);
+            // 只在将要交付一批识别事件时查库，不按模型令牌逐字查询。
+            if (progressiveEvents.length) await check();
             for (const ev of progressiveEvents) {
               enqueue(ev.event, ev.data);
             }
           },
         });
 
+        await check();
         for (const ev of sniffer.finish()) {
           enqueue(ev.event, ev.data);
         }
@@ -1575,7 +1637,7 @@ export async function estimateMealStreamForUser(params: {
           ) {
             enqueue("error", { code: "AI_PARSE_ERROR", error: error.message });
           } else if (error instanceof AiGatewayError) {
-            enqueue("error", { code: "AI_UPSTREAM_ERROR", error: error.message });
+            enqueue("error", { code: error.code, error: error.message });
           } else {
             await deps.refundAiQuotaBestEffort(params.userId, quotaKind, {
               env: params.env,
@@ -1615,6 +1677,7 @@ export async function estimateMealStreamForUser(params: {
 /** 自定义食物表单的「按名称 + 品牌 AI 帮填」（POST /api/v1/ai/prefill-food）。 */
 export async function prefillFoodForUser(params: {
   userId: string;
+  checkPermission?: CheckAiPermission;
   name: string;
   brand?: string | null;
   env?: Record<string, string | undefined>;
@@ -1629,12 +1692,17 @@ export async function prefillFoodForUser(params: {
   const runtimeConfig = await getEffectiveAiRuntimeConfig({ env: params.env });
   assertAiServiceEnabled(runtimeConfig);
 
+  const check = params.checkPermission ?? checkConsentForUser(params.userId);
   const { isPro, quota } = await ensureConsentAndReserveQuota(
     params.userId,
     "text",
     params.env,
     runtimeConfig,
+    check,
   );
+  const send = checkedAiFetch(check, () => refundAiQuotaBestEffort(
+    params.userId, "text", { env: params.env },
+  ), params.fetchImpl);
   const textConfig = resolveTextModelConfig(params.env, { isPro, runtime: runtimeConfig });
 
   const searchTopic = [cleanBrand, cleanName].filter(Boolean).join(" ");
@@ -1643,7 +1711,7 @@ export async function prefillFoodForUser(params: {
     ? await tryOfficialDeepSeekSearch({
         textConfig,
         topic: searchTopic,
-        fetchImpl: params.fetchImpl,
+        fetchImpl: send,
       })
     : { sources: [], warning: null };
 
@@ -1686,7 +1754,7 @@ export async function prefillFoodForUser(params: {
       url: textConfig.chatUrl,
       apiKey: textConfig.apiKey,
       timeoutMs: TEXT_TIMEOUT_MS,
-      fetchImpl: params.fetchImpl,
+      fetchImpl: send,
       body: requestBody,
     });
     completionText = extractChatCompletionText(responseData);
@@ -1725,6 +1793,7 @@ export async function prefillFoodForUser(params: {
     assumption: first.assumption,
   };
 
+  await check();
   return {
     draft,
     ...draft,
