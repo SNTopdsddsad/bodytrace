@@ -43,6 +43,8 @@ export const user = mysqlTable(
     phoneNumber: varchar("phone_number", { length: 64 }).unique(),
     phoneNumberVerified: boolean("phone_number_verified").notNull().default(false),
     image: text("image"),
+    /** 撤回仍删除授权记录，保留递增序号拒绝先前会话的迟到授权。 */
+    aiConsentRevision: int("ai_consent_revision").notNull().default(0),
     deletionRequestedAt: datetime("deletion_requested_at", { mode: "date", fsp: 3 }),
     deletedAt: datetime("deleted_at", { mode: "date", fsp: 3 }),
     deletionRestoredAt: datetime("deletion_restored_at", { mode: "date", fsp: 3 }),
@@ -920,6 +922,53 @@ export const entitlementSources = [
   "promo_code",
   "admin_grant",
 ] as const;
+
+export const appleStoreEnvironments = ["Production", "Sandbox"] as const;
+
+/** 一个库只能写入一个商店环境。迁移为已有正式库建立唯一标记。 */
+export const appleStoreLedger = mysqlTable(
+  "bodytrace_apple_store_ledger",
+  {
+    id: int("id").primaryKey(),
+    environment: mysqlEnum("environment", appleStoreEnvironments).notNull(),
+  },
+  (t) => [
+    check("apple_store_ledger_singleton", sql`${t.id} = 1`),
+    unique("apple_store_ledger_environment_unique").on(t.environment),
+  ],
+);
+
+/** 独立保存每条原始交易链，切换计划或收到尚未认领的通知时仍保留归属及事件顺序。 */
+export const appleSubscription = mysqlTable(
+  "bodytrace_apple_subscription",
+  {
+    originalTransactionId: varchar("original_transaction_id", { length: 191 }).primaryKey(),
+    userId: varchar("user_id", { length: 255 }).references(() => user.id, { onDelete: "set null" }),
+    environment: mysqlEnum("environment", appleStoreEnvironments).notNull(),
+    appAccountToken: varchar("app_account_token", { length: 36 }).notNull(),
+    transactionId: varchar("transaction_id", { length: 191 }).notNull(),
+    plan: mysqlEnum("plan", entitlementPlans).notNull(),
+    status: mysqlEnum("status", entitlementStatuses).notNull(),
+    purchaseDate: datetime("purchase_date", { mode: "date", fsp: 3 }).notNull(),
+    expiresDate: datetime("expires_date", { mode: "date", fsp: 3 }),
+    currentPeriodEnd: datetime("current_period_end", { mode: "date", fsp: 3 }),
+    revocationDate: datetime("revocation_date", { mode: "date", fsp: 3 }),
+    signedDate: datetime("signed_date", { mode: "date", fsp: 3 }).notNull(),
+    renewalSignedDate: datetime("renewal_signed_date", { mode: "date", fsp: 3 }),
+    autoRenew: boolean("auto_renew").notNull().default(false),
+  },
+  (t) => [
+    foreignKey({
+      name: "apple_subscription_environment_fk",
+      columns: [t.environment],
+      foreignColumns: [appleStoreLedger.environment],
+    }),
+    unique("apple_subscription_tx_unique").on(t.transactionId),
+    index("apple_subscription_user_idx").on(t.userId),
+  ],
+);
+
+export type AppleSubscriptionRow = typeof appleSubscription.$inferSelect;
 
 /** 用户当前会员权益 1:1 极速鉴权快照表（解耦具体支付渠道）。 */
 export const userEntitlement = mysqlTable(
