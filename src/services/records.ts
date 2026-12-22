@@ -5,6 +5,7 @@
  * 各类数据的删除放在同一事务里，避免清一半失败留下不一致状态。
  */
 import { and, count, eq, inArray, isNull } from "drizzle-orm";
+import { revokeBuddyDevicesInTx } from "./devices";
 import { setEnergyConsentInTx } from "./energy-consent";
 import { MEAL_ORDER } from "@/lib/nutrition";
 import { db } from "@/db";
@@ -85,6 +86,8 @@ export async function clearAllRecords(userId: string): Promise<RecordCounts> {
     const photoKeys = await tx.select({ objectKey: mealPhoto.objectKey, thumbKey: mealPhoto.thumbKey })
       .from(mealPhoto).where(mealPhotosForUser).for("update");
     await setEnergyConsentInTx(tx, userId, { enabled: false });
+    // 清空后不能再凭旧桌面令牌读取新记录。搭子的设备仍归对方管理。
+    await revokeBuddyDevicesInTx(tx, [userId]);
     const [energyResult] = await tx.delete(dailyEnergy).where(eq(dailyEnergy.userId, userId));
     const [photosResult] = await tx.delete(mealPhoto).where(mealPhotosForUser);
     const [mealsResult] = await tx.delete(mealEntry).where(eq(mealEntry.userId, userId));

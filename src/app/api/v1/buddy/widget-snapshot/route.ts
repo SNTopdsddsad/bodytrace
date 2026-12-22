@@ -7,10 +7,11 @@
  */
 import { getSession, unauthorized } from "@/lib/api-auth";
 import { authenticateWidgetToken } from "@/services/devices";
-import { getBuddyWidgetSnapshot } from "@/services/buddy";
+import { BuddyServiceError, getBuddyWidgetSnapshot } from "@/services/buddy";
 
 export async function GET(request: Request) {
   const widgetAuth = await authenticateWidgetToken(request);
+  if (request.headers.has("x-widget-token") && !widgetAuth) return unauthorized();
   let userId = widgetAuth?.userId ?? null;
   if (!userId) {
     const session = await getSession();
@@ -18,6 +19,18 @@ export async function GET(request: Request) {
   }
   if (!userId) return unauthorized();
 
-  const snapshot = await getBuddyWidgetSnapshot(userId);
-  return Response.json({ snapshot });
+  try {
+    const snapshot = await getBuddyWidgetSnapshot(userId);
+    if (widgetAuth) {
+      const current = await authenticateWidgetToken(request);
+      if (!current || current.userId !== userId || current.deviceId !== widgetAuth.deviceId ||
+          current.tokenHash !== widgetAuth.tokenHash) return unauthorized();
+    }
+    return Response.json({ snapshot }, { headers: { "Cache-Control": "private, no-store" } });
+  } catch (error) {
+    if (error instanceof BuddyServiceError) {
+      return Response.json({ error: error.message, code: error.code }, { status: error.status });
+    }
+    throw error;
+  }
 }

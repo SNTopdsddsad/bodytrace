@@ -2,15 +2,14 @@
  * POST /api/v1/buddy/nudge  向饭搭子发送温和预设提醒打卡（15 分钟冷却 + 每日 6 次上限 + APNs 推送）
  */
 import { invalidBody, requireSession, unauthorized } from "@/lib/api-auth";
-import { buddyNudgeSchema } from "@/lib/buddy";
+import { buddyNudgeSchema, optionalBuddyBody } from "@/lib/buddy";
 import { BuddyServiceError, sendBuddyNudge } from "@/services/buddy";
 
 export async function POST(request: Request) {
   const session = await requireSession(request);
   if (!session) return unauthorized();
 
-  const rawBody = await request.json().catch(() => ({}));
-  const parsed = buddyNudgeSchema.safeParse(rawBody ?? {});
+  const parsed = buddyNudgeSchema.safeParse(await optionalBuddyBody(request));
   if (!parsed.success) return invalidBody(parsed.error);
 
   try {
@@ -18,6 +17,7 @@ export async function POST(request: Request) {
     return Response.json(
       {
         nudge: result.nudge,
+        linkId: result.linkId,
         cooldownSeconds: result.cooldownSeconds,
         remainingToday: result.remainingToday,
         pushStatus: result.push.status,
@@ -29,7 +29,7 @@ export async function POST(request: Request) {
       const headers = error.retryAfterSeconds
         ? { "Retry-After": String(error.retryAfterSeconds) }
         : undefined;
-      return Response.json({ error: error.message }, { status: error.status, headers });
+      return Response.json({ error: error.message, code: error.code }, { status: error.status, headers });
     }
     throw error;
   }

@@ -9,10 +9,10 @@ export async function GET() {
   if (!session) return unauthorized();
   try {
     const data = await getBuddyToday(session.user.id);
-    return Response.json(data);
+    return Response.json(data, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     if (error instanceof BuddyServiceError) {
-      return Response.json({ error: error.message }, { status: error.status });
+      return Response.json({ error: error.message, code: error.code }, { status: error.status });
     }
     throw error;
   }

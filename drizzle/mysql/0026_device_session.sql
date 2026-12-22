@@ -1,0 +1,2 @@
+ALTER TABLE `bodytrace_device_token` ADD `session_id` varchar(255);--> statement-breakpoint
+ALTER TABLE `bodytrace_device_token` ADD CONSTRAINT `bodytrace_device_token_session_id_bodytrace_session_id_fk` FOREIGN KEY (`session_id`) REFERENCES `bodytrace_session`(`id`) ON DELETE cascade ON UPDATE no action;

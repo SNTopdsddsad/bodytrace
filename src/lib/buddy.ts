@@ -90,8 +90,22 @@ export const buddyBindSchema = z
   })
   .strict();
 
+/** 旧版未发送绑定编号，新客户端限定只操作用户刚刚确认的那一桌。 */
+export const buddyLinkMutationSchema = z.object({ expectedLinkId: z.string().uuid().optional() }).strict();
+
+/** 只将真正没有请求体的旧版调用视为空对象。损坏的 JSON、空白和显式 null 都必须拒绝。 */
+export async function optionalBuddyBody(request: Request): Promise<unknown> {
+  try {
+    const text = await request.text();
+    return text.length === 0 ? {} : JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
 export const buddyPreferencesSchema = z
   .object({
+    ...buddyLinkMutationSchema.shape,
     sharePhotos: z.boolean().optional(),
     shareCalories: z.boolean().optional(),
   })
@@ -103,6 +117,7 @@ export const buddyPreferencesSchema = z
 
 export const buddyNudgeSchema = z
   .object({
+    ...buddyLinkMutationSchema.shape,
     presetKey: z.enum(BUDDY_NUDGE_PRESET_KEYS).default("remind_meal"),
     requestId: z.string().uuid().optional(),
   })
@@ -110,6 +125,7 @@ export const buddyNudgeSchema = z
 
 export const devicePushTokenPutSchema = z
   .object({
+    ...buddyLinkMutationSchema.shape,
     deviceId: z.string().trim().min(8).max(128),
     platform: z.enum(["ios", "android"]).default("ios"),
     apnsToken: z

@@ -17,12 +17,8 @@ import { and, eq, isNotNull, isNull, like, lte, or } from "drizzle-orm";
 import { db } from "@/db";
 import {
   account,
-  buddyInvite,
-  buddyLink,
-  buddyMember,
   dailyEnergy,
   energyConsent,
-  deviceToken,
   session,
   user,
   verification,
@@ -36,6 +32,7 @@ import {
   isAccountDeletionExpired,
 } from "@/lib/account-deletion";
 import { appleSignIn, decryptAppleRefreshToken, revokeAppleRefreshToken } from "@/lib/apple-signin";
+import { unbindBuddyAndRevokeDevicesInTx } from "./buddy";
 import { setEnergyConsentInTx } from "./energy-consent";
 import { normalizeMainlandPhoneNumber } from "@/lib/phone-number";
 
@@ -68,49 +65,16 @@ type LockedUserForLifecycle = {
 export type UnboundBuddyInfo = {
   exBuddyUserId: string;
   linkId: string;
+  notify?: () => Promise<void>;
 };
 
-/**
- * 账号注销冷静期与正式封存时解除社交搭子、桌面组件及推送令牌的统一钩子。
- * 兼容仅注入基础认证表的合规单元测试桩（表对象未定义时安全跳过）。
- */
+/** 注销和手动解绑走相同的锁顺序。只使用事务内捕获的旧设备通知回调。 */
 export async function unbindUserSocialRelations(
   tx: DbTransaction,
   userId: string,
 ): Promise<UnboundBuddyInfo | null> {
-  if (deviceToken) {
-    await tx.delete(deviceToken).where(eq(deviceToken.userId, userId));
-  }
-  if (buddyInvite) {
-    await tx.delete(buddyInvite).where(eq(buddyInvite.creatorUserId, userId));
-  }
-  if (!buddyMember || !buddyLink) return null;
-  const [member] = await tx
-    .select({ linkId: buddyMember.linkId, buddyUserId: buddyMember.buddyUserId })
-    .from(buddyMember)
-    .where(eq(buddyMember.userId, userId));
-  if (!member) return null;
-
-  // 统一先锁共享的 buddy_link 主键行，避免与前搭子并发解绑产生 AB-BA 死锁。
-  const [lockedLink] = await tx
-    .select({ id: buddyLink.id, status: buddyLink.status })
-    .from(buddyLink)
-    .where(eq(buddyLink.id, member.linkId))
-    .for("update");
-  if (!lockedLink || lockedLink.status !== "active") return null;
-
-  await tx.delete(buddyMember).where(eq(buddyMember.linkId, member.linkId));
-  await tx
-    .update(buddyLink)
-    .set({
-      status: "unbound",
-      unboundByUserId: userId,
-      unboundAt: new Date(),
-      updatedAt: new Date(),
-    })
-    .where(eq(buddyLink.id, member.linkId));
-
-  return { exBuddyUserId: member.buddyUserId, linkId: member.linkId };
+  const { exBuddyUserId, linkId, notify } = await unbindBuddyAndRevokeDevicesInTx(tx, userId);
+  return exBuddyUserId && linkId ? { exBuddyUserId, linkId, notify } : null;
 }
 
 export type SocialRelationsUnbinder = (
@@ -118,21 +82,11 @@ export type SocialRelationsUnbinder = (
   userId: string,
 ) => Promise<UnboundBuddyInfo | null | void>;
 
-function dispatchSilentBuddyUnboundPush(unbound: UnboundBuddyInfo | null | void): void {
-  if (!unbound?.exBuddyUserId) return;
-  void import("@/services/devices")
-    .then(({ dispatchApnsToUser }) =>
-      dispatchApnsToUser(unbound.exBuddyUserId, {
-        pushType: "background",
-        priority: 5,
-        collapseId: `bt-buddy-${unbound.linkId}`,
-        payload: {
-          aps: { "content-available": 1 },
-          btType: "buddy_unbound",
-        },
-      }),
-    )
-    .catch(() => undefined);
+function dispatchSilentBuddyUnboundPush(
+  unbound: UnboundBuddyInfo | null | void,
+  waitUntil: (task: Promise<void>) => void,
+): void {
+  if (unbound?.notify) waitUntil(unbound.notify().catch(() => undefined));
 }
 
 type AppleToken = { id: string; userId: string; refreshToken: string | null };
@@ -213,6 +167,7 @@ async function archiveLockedUserInTx(
     })
     .where(eq(user.id, row.id));
 
+  await unbindSocial(tx, row.id);
   await tx.delete(session).where(eq(session.userId, row.id));
   await tx.delete(energyConsent).where(eq(energyConsent.userId, row.id));
   await tx.delete(dailyEnergy).where(eq(dailyEnergy.userId, row.id));
@@ -223,7 +178,6 @@ async function archiveLockedUserInTx(
     .delete(verification)
     .where(and(like(verification.identifier, "reset-password:%"), eq(verification.value, row.id)));
 
-  await unbindSocial(tx, row.id);
   return true;
 }
 
@@ -271,12 +225,12 @@ export async function requestAccountDeletion(
 
     // 冷静期内允许恢复历史，恢复后须重新同意才能继续上传。
     await setEnergyConsentInTx(tx, userId, { enabled: false });
+    unboundBuddy = await unbindSocial(tx, userId);
     await tx.delete(session).where(eq(session.userId, userId));
     await tx
       .delete(verification)
       .where(and(like(verification.identifier, "reset-password:%"), eq(verification.value, userId)));
     await collectAppleTokens(tx, userId, tokens);
-    unboundBuddy = await unbindSocial(tx, userId);
 
     const effectiveAt = computeAccountDeletionEffectiveAt(deletionRequestedAt);
     return {
@@ -288,7 +242,7 @@ export async function requestAccountDeletion(
   }, waitUntil);
 
   // 事务提交后静默推送给前搭子，即时清空其桌面饭搭子小组件。
-  dispatchSilentBuddyUnboundPush(unboundBuddy);
+  dispatchSilentBuddyUnboundPush(unboundBuddy, waitUntil);
   return response;
 }
 

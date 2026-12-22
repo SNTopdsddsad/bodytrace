@@ -38,7 +38,7 @@ function load(path, modules) {
 function fixture(t, duringSign) {
   const sql = new DatabaseSync(":memory:");
   t.after(() => sql.close());
-  for (const key of ["user", "buddyMember", "buddyLink", "buddyNudge", "buddyInvite", "mealEntry", "mealPhoto"]) {
+  for (const key of ["user", "session", "deviceToken", "buddyMember", "buddyLink", "buddyNudge", "buddyInvite", "mealEntry", "mealPhoto"]) {
     const table = schema[key];
     const columns = Object.values(orm.getTableColumns(table)).map((column) => '"'+column.name+'"');
     sql.exec("CREATE TABLE " + orm.getTableName(table) + " (" + columns.join(", ") + ")");
@@ -54,6 +54,7 @@ function fixture(t, duringSign) {
   `);
   const calls = { pushes: [], signs: [] };
   const db = drizzle(async (query, params, method) => {
+    calls.beforeQuery?.(query, sql);
     // 提醒记录唯一省略的字段 read_at 在 MySQL 中默认为 NULL。
     const plain = query.replace(/ for update$/i, "").replace(/, default, /i, ", null, ");
     const stmt = sql.prepare(plain);
@@ -76,6 +77,20 @@ function fixture(t, duringSign) {
       throw error;
     }
   };
+  const membership = load("../src/services/buddy-membership.ts", {
+    "drizzle-orm": orm, "@/db/schema": schema,
+  });
+  const devices = load("../src/services/devices.ts", {
+    "drizzle-orm": orm, "@/db": { db }, "@/db/schema": schema, "@/lib/buddy": rules,
+    "./buddy-membership": membership,
+    "@/lib/apns": {
+      isApnsConfigured: () => true,
+      sendApnsNotification: async (packet) => {
+        calls.pushes.push(packet);
+        return calls.onDispatch?.(packet) ?? { ok: true };
+      },
+    },
+  });
   const service = load("../src/services/buddy.ts", {
     "node:crypto": crypto, "drizzle-orm": orm, "drizzle-orm/mysql-core": mysql,
     "@/db": { db }, "@/db/schema": schema, "@/lib/buddy": {
@@ -89,7 +104,8 @@ function fixture(t, duringSign) {
       return "https://cos.invalid/" + key;
     } },
     "./goals": { getGoals: async () => ({ calories: 1600 }) },
-    "./devices": { dispatchApnsToUser: async (id) => {
+    "./buddy-membership": membership,
+    "./devices": { ...devices, dispatchApnsToUser: async (id) => {
       calls.pushes.push(id);
       return { status: "sent" };
     } },
@@ -98,7 +114,7 @@ function fixture(t, duringSign) {
     VALUES ('b','${date}','lunch','peer-photo','2026-12-12 03:45:00')`);
   const snapshot = () => service.getBuddyWidgetSnapshot("a", noon);
   const send = (body = invitation) => service.sendBuddyNudge("a", body, noon);
-  return { sql, calls, photo, snapshot, send, service, db };
+  return { sql, calls, photo, snapshot, send, service, db, devices };
 }
 
 test("无对端、非互指、关系失效或换绑时不查询搭子照片", async (t) => {
@@ -247,5 +263,289 @@ test("桌面入口拒绝无上下文和损坏的请求，失效时附带新快�
   const response = await post(JSON.stringify(invitation));
   assert.equal(response.status, 409);
   assert.equal((await response.json()).snapshot.buddy.meals[0].mealType, "lunch");
+  assert.deepEqual(app.calls.pushes, []);
+});
+
+function endpoint(app, path) {
+  return load("../src/app/api/v1/" + path + "/route.ts", {
+    "@/lib/buddy": rules,
+    "@/lib/api-auth": {
+      requireSession: async () => ({ user: { id: "a" }, session: { id: "login-a" } }),
+      getSession: async () => ({ user: { id: "a" }, session: { id: "login-a" } }),
+      invalidBody: () => new Response(null, { status: 400 }),
+      unauthorized: () => new Response(null, { status: 401 }),
+    },
+    "@/services/buddy": app.service,
+    "@/services/devices": app.devices,
+  });
+}
+
+function mutation(app, path, method, body) {
+  return endpoint(app, path)[method](new Request("https://fixture.invalid", { method, body }));
+}
+
+function addSession(app, id) {
+  app.sql.prepare("INSERT INTO bodytrace_session(id,user_id,created_at,expires_at) VALUES(?,?,?,?)")
+    .run("login-" + id, id, "2001-01-01 00:00:00", "2099-01-01 00:00:00");
+}
+
+const deviceData = { deviceId: "local-device-001", platform: "ios", apnsEnvironment: "sandbox" };
+const tokenA = "ab".repeat(32);
+const tokenB = "cd".repeat(32);
+
+function register(app, id = "a", patch = {}) {
+  return app.devices.upsertDevicePushToken(id, { ...deviceData, ...patch }, "login-" + id);
+}
+
+function widgetRequest(registration) {
+  return new Request("https://fixture.invalid", { headers: { "X-Widget-Token": registration.widgetToken } });
+}
+
+test("绑定已变化的五种写入都返回同一 409，无更新、无通知、无登记", async (t) => {
+  const app = fixture(t);
+  addSession(app, "a");
+  const expectedLinkId = crypto.randomUUID();
+  for (const [path, method, extra] of [
+    ["buddy/preferences", "PATCH", { shareCalories: false }],
+    ["buddy", "DELETE", {}],
+    ["buddy/nudge", "POST", { presetKey: "cheer" }],
+    ["buddy/nudges/read", "POST", {}],
+    ["devices/push-token", "PUT", deviceData],
+  ]) {
+    const response = await mutation(app, path, method, JSON.stringify({ ...extra, expectedLinkId }));
+    assert.equal(response.status, 409, path);
+    assert.equal((await response.json()).code, "BUDDY_LINK_CHANGED");
+    assert.equal((await mutation(app, path, method, JSON.stringify({ ...extra, expectedLinkId: "bad" }))).status, 400);
+  }
+  const today = await app.service.getBuddyToday("a", date, noon);
+  assert.equal(today.linkId, linkId);
+  assert.equal(today.myPreferences.shareCalories, true);
+  assert.equal(today.todayNudges.length, 0);
+  assert.equal(app.sql.prepare("SELECT COUNT(*) AS n FROM bodytrace_device_token").get().n, 0);
+  assert.deepEqual(app.calls.pushes, []);
+});
+
+test("解绑、已读、提醒、设备撤回只兼容无正文，损坏请求绝不降级", async (t) => {
+  const app = fixture(t);
+  addSession(app, "a");
+  const registered = await register(app);
+  const request = widgetRequest(registered);
+  for (const [path, method] of [
+    ["buddy", "DELETE"], ["buddy/nudges/read", "POST"], ["buddy/nudge", "POST"], ["devices/push-token", "DELETE"],
+  ]) {
+    for (const raw of ["{", " ", "null", "[]", '{"unrelated":true}']) {
+      assert.equal((await mutation(app, path, method, raw)).status, 400);
+    }
+  }
+  assert.equal((await app.devices.authenticateWidgetToken(request)).userId, "a");
+  assert.equal((await mutation(app, "buddy/nudges/read", "POST")).status, 200);
+  assert.equal((await mutation(app, "buddy/nudge", "POST")).status, 201);
+  assert.equal((await mutation(app, "buddy", "DELETE")).status, 200);
+  assert.equal(await app.devices.authenticateWidgetToken(request), null);
+  assert.equal((await mutation(app, "devices/push-token", "DELETE")).status, 200);
+});
+
+test("同桌写入正常生效，已读只覆盖此桌，重复纸条回显关系编号并且不重复推送", async (t) => {
+  const app = fixture(t);
+  const { sql, service } = app;
+  const insert = sql.prepare("INSERT INTO bodytrace_buddy_nudge (id,link_id,sender_user_id,receiver_user_id) VALUES (?,?,'b','a')");
+  insert.run("other", crypto.randomUUID());
+  insert.run("current", linkId);
+  assert.equal(await service.markBuddyNudgesRead("a", noon, linkId), 1);
+  assert.equal(sql.prepare("SELECT id FROM bodytrace_buddy_nudge WHERE read_at IS NULL").get().id, "other");
+  const changed = await service.updateBuddyPreferences("a", { expectedLinkId: linkId, sharePhotos: false });
+  assert.equal(changed.shareCalories, true);
+  assert.equal(changed.sharePhotos, false);
+  const body = JSON.stringify({ expectedLinkId: linkId, presetKey: "cheer", requestId: crypto.randomUUID() });
+  const first = await mutation(app, "buddy/nudge", "POST", body);
+  assert.equal(first.status, 201);
+  assert.equal((await first.json()).linkId, linkId);
+  assert.equal((await mutation(app, "buddy/nudge", "POST", body)).status, 200);
+  assert.deepEqual(app.calls.pushes, ["b", "b"]);
+});
+
+test("预读与事务加锁之间换绑不会把旧纸条发给新人", async (t) => {
+  const app = fixture(t);
+  let swapped = false;
+  app.calls.beforeQuery = (query, sql) => {
+    if (swapped || !/for update$/i.test(query)) return;
+    swapped = true;
+    sql.exec("UPDATE bodytrace_buddy_link SET status='unbound'; DELETE FROM bodytrace_buddy_member;");
+  };
+  await assert.rejects(app.send({ presetKey: "cheer", requestId: crypto.randomUUID(), expectedLinkId: linkId }),
+    { status: 409, code: "BUDDY_LINK_CHANGED" });
+  assert.equal(swapped, true);
+  assert.deepEqual(app.calls.pushes, []);
+});
+
+test("双方解绑即撤回旧凭据，同会话在新绑定后可以复用旧版设备编号", async (t) => {
+  const app = fixture(t);
+  addSession(app, "a");
+  addSession(app, "b");
+  const mine = widgetRequest(await register(app, "a", { expectedLinkId: linkId, apnsToken: tokenA }));
+  const peer = widgetRequest(await register(app, "b", { apnsToken: tokenB }));
+  const revoked = await app.db.transaction((tx) => app.service.unbindBuddyAndRevokeDevicesInTx(tx, "a", noon, linkId));
+  assert.equal(await app.devices.authenticateWidgetToken(mine), null);
+  assert.equal(await app.devices.authenticateWidgetToken(peer), null);
+  assert.deepEqual(app.calls.pushes, []);
+  await revoked.notify();
+  assert.equal(app.calls.pushes.length, 2);
+  assert.ok(app.calls.pushes.every(({ payload, expirationEpochSec }) =>
+    payload.btType === "buddy_unbound" && !payload.aps.alert && expirationEpochSec === 0));
+  await assert.rejects(register(app, "a", { expectedLinkId: linkId }), { status: 409, code: "BUDDY_LINK_CHANGED" });
+  await assert.rejects(register(app, "a", { apnsToken: tokenA }), { status: 409 });
+  const replacement = crypto.randomUUID();
+  app.sql.prepare("INSERT INTO bodytrace_buddy_link(id,user_a_id,user_b_id,status,created_at) VALUES (?,'a','b','active','2098-04-01 00:00:00')").run(replacement);
+  app.sql.prepare("INSERT INTO bodytrace_buddy_member (user_id,link_id,buddy_user_id) VALUES ('a',?,'b'), ('b',?,'a')").run(replacement, replacement);
+  for (const [owner, token] of [["a", tokenA], ["b", tokenB]]) {
+    const next = await register(app, owner, { apnsToken: token });
+    const renewed = await register(app, owner);
+    assert.equal(renewed.hasApnsToken, true);
+    assert.equal(await app.devices.authenticateWidgetToken(widgetRequest(next)), null);
+    assert.equal((await app.devices.authenticateWidgetToken(widgetRequest(renewed))).userId, owner);
+  }
+});
+
+test("设备轮换、换号、清场及过期会话都不能恢复旧授权", async (t) => {
+  const app = fixture(t);
+  addSession(app, "a");
+  addSession(app, "b");
+  const first = await register(app, "a", { apnsToken: tokenA });
+  const a = await register(app, "a", { apnsToken: tokenB });
+  assert.equal(await app.devices.authenticateWidgetToken(widgetRequest(first)), null);
+  app.sql.exec("UPDATE bodytrace_session SET created_at='2097-01-01 00:00:00' WHERE user_id='b'");
+  const b = await register(app, "b", { apnsToken: tokenB });
+  assert.equal(await app.devices.authenticateWidgetToken(widgetRequest(a)), null);
+  await assert.rejects(register(app, "a", { apnsToken: tokenB }), { status: 409 });
+  assert.equal((await app.devices.authenticateWidgetToken(widgetRequest(b))).userId, "b");
+  app.sql.exec("UPDATE bodytrace_session SET created_at='2001-01-01 00:00:00' WHERE user_id='b'");
+  await app.db.transaction((tx) => app.devices.revokeBuddyDevicesInTx(tx, ["b"]));
+  assert.equal(await app.devices.authenticateWidgetToken(widgetRequest(b)), null);
+  await assert.rejects(register(app, "b", { apnsToken: tokenB }), { status: 409 });
+  app.sql.exec("DELETE FROM bodytrace_session WHERE user_id='b'");
+  await assert.rejects(register(app, "b", { deviceId: "another-device" }), { status: 401 });
+});
+
+test("APNs 清理迟到的失效通知不会抹掉轮换后的新令牌，也不向失效关系发送", async (t) => {
+  const app = fixture(t);
+  addSession(app, "a");
+  await register(app, "a", { apnsToken: tokenA });
+  const send = (expectedLinkId) => app.devices.dispatchApnsToUser("a", {
+    expectedLinkId, priority: 5, pushType: "background", payload: { btType: "buddy_sync" },
+  });
+  assert.equal((await send(crypto.randomUUID())).status, "no_devices");
+  app.calls.onDispatch = () => {
+    app.sql.prepare("UPDATE bodytrace_device_token SET apns_token=?").run(tokenB);
+    return { ok: false, invalidToken: true };
+  };
+  assert.equal((await send(linkId)).invalidatedCount, 0);
+  delete app.calls.onDispatch;
+  assert.equal((await send(linkId)).sentCount, 1);
+  assert.deepEqual(app.calls.pushes.map((p) => p.token), [tokenA, tokenB]);
+});
+
+test("组件签名期间凭证撤销时拒绝回落到主会话，发送事务内也复核原凭证", async (t) => {
+  const app = fixture(t, (sql) => sql.exec("UPDATE bodytrace_device_token SET widget_token_hash=NULL"));
+  addSession(app, "a");
+  const request = widgetRequest(await register(app));
+  const auth = await app.devices.authenticateWidgetToken(request);
+  app.photo();
+  const route = endpoint({ ...app, service: { ...app.service, getBuddyWidgetSnapshot: app.snapshot } }, "buddy/widget-snapshot");
+  assert.equal((await route.GET(request)).status, 401);
+  assert.equal((await route.GET(request)).status, 401);
+  app.sql.exec("DELETE FROM bodytrace_meal_photo");
+  await assert.rejects(app.service.sendBuddyNudge("a", invitation, noon, auth), { status: 401 });
+  assert.deepEqual(app.calls.pushes, []);
+});
+
+test("组件服务铃写入已成功但回读失败时维持成功回执", async (t) => {
+  const app = fixture(t);
+  addSession(app, "a");
+  const registered = await register(app);
+  const route = endpoint({ ...app, service: { ...app.service,
+    sendBuddyNudge: (id, input, _, auth) => app.service.sendBuddyNudge(id, input, noon, auth),
+    getBuddyWidgetSnapshot: async () => { throw new Error("模拟回读失败"); },
+  } }, "buddy/widget-nudge");
+  const post = () => route.POST(new Request("https://fixture.invalid", {
+    method: "POST", headers: widgetRequest(registered).headers, body: JSON.stringify(invitation),
+  }));
+  const response = await post();
+  assert.equal(response.status, 201);
+  assert.equal((await response.json()).snapshot, undefined);
+  assert.equal((await post()).status, 200);
+  assert.deepEqual(app.calls.pushes, ["b"]);
+});
+
+test("主应用仍可查看本人餐照，组件不能继续取得已关闭的照片与地址", async (t) => {
+  const app = fixture(t);
+  app.photo();
+  app.sql.exec("UPDATE bodytrace_meal_photo SET user_id='a'; UPDATE bodytrace_buddy_member SET share_photos=0 WHERE user_id='a'");
+  assert.equal((await app.service.getBuddyToday("a", date, noon)).me.meals[0].photos.length, 1);
+  const snapshot = await app.snapshot();
+  assert.equal(snapshot.me.photosShared, false);
+  assert.equal(snapshot.me.meals[0].thumbKeys.length, 0);
+  assert.equal(Object.keys(snapshot.thumbnailUrls).length, 0);
+});
+
+test("旧登录的删除和迟到 PUT 均不能破坏本人新登录的设备登记", async (t) => {
+  const app = fixture(t);
+  addSession(app, "a");
+  const prior = await register(app, "a", { apnsToken: tokenA });
+  app.sql.exec("INSERT INTO bodytrace_session(id,user_id,created_at,expires_at) VALUES('second','a','2002-01-01 00:00:00','2099-01-01 00:00:00')");
+  const other = await app.devices.upsertDevicePushToken("a", { ...deviceData, apnsToken: tokenB }, "second");
+  assert.equal(await app.devices.authenticateWidgetToken(widgetRequest(prior)), null);
+  assert.equal(await app.devices.removeDevicePushToken("a", deviceData.deviceId, "login-a"), 0);
+  assert.equal(await app.devices.removeDevicePushToken("a", undefined, "login-a"), 0);
+  await assert.rejects(register(app, "a", { apnsToken: tokenA }), { status: 409 });
+  assert.equal((await app.devices.authenticateWidgetToken(widgetRequest(other))).sessionId, "second");
+  assert.equal(await app.devices.removeDevicePushToken("a", deviceData.deviceId, "second"), 1);
+  assert.equal(await app.devices.removeDevicePushToken("a", deviceData.deviceId, "second"), 0);
+  assert.equal(await app.devices.authenticateWidgetToken(widgetRequest(other)), null);
+});
+
+test("历史无会话行、已删、过期或归属冲突的会话都不能取得组件数据、出站推送或写入邀请", async (t) => {
+  for (const change of [
+    "UPDATE bodytrace_device_token SET session_id=NULL",
+    "DELETE FROM bodytrace_session",
+    "UPDATE bodytrace_session SET expires_at='2003-01-01 00:00:00'",
+    "UPDATE bodytrace_session SET user_id='b'",
+  ]) {
+    const app = fixture(t);
+    addSession(app, "a");
+    const first = await register(app, "a", { apnsToken: tokenA });
+    const request = widgetRequest(first);
+    const auth = await app.devices.authenticateWidgetToken(request);
+    assert.equal(auth.sessionId, "login-a");
+    app.sql.exec(change);
+    assert.equal(await app.devices.authenticateWidgetToken(request), null);
+    const delivered = await app.devices.dispatchApnsToUser("a", {
+      expectedLinkId: linkId, priority: 5, pushType: "background", payload: { btType: "buddy_sync" },
+    });
+    assert.equal(delivered.sentCount, 0);
+    await assert.rejects(app.service.sendBuddyNudge("a", invitation, noon, auth), { status: 401 });
+    assert.deepEqual(app.calls.pushes, []);
+    if (change.includes("session_id=NULL")) {
+      const refreshed = await register(app);
+      assert.equal(refreshed.hasApnsToken, false);
+      assert.equal((await app.devices.authenticateWidgetToken(widgetRequest(refreshed))).sessionId, "login-a");
+    }
+  }
+});
+
+test("查出推送目的后会话过期或设备被复用，发送前最后一次核验阻止投递", async (t) => {
+  const app = fixture(t);
+  addSession(app, "a");
+  await register(app, "a", { apnsToken: tokenA });
+  let changed = false;
+  app.calls.beforeQuery = (query, sql) => {
+    if (changed || !query.includes("left join")) return;
+    changed = true;
+    sql.exec("DELETE FROM bodytrace_session");
+  };
+  const summary = await app.devices.dispatchApnsToUser("a", {
+    expectedLinkId: linkId, priority: 10, pushType: "alert", payload: { btType: "buddy_nudge" },
+  });
+  assert.equal(changed, true);
+  assert.equal(summary.status, "no_devices");
   assert.deepEqual(app.calls.pushes, []);
 });

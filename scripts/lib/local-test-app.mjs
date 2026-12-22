@@ -96,6 +96,11 @@ export async function startLocalTestApp({ smsMock = false, photoStorageMock = fa
     SMS_CODE_LENGTH: String(smsSettings.codeLength),
     SMS_CODE_EXPIRE_MINUTES: String(smsSettings.expireMinutes),
     SMS_RATE_LIMIT_SECONDS: String(smsSettings.rateLimitSeconds),
+    // 合成账号和模拟设备绝不能沿用本机的推送签名配置。
+    APNS_KEY_ID: "",
+    APNS_TEAM_ID: "",
+    APNS_PRIVATE_KEY: "",
+    APNS_PRIVATE_KEY_PATH: "",
     // 本地测试绝不能误传真实 COS 桶；照片上传在未配置时返回 503。
     COS_SECRET_ID: "",
     COS_SECRET_KEY: "",

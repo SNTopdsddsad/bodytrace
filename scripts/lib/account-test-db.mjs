@@ -184,6 +184,7 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
     "@/db/schema": schema,
   });
   const accountService = loadTs("../src/services/account.ts", {
+    "./buddy": { unbindBuddyAndRevokeDevicesInTx: async () => ({ exBuddyUserId: null, linkId: null }) },
     "./energy-consent": consent,
     "drizzle-orm": drizzleStubs,
     "@/db": { db },

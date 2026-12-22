@@ -853,6 +853,8 @@ export const deviceToken = mysqlTable(
     userId: varchar("user_id", { length: 255 })
       .notNull()
       .references(() => user.id, { onDelete: "cascade" }),
+    /** 历史登记留空，需用有效会话重新登记。会话删除后同时回收推送及桌面授权。 */
+    sessionId: varchar("session_id", { length: 255 }).references(() => session.id, { onDelete: "cascade" }),
     deviceId: varchar("device_id", { length: 128 }).notNull(),
     platform: mysqlEnum("platform", devicePlatforms).notNull().default("ios"),
     apnsToken: varchar("apns_token", { length: 255 }),

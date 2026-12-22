@@ -20,7 +20,7 @@ export async function POST(request: Request) {
       const headers = error.retryAfterSeconds
         ? { "Retry-After": String(error.retryAfterSeconds) }
         : undefined;
-      return Response.json({ error: error.message }, { status: error.status, headers });
+      return Response.json({ error: error.message, code: error.code }, { status: error.status, headers });
     }
     throw error;
   }

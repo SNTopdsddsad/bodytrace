@@ -17,9 +17,21 @@ export async function POST(request: Request) {
   const parsed = buddyWidgetNudgeSchema.safeParse(rawBody);
   if (!parsed.success) return invalidBody(parsed.error);
 
+  // 纸条已经写入时保留成功回执。读取失败或凭证已变更时不附带任何个人快照。
+  async function snapshotIfCurrent(userId: string) {
+    try {
+      const snapshot = await getBuddyWidgetSnapshot(userId);
+      const current = await authenticateWidgetToken(request);
+      return current?.userId === userId && current.deviceId === widgetAuth?.deviceId &&
+        current.tokenHash === widgetAuth?.tokenHash ? snapshot : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   try {
-    const result = await sendBuddyNudge(widgetAuth.userId, parsed.data);
-    const snapshot = await getBuddyWidgetSnapshot(widgetAuth.userId);
+    const result = await sendBuddyNudge(widgetAuth.userId, parsed.data, undefined, widgetAuth);
+    const snapshot = await snapshotIfCurrent(widgetAuth.userId);
     return Response.json(
       {
         nudge: result.nudge,
@@ -28,7 +40,7 @@ export async function POST(request: Request) {
         pushStatus: result.push.status,
         snapshot,
       },
-      { status: result.created ? 201 : 200 },
+      { status: result.created ? 201 : 200, headers: { "Cache-Control": "private, no-store" } },
     );
   } catch (error) {
     if (error instanceof BuddyServiceError) {
@@ -37,10 +49,10 @@ export async function POST(request: Request) {
         : undefined;
       // 旧邀请失效或被限流时返回当前快照，让两个版式一起更新。
       if (error.status === 409 || error.status === 429) {
-        const snapshot = await getBuddyWidgetSnapshot(widgetAuth.userId).catch(() => null);
+        const snapshot = await snapshotIfCurrent(widgetAuth.userId);
         return Response.json(
-          snapshot ? { error: error.message, snapshot } : { error: error.message },
-          { status: error.status, headers },
+          { error: error.message, code: error.code, snapshot },
+          { status: error.status, headers: { ...headers, "Cache-Control": "private, no-store" } },
         );
       }
       return Response.json({ error: error.message }, { status: error.status, headers });

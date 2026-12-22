@@ -17,7 +17,7 @@ export async function PATCH(request: Request) {
     return Response.json({ preferences });
   } catch (error) {
     if (error instanceof BuddyServiceError) {
-      return Response.json({ error: error.message }, { status: error.status });
+      return Response.json({ error: error.message, code: error.code }, { status: error.status });
     }
     throw error;
   }

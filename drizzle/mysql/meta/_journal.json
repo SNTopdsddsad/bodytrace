@@ -183,6 +183,13 @@
       "when": 1797926673141,
       "tag": "0025_apple_ledger_consent_revision",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "5",
+      "when": 1797926848903,
+      "tag": "0026_device_session",
+      "breakpoints": true
     }
   ]
 }

@@ -17,7 +17,6 @@ import {
   buddyLink,
   buddyMember,
   buddyNudge,
-  deviceToken,
   mealEntry,
   mealPhoto,
   smsRateLimit,
@@ -52,7 +51,11 @@ import {
   type RawPhotoForBuddy,
 } from "@/lib/buddy";
 import { getGoals } from "./goals";
-import { dispatchApnsToUser, type PushDispatchSummary } from "./devices";
+import {
+  dispatchApnsToUser, revokeBuddyDevicesInTx, lockWidgetSession, widgetStillAuthorized,
+  type PushDispatchSummary, type WidgetAuthorization,
+} from "./devices";
+import { lockBuddyMembership } from "./buddy-membership";
 
 type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -61,6 +64,7 @@ export class BuddyServiceError extends Error {
     readonly status: number,
     message: string,
     readonly retryAfterSeconds?: number,
+    readonly code?: "BUDDY_LINK_CHANGED",
   ) {
     super(message);
     this.name = "BuddyServiceError";
@@ -383,7 +387,6 @@ export async function bindBuddyByCode(
   const creatorUserId = inviteLookup.creatorUserId;
   const [firstId, secondId] = normalizeBuddyPair(userId, creatorUserId);
 
-  let joinerName = "食光好友";
   let linkId = "";
 
   await db.transaction(async (tx) => {
@@ -407,7 +410,6 @@ export async function bindBuddyByCode(
       if (u.deletedAt !== null || u.deletionRequestedAt !== null) {
         throw new BuddyServiceError(404, "邀请方账号不可用");
       }
-      if (u.id === userId) joinerName = sanitizeBuddyDisplayName(u.name);
     }
 
     const [invite] = await tx
@@ -482,6 +484,7 @@ export async function bindBuddyByCode(
 
   // 事务提交后异步通知邀请方：绑定成功 + 静默刷新桌面小组件。
   void dispatchApnsToUser(creatorUserId, {
+    expectedLinkId: linkId,
     pushType: "alert",
     priority: 10,
     collapseId: `bt-buddy-bind-${linkId}`,
@@ -489,7 +492,7 @@ export async function bindBuddyByCode(
       aps: {
         alert: {
           title: "饭搭子绑定成功 ✦",
-          body: `${joinerName} 已与你成为专属饭搭子，快去桌面看看彼此的今日食光吧`,
+          body: "打开餐桌，看看彼此的今日食光吧",
         },
         sound: "default",
         "content-available": 1,
@@ -499,7 +502,9 @@ export async function bindBuddyByCode(
     },
   }).catch(() => undefined);
 
-  return getBuddyToday(userId, todayStr(), now);
+  const today = await getBuddyToday(userId, todayStr(), now);
+  if (today.linkId !== linkId) throw staleBinding();
+  return today;
 }
 
 /** 更新本人向搭子展示的隐私偏好（是否共享餐照缩略图 / 具体热量数值），并静默刷新对方小组件。 */
@@ -508,30 +513,24 @@ export async function updateBuddyPreferences(
   patch: z.infer<typeof buddyPreferencesSchema>,
   now: Date = new Date(),
 ): Promise<BuddyPreferencesDto> {
-  const [member] = await db
-    .select()
-    .from(buddyMember)
-    .where(eq(buddyMember.userId, userId));
-  if (!member) {
-    throw new BuddyServiceError(404, "尚未绑定饭搭子");
-  }
-
-  await db
-    .update(buddyMember)
-    .set({
-      ...patch,
-      updatedAt: now,
-    })
-    .where(and(eq(buddyMember.userId, userId), eq(buddyMember.linkId, member.linkId)));
-
-  const [saved] = await db.select({
-    sharePhotos: buddyMember.sharePhotos,
-    shareCalories: buddyMember.shareCalories,
-  }).from(buddyMember)
-    .where(and(eq(buddyMember.userId, userId), eq(buddyMember.linkId, member.linkId)));
-  if (!saved) throw new BuddyServiceError(404, "饭搭子绑定已变化");
+  const { member, saved } = await db.transaction(async (tx) => {
+    const pair = await lockBuddyMembership(tx, userId, patch.expectedLinkId);
+    if (!pair) {
+      if (patch.expectedLinkId) throw staleBinding();
+      throw new BuddyServiceError(404, "尚未绑定饭搭子");
+    }
+    const member = pair.mine;
+    const saved = {
+      sharePhotos: patch.sharePhotos ?? member.sharePhotos,
+      shareCalories: patch.shareCalories ?? member.shareCalories,
+    };
+    await tx.update(buddyMember).set({ ...saved, updatedAt: now })
+      .where(and(eq(buddyMember.userId, userId), eq(buddyMember.linkId, member.linkId)));
+    return { member, saved };
+  });
 
   void dispatchApnsToUser(member.buddyUserId, {
+    expectedLinkId: member.linkId,
     pushType: "background",
     priority: 5,
     collapseId: `bt-buddy-${member.linkId}`,
@@ -544,93 +543,42 @@ export async function updateBuddyPreferences(
   return saved;
 }
 
-/** 事务内解除用户全部搭子关系并吊销设备推送/小组件令牌（供账号注销/封存复用）。 */
+/** 账号生命周期和主动解绑共用撤销路径。通知只保留在内存中，调用者须在提交事务后发送。 */
 export async function unbindBuddyAndRevokeDevicesInTx(
   tx: DbTransaction,
   userId: string,
   now: Date = new Date(),
-): Promise<{ exBuddyUserId: string | null; linkId: string | null }> {
-  // 清理本人所有设备推送令牌与受限小组件令牌。
-  await tx.delete(deviceToken).where(eq(deviceToken.userId, userId));
-  // 清理本人未消费邀请码。
+  expectedLinkId?: string,
+): Promise<{ exBuddyUserId: string | null; linkId: string | null; notify?: () => Promise<void> }> {
+  const pair = await lockBuddyMembership(tx, userId, expectedLinkId);
+  if (!pair && expectedLinkId) throw staleBinding();
   await tx.delete(buddyInvite).where(eq(buddyInvite.creatorUserId, userId));
-
-  // 先无锁定位 linkId，再统一对共享单行 bodytrace_buddy_link 加排他锁，消除双方并发解绑的 AB-BA 死锁。
-  const [member] = await tx
-    .select({ linkId: buddyMember.linkId, buddyUserId: buddyMember.buddyUserId })
-    .from(buddyMember)
-    .where(eq(buddyMember.userId, userId));
-  if (!member) {
+  if (!pair) {
+    await revokeBuddyDevicesInTx(tx, [userId]);
     return { exBuddyUserId: null, linkId: null };
   }
-
-  const [lockedLink] = await tx
-    .select({ id: buddyLink.id, status: buddyLink.status })
-    .from(buddyLink)
-    .where(eq(buddyLink.id, member.linkId))
-    .for("update");
-  if (!lockedLink || lockedLink.status !== "active") {
-    return { exBuddyUserId: null, linkId: null };
-  }
-
-  await tx.delete(buddyMember).where(eq(buddyMember.linkId, member.linkId));
-  await tx
-    .update(buddyLink)
-    .set({
-      status: "unbound",
-      unboundByUserId: userId,
-      unboundAt: now,
-      updatedAt: now,
-    })
-    .where(eq(buddyLink.id, member.linkId));
-
-  return { exBuddyUserId: member.buddyUserId, linkId: member.linkId };
+  const { mine } = pair;
+  await tx.delete(buddyMember).where(eq(buddyMember.linkId, mine.linkId));
+  await tx.update(buddyLink)
+    .set({ status: "unbound", unboundByUserId: userId, unboundAt: now, updatedAt: now })
+    .where(eq(buddyLink.id, mine.linkId));
+  const notify = await revokeBuddyDevicesInTx(tx, [userId, mine.buddyUserId]);
+  return { exBuddyUserId: mine.buddyUserId, linkId: mine.linkId, notify };
 }
 
-/** 主动解除当前 1 对 1 饭搭子绑定，并异步静默刷新对方桌面小组件回到未绑定引导态。 */
-export async function unbindBuddy(userId: string, now: Date = new Date()): Promise<{ ok: true }> {
+/** 旧端省略预期关系时仍只处理事务内最初定位到的那一桌。 */
+export async function unbindBuddy(
+  userId: string,
+  now: Date = new Date(),
+  expectedLinkId?: string,
+): Promise<{ ok: true }> {
   const result = await db.transaction(async (tx) => {
-    const [member] = await tx
-      .select({ linkId: buddyMember.linkId, buddyUserId: buddyMember.buddyUserId })
-      .from(buddyMember)
-      .where(eq(buddyMember.userId, userId));
-    if (!member) return null;
-
-    // 双方并发解绑时统一串行锁同一条 buddy_link 主键行，杜绝 InnoDB 死锁。
-    const [lockedLink] = await tx
-      .select({ id: buddyLink.id, status: buddyLink.status })
-      .from(buddyLink)
-      .where(eq(buddyLink.id, member.linkId))
-      .for("update");
-    if (!lockedLink || lockedLink.status !== "active") return null;
-
-    await tx.delete(buddyMember).where(eq(buddyMember.linkId, member.linkId));
-    await tx
-      .update(buddyLink)
-      .set({
-        status: "unbound",
-        unboundByUserId: userId,
-        unboundAt: now,
-        updatedAt: now,
-      })
-      .where(eq(buddyLink.id, member.linkId));
-    return member;
+    await tx.select({ id: user.id }).from(user).where(eq(user.id, userId)).for("update");
+    const revoked = await unbindBuddyAndRevokeDevicesInTx(tx, userId, now, expectedLinkId);
+    if (!revoked.linkId) throw new BuddyServiceError(404, "尚未绑定饭搭子");
+    return revoked;
   });
-
-  if (!result) {
-    throw new BuddyServiceError(404, "尚未绑定饭搭子");
-  }
-
-  void dispatchApnsToUser(result.buddyUserId, {
-    pushType: "background",
-    priority: 5,
-    collapseId: `bt-buddy-${result.linkId}`,
-    payload: {
-      aps: { "content-available": 1 },
-      btType: "buddy_unbound",
-    },
-  }).catch(() => undefined);
-
+  void result.notify?.().catch(() => undefined);
   return { ok: true };
 }
 
@@ -674,6 +622,10 @@ async function hasMealInPeriod(tx: DbTransaction, userId: string, input: BuddyWi
   return groupBuddyMeals(entries, dishes).some((group) => group.period === input.period);
 }
 
+function staleBinding() {
+  return new BuddyServiceError(409, "同桌关系已变化，请刷新后再试", undefined, "BUDDY_LINK_CHANGED");
+}
+
 function staleInvitation() {
   return new BuddyServiceError(409, "搭子或这一餐已经变化，请刷新后再试");
 }
@@ -683,7 +635,9 @@ export async function sendBuddyNudge(
   userId: string,
   input: z.infer<typeof buddyNudgeSchema> | BuddyWidgetNudge,
   at?: Date,
+  authorization?: WidgetAuthorization,
 ): Promise<{
+  linkId: string;
   nudge: BuddyNudgeDto;
   cooldownSeconds: number;
   remainingToday: number;
@@ -691,35 +645,32 @@ export async function sendBuddyNudge(
   created: boolean;
 }> {
   const preset = BUDDY_NUDGE_PRESETS[input.presetKey];
+  const expected = "period" in input ? input.linkId : input.expectedLinkId;
+  const active = await readActivePair(db, userId);
+  if (!active || (expected && active.link.id !== expected)) {
+    if (expected) throw staleBinding();
+    throw new BuddyServiceError(404, "请先绑定一位饭搭子再发送提醒");
+  }
 
   const txResult = await db.transaction(async (tx) => {
     const invitation = "period" in input ? input : null;
-    if (invitation) {
-      // 与解绑保持同一加锁顺序。旧组件即使持有仍有效的设备令牌，也不能向新搭子发消息。
-      const [link] = await tx.select({ id: buddyLink.id }).from(buddyLink)
-        .where(and(
-          eq(buddyLink.id, invitation.linkId), eq(buddyLink.status, "active"),
-          or(eq(buddyLink.userAId, userId), eq(buddyLink.userBId, userId)),
-        )).for("update");
-      if (!link) throw staleInvitation();
+    // 纸条同时引用双方用户。先锁用户，避免与注销的外键检查反向等待。
+    const users = await tx.select({ id: user.id, name: user.name }).from(user).where(and(
+      inArray(user.id, [userId, active.peer.userId]), isNull(user.deletedAt), isNull(user.deletionRequestedAt),
+    )).orderBy(asc(user.id)).for("update");
+    if (users.length !== 2) throw staleBinding();
+    if (authorization && (authorization.userId !== userId || !await lockWidgetSession(tx, authorization))) {
+      throw new BuddyServiceError(401, "桌面凭证已失效");
     }
-
-    const [member] = await tx
-      .select()
-      .from(buddyMember)
-      .where(eq(buddyMember.userId, userId))
-      .for("update");
-    if (invitation && member?.linkId !== invitation.linkId) throw staleInvitation();
+    const pair = await lockBuddyMembership(tx, userId, active.link.id);
+    if (!pair || pair.peer.userId !== active.peer.userId) throw staleBinding();
+    if (authorization && !await widgetStillAuthorized(tx, authorization)) {
+      throw new BuddyServiceError(401, "桌面凭证已失效");
+    }
+    const member = pair.mine;
     const now = at ?? new Date();
     const bizDate = formatBizDate(now);
-    if (!member) {
-      throw new BuddyServiceError(404, "请先绑定一位饭搭子再发送提醒");
-    }
-
-    const [sender] = await tx
-      .select({ name: user.name })
-      .from(user)
-      .where(eq(user.id, userId));
+    const sender = users.find((owner) => owner.id === userId);
     const senderName = sanitizeBuddyDisplayName(sender?.name);
 
     // 幂等重放检查（弱网或桌面按钮连点不重复计数、不重复发推送）。
@@ -771,8 +722,7 @@ export async function sendBuddyNudge(
     }
 
     if (invitation) {
-      const pair = await readActivePair(tx, userId);
-      if (pair?.link.id !== invitation.linkId || invitation.bizDate !== bizDate ||
+      if (invitation.bizDate !== bizDate ||
           invitation.period !== currentBuddyMealPeriod(now) ||
           !(await hasMealInPeriod(tx, userId, invitation)) ||
           await hasMealInPeriod(tx, member.buddyUserId, invitation)) {
@@ -849,13 +799,14 @@ export async function sendBuddyNudge(
 
   const push: PushDispatchSummary = txResult.created
     ? await dispatchApnsToUser(txResult.buddyUserId, {
+        expectedLinkId: txResult.linkId,
         pushType: "alert",
         priority: 10,
         collapseId: `bt-buddy-nudge-${txResult.linkId}`,
         payload: {
           aps: {
             alert: {
-              title: `${txResult.senderName} ${preset.pushTitleSuffix}`,
+              title: `饭搭子 ${preset.pushTitleSuffix}`,
               body: preset.message,
             },
             sound: "default",
@@ -866,10 +817,11 @@ export async function sendBuddyNudge(
           presetKey: preset.key,
           deepLink: "bodytrace://buddy",
         },
-      })
+      }).catch((): PushDispatchSummary => ({ status: "failed", sentCount: 0, failedCount: 1, invalidatedCount: 0 }))
     : { status: "no_devices", sentCount: 0, failedCount: 0, invalidatedCount: 0 };
 
   return {
+    linkId: txResult.linkId,
     nudge: txResult.nudge,
     cooldownSeconds: txResult.cooldownSeconds,
     remainingToday: txResult.remainingToday,
@@ -878,13 +830,24 @@ export async function sendBuddyNudge(
   };
 }
 
-/** 将当前用户收到的全部未读搭子提醒标记为已读。 */
-export async function markBuddyNudgesRead(userId: string, now: Date = new Date()): Promise<number> {
-  const [result] = await db
-    .update(buddyNudge)
-    .set({ readAt: now })
-    .where(and(eq(buddyNudge.receiverUserId, userId), isNull(buddyNudge.readAt)));
-  return result.affectedRows;
+/** 已读必须限定本桌，不能顺便处理旧关系或下一桌的纸条。 */
+export async function markBuddyNudgesRead(
+  userId: string,
+  now: Date = new Date(),
+  expectedLinkId?: string,
+): Promise<number> {
+  return db.transaction(async (tx) => {
+    const pair = await lockBuddyMembership(tx, userId, expectedLinkId);
+    if (!pair) {
+      if (expectedLinkId) throw staleBinding();
+      return 0;
+    }
+    const [result] = await tx.update(buddyNudge).set({ readAt: now }).where(and(
+      eq(buddyNudge.linkId, pair.link.id), eq(buddyNudge.receiverUserId, userId),
+      eq(buddyNudge.senderUserId, pair.peer.userId), isNull(buddyNudge.readAt),
+    ));
+    return result.affectedRows;
+  });
 }
 
 /** 查询当前用户的饭搭子今日看板（含未绑定引导态、今日双人饮食对比、连签天数、未读提醒与冷却）。 */
@@ -998,9 +961,8 @@ export async function getBuddyToday(
 
   // 签名与统计期间可能发生解绑、换绑或撤回权限。返回前重新核对，丢弃过期结果。
   const current = await readActivePair(db, userId);
-  if (!current || current.link.id !== pair.link.id || current.peer.userId !== buddyMem.userId) {
-    return unbound();
-  }
+  if (!current) return unbound();
+  if (current.link.id !== pair.link.id || current.peer.userId !== buddyMem.userId) throw staleBinding();
   const meSummary = summarizeBuddyPersonToday(myData);
   const buddySummary = summarizeBuddyPersonToday({
     ...peerData,
@@ -1088,7 +1050,7 @@ export async function getBuddyWidgetSnapshot(
         : null,
     buddy: data.buddy ? toBuddyWidgetPerson(data.buddy, thumbnailUrls) : null,
     me: data.isBound
-      ? toBuddyWidgetPerson(data.me, thumbnailUrls)
+      ? toBuddyWidgetPerson({ ...data.me, photosShared: data.me.photosShared && data.myPreferences.sharePhotos }, thumbnailUrls)
       : { displayName: "我", photosShared: false, meals: [] },
     thumbnailUrls,
     updatedAtUtc: now.toISOString(),
@@ -1112,6 +1074,7 @@ export async function notifyBuddyWidgetRefresh(
     if (!member) return;
 
     await dispatchApnsToUser(member.buddyUserId, {
+      expectedLinkId: member.linkId,
       pushType: "background",
       priority: 5,
       collapseId: `bt-buddy-${member.linkId}`,
