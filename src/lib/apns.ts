@@ -76,11 +76,12 @@ function loadPrivateKeyPem(): string {
   if (!keyPath) return "";
   if (cachedKeyFile?.path === keyPath) return cachedKeyFile.pem;
   try {
-    const pem = readFileSync(keyPath, "utf8").trim();
+    // 签名文件由部署环境单独挂载，构建时不沿动态路径收集项目文件。
+    const pem = readFileSync(/* turbopackIgnore: true */ keyPath, "utf8").trim();
     cachedKeyFile = { path: keyPath, pem };
     return pem;
-  } catch (error) {
-    console.error("[BodyTrace] 读取 APNS_PRIVATE_KEY_PATH 失败", error);
+  } catch {
+    console.error("[BodyTrace] 无法读取运行时 APNs 签名文件");
     return "";
   }
 }
@@ -90,10 +91,9 @@ export function getApnsConfig(): ApnsConfig | null {
   const keyId = readEnv("APNS_KEY_ID");
   const teamId = readEnv("APNS_TEAM_ID");
   const bundleId = readEnv("APNS_BUNDLE_ID");
+  if (!keyId || !teamId || !bundleId) return null;
   const privateKeyPem = loadPrivateKeyPem();
-  if (!keyId || !teamId || !bundleId || !privateKeyPem) {
-    return null;
-  }
+  if (!privateKeyPem) return null;
   return { keyId, teamId, bundleId, privateKeyPem };
 }
 

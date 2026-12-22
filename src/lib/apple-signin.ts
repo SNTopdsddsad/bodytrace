@@ -52,7 +52,8 @@ export function getAppleSignInConfig(env: Environment = process.env): AppleConfi
   if (keyId && teamId && !pem && path) {
     // 显式指定的私钥不可读时不能悄悄降级为免换码登录。
     try {
-      pem = readFileSync(path, "utf8").trim();
+      // 登录签名文件只在运行时读取，不收进构建产物。
+      pem = readFileSync(/* turbopackIgnore: true */ path, "utf8").trim();
     } catch {
       throw unavailable();
     }

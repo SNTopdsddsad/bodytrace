@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -24,6 +25,7 @@ const {
 
 const {
   buildApnsJwt,
+  getApnsConfig,
   isApnsConfigured,
   resetApnsCacheForTest,
   sendApnsNotification,
@@ -286,37 +288,48 @@ test("按上海时间段判断是否提示催打卡与 Zod 入参校验", () => 
   );
 });
 
-test("APNs 客户端：ES256 IEEE-P1363 签名验签、JWT 缓存、沙盒/生产路由、410 失效标记与未配置降级", async () => {
+function isolateApns(t) {
   resetApnsCacheForTest();
-  // 未配置环境变量时优雅跳过
-  const savedEnv = {
-    APNS_KEY_ID: process.env.APNS_KEY_ID,
-    APNS_TEAM_ID: process.env.APNS_TEAM_ID,
-    APNS_BUNDLE_ID: process.env.APNS_BUNDLE_ID,
-    APNS_PRIVATE_KEY: process.env.APNS_PRIVATE_KEY,
-    APNS_PRIVATE_KEY_PATH: process.env.APNS_PRIVATE_KEY_PATH,
-  };
-  delete process.env.APNS_KEY_ID;
-  delete process.env.APNS_TEAM_ID;
-  delete process.env.APNS_BUNDLE_ID;
-  delete process.env.APNS_PRIVATE_KEY;
-  delete process.env.APNS_PRIVATE_KEY_PATH;
-  try {
-    assert.equal(isApnsConfigured(), false);
-    const skipped = await sendApnsNotification({
-      token: "a".repeat(64),
-      environment: "sandbox",
-      pushType: "alert",
-      priority: 10,
-      payload: { aps: { alert: "hi" } },
+  for (const name of ["APNS_KEY_ID", "APNS_TEAM_ID", "APNS_BUNDLE_ID", "APNS_PRIVATE_KEY", "APNS_PRIVATE_KEY_PATH"]) {
+    const saved = process.env[name];
+    delete process.env[name];
+    t.after(() => {
+      if (saved === undefined) delete process.env[name];
+      else process.env[name] = saved;
     });
-    assert.equal(skipped.ok, false);
-    assert.equal(skipped.skipped, true);
-    assert.equal(skipped.reason, "APNS_UNCONFIGURED");
-  } finally {
-    Object.assign(process.env, savedEnv);
   }
+  t.after(resetApnsCacheForTest);
+}
 
+test("APNs 仅在运行时读取挂载文件，读取失败时日志不泄露路径", (t) => {
+  isolateApns(t);
+  const folder = mkdtempSync(path.join(tmpdir(), "apns-local-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const errors = t.mock.method(console, "error", () => {});
+  const file = path.join(folder, "test.p8");
+  process.env.APNS_PRIVATE_KEY_PATH = file;
+  assert.equal(getApnsConfig(), null);
+  assert.equal(errors.mock.callCount(), 0);
+  Object.assign(process.env, { APNS_KEY_ID: "key", APNS_TEAM_ID: "team", APNS_BUNDLE_ID: "test" });
+  assert.equal(getApnsConfig(), null);
+  assert.deepEqual(errors.mock.calls[0].arguments, ["[BodyTrace] 无法读取运行时 APNs 签名文件"]);
+  writeFileSync(file, "synthetic-sample", { mode: 0o600 });
+  assert.equal(getApnsConfig()?.privateKeyPem, "synthetic-sample");
+});
+
+test("APNs 客户端：ES256 IEEE-P1363 签名验签、JWT 缓存、沙盒/生产路由、410 失效标记与未配置降级", async (t) => {
+  isolateApns(t);
+  assert.equal(isApnsConfigured(), false);
+  const skipped = await sendApnsNotification({
+    token: "a".repeat(64),
+    environment: "sandbox",
+    pushType: "alert",
+    priority: 10,
+    payload: { aps: { alert: "hi" } },
+  });
+  assert.equal(skipped.ok, false);
+  assert.equal(skipped.skipped, true);
+  assert.equal(skipped.reason, "APNS_UNCONFIGURED");
   // 生成临时 P-256 密钥对验证真实 ES256 JWT 签发与验签
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
