@@ -2,11 +2,16 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import * as orm from "drizzle-orm";
+import { drizzle } from "drizzle-orm/mysql-proxy";
 import sharp from "sharp";
 import { require as requireTs } from "tsx/cjs/api";
 import ts from "typescript";
+import { z } from "zod";
+import { loadTs } from "./lib/account-test-db.mjs";
 
 // 为导入包含 src/db/index.ts 的服务模块提供惰性连接池配置（纯逻辑单测不发起真实 TCP 连接）
 process.env.DATABASE_URL ??= "mysql://unit_test:unit_test@127.0.0.1:3306/bodytrace_unit_test";
@@ -25,7 +30,6 @@ const {
 } = requireTs("../src/lib/label-photo-image.ts", import.meta.url);
 
 const {
-  buildFoodSubmissionDedupeKey,
   escapeLikePattern,
   foodInputSchema,
   scorePersonalFoodMatch,
@@ -239,9 +243,9 @@ test("label-photo-image：缩放长边至 1600px 并 100% 剥离 EXIF 元数据�
   );
 });
 
-/* ==================== 3. 食物库相关性搜索、去重键与记餐模式 3 测试 ==================== */
+/* ==================== 3. 食物库相关性搜索、个人食物保存与记餐模式 3 测试 ==================== */
 
-test("食物库六大优化：通配符转义、空格多词拆分、参考库别名/权重排序与众包去重键", () => {
+test("食物库通配符转义、空格多词拆分、参考库别名和权重排序", () => {
   assert.equal(escapeLikePattern("100%_纯牛奶\\盒"), "100\\%\\_纯牛奶\\\\盒");
   assert.deepEqual(
     tokenizeFoodQuery("  山姆   原味  瑞士卷  伯爵  多余第五词 "),
@@ -287,24 +291,6 @@ test("食物库六大优化：通配符转义、空格多词拆分、参考库�
   assert.ok(Number.isFinite(samRollScore));
   assert.equal(missBrandScore, Number.NEGATIVE_INFINITY);
 
-  // 众包候选池去重键：条码优先 > 品牌+名称 > 无品牌私房菜不入池
-  assert.equal(
-    buildFoodSubmissionDedupeKey({
-      name: "瑞士卷",
-      brand: "山姆",
-      barcode: " 6901234567890 ",
-    }),
-    "barcode:6901234567890",
-  );
-  assert.equal(
-    buildFoodSubmissionDedupeKey({ name: "原味瑞士卷", brand: "山姆", barcode: null }),
-    "bn:山姆|原味瑞士卷",
-  );
-  assert.equal(
-    buildFoodSubmissionDedupeKey({ name: "妈妈做的红烧肉", brand: "", barcode: null }),
-    null,
-  );
-
   // Food 扩展字段与 Meals 模式 3（referenceCode 直记）Schema 校验
   assert.equal(
     foodInputSchema.safeParse({
@@ -327,6 +313,11 @@ test("食物库六大优化：通配符转义、空格多词拆分、参考库�
   );
 
   assert.equal(
+    foodInputSchema.safeParse({ name: "家庭便当", calories: 120, captureSource: "invalid" }).success,
+    false,
+  );
+
+  assert.equal(
     mealCreateSchema.safeParse({
       date: "2025-12-10",
       mealType: "breakfast",
@@ -336,6 +327,69 @@ test("食物库六大优化：通配符转义、空格多词拆分、参考库�
     }).success,
     true,
   );
+});
+
+test("手填品牌、条码及 AI 标签保存、重复补录与编辑仅操作个人食物表", async (t) => {
+  // 仅在内存建立个人食物表，执行服务生成的 SQL，记录所有访问以防候选表错误被吞掉。
+  const schema = requireTs("../src/db/schema.ts", import.meta.url);
+  const sql = new DatabaseSync(":memory:");
+  t.after(() => sql.close());
+  const columns = Object.values(orm.getTableColumns(schema.food)).map((col) => col.name);
+  sql.exec(`CREATE TABLE bodytrace_food (${columns.join(", ")})`);
+  const queries = [];
+  const db = drizzle(async (query, params, method) => {
+    queries.push(query);
+    // SQLite 的单个值不支持 DEFAULT，未提供的收藏和时间列留空。
+    const statement = sql.prepare(query.replace(/\bdefault\b/gi, "null"));
+    if (method === "execute") {
+      const { lastInsertRowid, changes } = statement.run(...params);
+      return { rows: [{ insertId: lastInsertRowid, affectedRows: changes }] };
+    }
+    statement.setReturnArrays(true);
+    return { rows: statement.all(...params) };
+  });
+  db.transaction = (run) => run(db);
+  const foods = loadTs("../src/services/foods.ts", {
+    "drizzle-orm": orm,
+    zod: { z },
+    "@/db": { db },
+    "@/db/schema": schema,
+    "@/lib/admin-auth": {},
+  });
+  const { POST } = loadTs("../src/app/api/v1/foods/route.ts", {
+    "@/services/foods": foods,
+    "@/lib/api-auth": { requireSession: async () => ({ user: { id: "owner" } }) },
+  });
+  async function save(data) {
+    const result = await POST(new Request("https://example.invalid/api/v1/foods", {
+      method: "POST",
+      body: JSON.stringify({ calories: 120, ...data }),
+    }));
+    assert.equal(result.status, 201);
+    const { food } = await result.json();
+    assert.ok(food.id);
+    assert.equal(food.userId, "owner");
+    assert.equal(food.name, data.name);
+    assert.equal(food.brand, data.brand ?? null);
+    assert.equal(food.barcode, data.barcode ?? null);
+    assert.equal(food.ingredients, data.ingredients ?? null);
+    return food.id;
+  }
+
+  const manual = { name: "家庭便当", brand: "自制" };
+  const original = await save(manual);
+  assert.equal(await save({ ...manual, captureSource: "manual" }), original);
+  const enriched = { ...manual, ingredients: "青豆、米饭", captureSource: "ingredients_estimate" };
+  assert.equal(await save(enriched), original);
+  await save({ name: "原味酸奶", barcode: "6901234567890" });
+  await save({ name: "谷物棒", brand: "示例", captureSource: "nutrition_table", barcode: "6901234567891" });
+  await save({ name: "燕麦片", brand: "示例", captureSource: "ingredients_estimate", ingredients: "燕麦" });
+  const patch = foods.foodPatchSchema.parse({ barcode: "6901234567892", captureSource: "nutrition_table" });
+  const edited = await foods.updateFood("owner", original, patch);
+  assert.equal(edited.barcode, patch.barcode);
+  assert.equal(edited.ingredients, enriched.ingredients);
+  assert.equal(sql.prepare("SELECT COUNT(*) AS n FROM bodytrace_food").get().n, 4);
+  assert.doesNotMatch(queries.join("\n"), /bodytrace_food_(submission|reference)/i);
 });
 
 /* ==================== 4. BodyTrace Pro 权益状态机与 JWS 验签测试 ==================== */

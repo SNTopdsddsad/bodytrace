@@ -59,7 +59,7 @@ export default async function AdminFoodSubmissionsPage({
     return (
       <AdminMigrationNotice
         pageTitle="众包食物审核池"
-        subtitle="审阅用户上报包装食品并发布入公共食物参考库"
+        subtitle="审核历史候选并发布到公共食物参考库"
       />
     );
   }
@@ -87,7 +87,7 @@ export default async function AdminFoodSubmissionsPage({
       <div className="space-y-1">
         <h1 className="text-2xl font-semibold tracking-tight">众包食物审核池</h1>
         <p className="text-xs leading-5 text-muted-foreground">
-          候选条目在用户拍配料表或新建包装食品时已自动脱敏去重（不含提交者身份）；审核通过后进入全体用户共享的公共食物参考库。
+          个人食物自动投递已关闭。这里只展示历史候选，发布前请核对名称、品牌和配料中是否含有个人信息。
         </p>
       </div>
 

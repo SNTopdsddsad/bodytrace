@@ -480,8 +480,8 @@ export const foodReference = mysqlTable(
 );
 
 /**
- * 待审核众包食物候选池：拍配料表或新建带品牌/条码的包装食物时静默脱敏聚合（不含提交者身份），
- * 仅在管理员审核通过后发布入公共 bodytrace_food_reference。
+ * 历史众包食物候选池。个人食物保存不再写入此表。
+ * 已有候选仍可由管理员审核后发布到公共参考库。
  */
 export const foodSubmission = mysqlTable(
   "bodytrace_food_submission",

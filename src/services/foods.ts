@@ -2,10 +2,9 @@
  * 食物库与众包候选池服务：
  * 1. 支持多关键词分词、品牌/别名联合匹配与多级相关性计分排序；
  * 2. 新建食物支持自然量词（servingUnit）与静默扩展营养字段，内置防连点幂等去重；
- * 3. 带品牌或条形码的包装食物创建时自动脱敏聚合至 bodytrace_food_submission 待审池；
- * 4. 提供受管理员鉴权保护的候选池查询、审核发布入公共库与驳回拉黑能力。
+ * 3. 个人食物仅写入本人食物库，品牌、条码和采集来源均不触发众包投递；
+ * 4. 管理员可查询历史候选、审核发布到公共库或驳回。
  */
-import { randomUUID } from "node:crypto";
 import { and, asc, count, desc, eq, max, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { z } from "zod";
@@ -110,29 +109,6 @@ export function scoreReferenceFoodMatch(
   return score;
 }
 
-/**
- * 生成众包候选池归一化去重键：
- * - 优先使用条形码：`barcode:<lower(barcode)>`
- * - 无条形码但有品牌时：`bn:<lower(brand)>|<lower(name)>`
- * - 无品牌且无条码（如家庭私房菜）返回 null，不投递至公共候选池。
- */
-export function buildFoodSubmissionDedupeKey(input: {
-  name: string;
-  brand?: string | null;
-  barcode?: string | null;
-}): string | null {
-  const cleanBarcode = (input.barcode ?? "").replace(/\s+/g, "").trim().toLowerCase();
-  if (cleanBarcode.length > 0) {
-    return `barcode:${cleanBarcode}`.slice(0, 191);
-  }
-  const cleanBrand = (input.brand ?? "").trim().toLowerCase();
-  const cleanName = input.name.trim().toLowerCase();
-  if (cleanBrand.length > 0 && cleanName.length > 0) {
-    return `bn:${cleanBrand}|${cleanName}`.slice(0, 191);
-  }
-  return null;
-}
-
 function normalizeOptionalText(value?: string | null): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -153,6 +129,7 @@ export const foodInputSchema = z.object({
   sugar: z.number().min(0).max(200).optional().nullable(),
   ingredients: z.string().trim().max(1000).optional().nullable(),
   barcode: z.string().trim().max(32).optional().nullable(),
+  // 兼容已有客户端，仅校验采集来源，不持久化。
   captureSource: z.enum(foodCaptureSources).optional().nullable(),
 });
 
@@ -357,60 +334,6 @@ export async function createFood(
         barcode: cleanBarcode,
       })
       .$returningId();
-
-    // 3. 若包含明确品牌或条形码，脱敏投递至众包候选池（不记 userId，且绝不覆盖已 approved/rejected 项）
-    const dedupeKey = buildFoodSubmissionDedupeKey({
-      name: cleanName,
-      brand: cleanBrand,
-      barcode: cleanBarcode,
-    });
-    if (dedupeKey) {
-      const captureSource = input.captureSource ?? "manual";
-      const upgradeCondition =
-        captureSource === "nutrition_table"
-          ? sql`${foodSubmission.status} = 'pending' AND ${foodSubmission.captureSource} != 'nutrition_table'`
-          : sql`FALSE`;
-
-      await tx
-        .insert(foodSubmission)
-        .values({
-          id: randomUUID(),
-          dedupeKey,
-          name: cleanName,
-          brand: cleanBrand,
-          barcode: cleanBarcode,
-          calories: input.calories,
-          protein: input.protein,
-          carbs: input.carbs,
-          fat: input.fat,
-          sodiumMg: input.sodiumMg ?? null,
-          dietaryFiber: input.dietaryFiber ?? null,
-          sugar: input.sugar ?? null,
-          servingGrams: input.servingGrams ?? null,
-          servingUnit: cleanServingUnit,
-          ingredients: cleanIngredients,
-          captureSource,
-          submitCount: 1,
-          status: "pending",
-        })
-        .onDuplicateKeyUpdate({
-          set: {
-            submitCount: sql`IF(${foodSubmission.status} = 'pending', ${foodSubmission.submitCount} + 1, ${foodSubmission.submitCount})`,
-            calories: sql`IF(${upgradeCondition}, ${input.calories}, ${foodSubmission.calories})`,
-            protein: sql`IF(${upgradeCondition}, ${input.protein}, ${foodSubmission.protein})`,
-            carbs: sql`IF(${upgradeCondition}, ${input.carbs}, ${foodSubmission.carbs})`,
-            fat: sql`IF(${upgradeCondition}, ${input.fat}, ${foodSubmission.fat})`,
-            sodiumMg: sql`IF(${foodSubmission.status} = 'pending' AND ${foodSubmission.sodiumMg} IS NULL, ${input.sodiumMg ?? null}, ${foodSubmission.sodiumMg})`,
-            dietaryFiber: sql`IF(${foodSubmission.status} = 'pending' AND ${foodSubmission.dietaryFiber} IS NULL, ${input.dietaryFiber ?? null}, ${foodSubmission.dietaryFiber})`,
-            sugar: sql`IF(${foodSubmission.status} = 'pending' AND ${foodSubmission.sugar} IS NULL, ${input.sugar ?? null}, ${foodSubmission.sugar})`,
-            servingGrams: sql`IF(${foodSubmission.status} = 'pending' AND ${foodSubmission.servingGrams} IS NULL, ${input.servingGrams ?? null}, ${foodSubmission.servingGrams})`,
-            servingUnit: sql`IF(${foodSubmission.status} = 'pending' AND ${foodSubmission.servingUnit} IS NULL, ${cleanServingUnit}, ${foodSubmission.servingUnit})`,
-            ingredients: sql`IF(${foodSubmission.status} = 'pending' AND ${foodSubmission.ingredients} IS NULL, ${cleanIngredients}, ${foodSubmission.ingredients})`,
-            captureSource: sql`IF(${upgradeCondition}, 'nutrition_table', ${foodSubmission.captureSource})`,
-            updatedAt: sql`IF(${foodSubmission.status} = 'pending', CURRENT_TIMESTAMP(3), ${foodSubmission.updatedAt})`,
-          },
-        });
-    }
 
     const [row] = await tx
       .select()
@@ -803,7 +726,7 @@ export async function approveFoodSubmission(
   });
 }
 
-/** 管理员驳回：标记 rejected 并保留 dedupeKey 防止后续同款脏数据再次刷入待审队列。 */
+/** 管理员驳回历史候选，标记为 rejected 并保留原有 dedupeKey。 */
 export async function rejectFoodSubmission(
   submissionId: string,
   reviewNote?: string | null,

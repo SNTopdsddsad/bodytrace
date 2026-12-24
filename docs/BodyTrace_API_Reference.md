@@ -151,7 +151,7 @@ iOS 原生登录，无需已有会话。每次授权使用安全随机源生成�
 
 ### POST /api/v1/foods
 
-新增个人食物。营养值统一按**每 100g** 填写；通过「拍配料表 / 营养成分表」创建的包装食品可一并静默提交自然量词（`servingUnit`）及钠、膳食纤维、糖、配料表与条形码等扩展字段。
+新增个人食物。营养值统一按**每 100g** 填写。通过「拍配料表 / 营养成分表」创建的包装食品可在个人库中一并保存自然量词（`servingUnit`）及钠、膳食纤维、糖、配料表与条形码等扩展字段。
 
 ```json
 {
@@ -185,10 +185,10 @@ iOS 原生登录，无需已有会话。每次授权使用安全随机源生成�
 | `sugar` | number \| null | 可选，0–200（每 100g 糖克数） |
 | `ingredients` | string \| null | 可选，≤1000 字，配料表摘要原文 |
 | `barcode` | string \| null | 可选，≤32 字，商品条形码 |
-| `captureSource` | enum \| null | 可选，`nutrition_table` / `ingredients_estimate` / `manual`，仅用于标记采集来源 |
+| `captureSource` | enum \| null | 可选，`nutrition_table` / `ingredients_estimate` / `manual`，为兼容已有客户端，仅校验来源，不保存该字段 |
 
 - **防连点幂等保护**：同一用户下若已存在 `LOWER(TRIM(name))` + `LOWER(TRIM(COALESCE(brand, '')))` 完全一致且四项基础宏量（`calories`、`protein`、`carbs`、`fat`）相同的食物，直接幂等返回已有条目，避免弱网重复点击产生双胞胎记录。
-- **众包候选池静默脱敏投递**：当提交的食物携带非空 `brand` 或 `barcode` 时，服务端在写入本人食物库的同时，按 `barcode:<lower(barcode)>` 或 `bn:<lower(brand)>|<lower(name)>` 聚合键脱敏写入 `bodytrace_food_submission` 待审核池（重复命中累加 `submitCount` 热度，不记录提交者 `userId` 或手机号，且不覆写已 `approved` 或 `rejected` 的条目）。
+- **个人食物保存范围**：新建、重复补录和编辑均只写入本人食物库。即使携带品牌、条码或标签识别结果，也不会向 `bodytrace_food_submission` 添加候选或增加历史候选的 `submitCount`。
 - 成功返回 `201 { food }`（幂等命中既有条目时亦返回 `{ food }`）。
 
 ### PATCH /api/v1/foods/:id
@@ -201,7 +201,7 @@ iOS 原生登录，无需已有会话。每次授权使用安全随机源生成�
 
 | 字段 | 类型 | 校验 |
 | --- | --- | --- |
-| 同 POST 的字段（不含 `captureSource`） | — | 均可选；`protein`/`carbs`/`fat` 不再默认 0，省略即保持原值 |
+| 同 POST 的字段（`captureSource` 仅校验） | — | 均可选；`protein`/`carbs`/`fat` 不再默认 0，省略即保持原值 |
 | `isFavorite` | boolean | 可选 |
 
 成功返回 `{ food }`；食物不存在或不属于当前用户返回 `404 {"error":"食物不存在"}`。
@@ -1556,7 +1556,7 @@ App Store Server Notifications V2 接收端点，不依赖用户登录会话，�
 
 ### GET /api/v1/admin/food-submissions
 
-分页查询众包包装食品候选列表并返回各状态角标计数。查询参数：
+分页查询历史众包包装食品候选列表并返回各状态角标计数。个人食物保存已关闭自动投递，历史候选仍可人工审核。查询参数：
 
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
@@ -1589,7 +1589,7 @@ App Store Server Notifications V2 接收端点，不依赖用户登录会话，�
 
 ### POST /api/v1/admin/food-submissions/:id/reject
 
-驳回脏数据并保留其 `dedupeKey` 为 `rejected` 状态，阻止后续同款重复投递再次进入待审队列。请求体 `{ "reviewNote"?: "营养数值异常" }`（可选）。成功返回 `200 { submission }`；不存在返回 `404`。
+将历史候选标记为 `rejected` 并保留其 `dedupeKey`。请求体 `{ "reviewNote"?: "营养数值异常" }`（可选）。成功返回 `200 { submission }`；不存在返回 `404`。
 
 ### GET /api/v1/admin/food-references
 

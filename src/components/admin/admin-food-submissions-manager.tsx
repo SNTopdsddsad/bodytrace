@@ -1060,9 +1060,9 @@ export function AdminFoodSubmissionsManager({
               驳回候选食物 · {rejectTarget?.name}
             </DialogTitle>
             <DialogDescription>
-              驳回后将保留去重键{" "}
+              驳回后，这条历史候选将移至「已驳回」，保留原有去重键{" "}
               <code className="break-all">{rejectTarget?.dedupeKey}</code>
-              ，防止后续同款异常或脏数据反复进入待审核队列。
+              。
             </DialogDescription>
           </DialogHeader>
 

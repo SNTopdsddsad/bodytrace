@@ -75,7 +75,7 @@ export const ADMIN_NAV_GROUPS: AdminNavGroup[] = [
       {
         href: "/admin/food-submissions",
         title: "众包食物审核",
-        description: "审核用户上报包装食品并发布入库，驳回脏数据",
+        description: "审核历史包装食品候选，发布入库或驳回",
         icon: "foodSubmissions",
         keywords: ["submissions", "food", "众包", "审核", "包装食品", "待审"],
         badgeKey: "pendingFoodSubmissions",
