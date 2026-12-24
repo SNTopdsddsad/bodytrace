@@ -41,8 +41,8 @@ type PhotoRow = typeof mealPhoto.$inferSelect;
 async function resolvePhotoUrl(key: string): Promise<string | null> {
   try {
     return await getMealPhotoUrl(key);
-  } catch (error) {
-    console.error("[BodyTrace] 无法生成饮食照片地址", error);
+  } catch {
+    console.error("[BodyTrace] 无法生成饮食照片地址");
     return null;
   }
 }
@@ -93,8 +93,8 @@ export async function getPhotosForDay(
 export async function deletePhotoObjectsBestEffort(keys: string[]): Promise<void> {
   try {
     await deleteMealPhotoObjects(keys);
-  } catch (error) {
-    console.error("[BodyTrace] 饮食照片对象清理失败，留待清理脚本处理", error);
+  } catch {
+    console.error("[BodyTrace] 饮食照片对象清理失败，留待清理脚本处理");
   }
 }
 
@@ -155,8 +155,8 @@ async function cleanupUnusedUpload(userId: string, keys: { objectKey: string; th
     const [stored] = await db.select({ id: mealPhoto.id }).from(mealPhoto)
       .where(and(eq(mealPhoto.userId, userId), eq(mealPhoto.objectKey, keys.objectKey)));
     if (!stored) await deletePhotoObjectsBestEffort([keys.objectKey, keys.thumbKey]);
-  } catch (error) {
-    console.error("[BodyTrace] 暂无法确认照片对象引用，留待清理脚本处理", error);
+  } catch {
+    console.error("[BodyTrace] 暂无法确认照片对象引用，留待清理脚本处理");
   }
 }
 
@@ -268,7 +268,7 @@ export async function addMealPhoto(
         if (replayError instanceof PhotoAbort) return { ok: false, reason: replayError.reason, message: replayError.message };
       }
     }
-    console.error("[BodyTrace] 饮食照片写库结果待核对", error);
+    console.error("[BodyTrace] 饮食照片写库结果待核对");
     return { ok: false, reason: "storage_failed", message: "照片保存结果尚未确认，请重试核对" };
   }
   if (!saved.created) await cleanupUnusedUpload(userId, keys);

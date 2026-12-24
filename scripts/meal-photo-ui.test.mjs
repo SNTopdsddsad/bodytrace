@@ -12,8 +12,8 @@ const deferred = () => { let resolve, reject; const promise = new Promise((a, b)
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 // 与登录表单测试相同，执行实际组件事件；增加卸载清理以验证关闭后的异步结果。
-function createUi({ component = "FoodPicker", create, upload, prepare } = {}) {
-  const filename = component === "FoodPicker" ? "food-picker" : "meal-photo-gallery";
+function createUi({ component = "FoodPicker", create, upload, prepare, preview, refreshMealPhotoUrl } = {}) {
+  const filename = component === "FoodPicker" ? "food-picker" : preview ? "meal-photo-preview" : "meal-photo-gallery";
   const source = ts.transpileModule(readFileSync(new URL(`../src/components/app/${filename}.tsx`, import.meta.url), "utf8"), {
     compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText;
@@ -30,9 +30,9 @@ function createUi({ component = "FoodPicker", create, upload, prepare } = {}) {
     for (const hook of instance.hooks) hook?.cleanup?.();
     instance = null;
   }
-  const props = component === "FoodPicker"
+  const props = preview ?? (component === "FoodPicker"
     ? { date: "2026-10-23", mealType: "breakfast", mealLabel: "早餐", open: true, onOpenChange: value => { open = value; if (!value) unmount(); } }
-    : { date: "2026-01-01", mealType: "breakfast", mealLabel: "早餐", photos: [] };
+    : { date: "2026-01-01", mealType: "breakfast", mealLabel: "早餐", photos: [] });
   vm.runInNewContext(source, {
     exports, Error, AbortController, crypto: { randomUUID }, setTimeout, clearTimeout,
     URL: { revokeObjectURL: url => revoked.push(url) },
@@ -71,6 +71,7 @@ function createUi({ component = "FoodPicker", create, upload, prepare } = {}) {
       };
       if (name === "@/lib/meal-photo") return { MEAL_PHOTO_MAX: 6, MEAL_PHOTO_ACCEPT: "image/webp" };
       if (name === "@/lib/meal-photo-client") return {
+        refreshMealPhotoUrl,
         prepareMealPhoto: async file => {
           prepareCalls++;
           return prepare ? prepare(file) : { file, previewUrl: `blob:${prepareCalls}` };
@@ -99,7 +100,7 @@ function createUi({ component = "FoodPicker", create, upload, prepare } = {}) {
   const button = text => find(node => ["Button", "button"].includes(node.type) && textOf(node) === text);
   render();
   return {
-    messages, mealCalls, uploadCalls, revoked, button,
+    messages, mealCalls, uploadCalls, revoked, button, render,
     get prepareCalls() { return prepareCalls; },
     get open() { return open; },
     pick: () => find(node => typeof node.type === "function" && node.type.name === "FoodRow").props.onPick(food),
@@ -110,6 +111,26 @@ function createUi({ component = "FoodPicker", create, upload, prepare } = {}) {
     unmount,
   };
 }
+
+test("图片加载失败仅自动续签一次，再次失败需主动点击重试", async () => {
+  const calls = [];
+  const preview = { photos: [{ id: "p", url: "/expired" }], index: 0, label: "餐照" };
+  const ui = createUi({
+    component: "MealPhotoPreview", preview,
+    refreshMealPhotoUrl: async (_photos, _photo, variant) => { calls.push(variant); return `/renewed-${calls.length}`; },
+  });
+  assert.equal(ui.render().props.src, "/expired");
+  ui.render().props.onError();
+  assert.equal(ui.render().props.disabled, true);
+  await tick();
+  assert.equal(ui.render().props.src, "/renewed-1");
+  ui.render().props.onError();
+  await tick();
+  assert.deepEqual(calls, ["url"]);
+  assert.equal(ui.render().props["aria-label"], "重试加载餐照");
+  await ui.render().props.onClick();
+  assert.equal(ui.render().props.src, "/renewed-2");
+});
 
 test("创建记录期间锁定克数和关闭，连续点击只创建一次", async () => {
   const pending = deferred();

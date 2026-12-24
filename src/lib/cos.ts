@@ -1,11 +1,13 @@
 /**
  * 腾讯云 COS 适配层：只由服务端引用，浏览器永远拿不到密钥。
  *
- * 饮食照片默认走“公有读、私有写”的桶：数据库存对象 key，展示时拼公开地址；
- * 若以后把桶改成私有读，设置 COS_PHOTO_ACCESS=signed 即可返回短时签名地址。
+ * 餐照桶必须配置私有读写。每次经业务层核验权限后，仅为相应对象签发短时下载链接。
  */
 import { randomUUID } from "node:crypto";
 import COS from "cos-nodejs-sdk-v5";
+
+const PHOTO_CACHE_CONTROL = "private, no-store";
+const MAX_PHOTO_URL_TTL = 900;
 
 export type MealPhotoKeys = { objectKey: string; thumbKey: string };
 
@@ -33,7 +35,7 @@ function env(name: string): string {
   return process.env[name]?.trim() ?? "";
 }
 
-/** 上传需要完整凭证；只展示公开 URL 时至少需要 bucket 和 region。 */
+/** 上传与签发下载链接都需要完整的服务端凭证。 */
 export function isPhotoStorageConfigured(): boolean {
   return Boolean(
     env("COS_SECRET_ID") && env("COS_SECRET_KEY") && env("COS_BUCKET") && env("COS_REGION"),
@@ -77,7 +79,7 @@ export function normalizePrefix(prefix: string): string {
 
 /**
  * 生成一次上传的主图/缩略图 key。key 只含随机 UUID，不含用户 ID 或原始文件名，
- * 既避免路径注入，也让公开 URL 无法从命名推断出其他对象。
+ * 访问授权由桶权限和签名控制。
  */
 export function buildMealPhotoKeys(now = new Date()): MealPhotoKeys {
   const { prefix } = getBaseOptions();
@@ -90,31 +92,26 @@ export function buildMealPhotoKeys(now = new Date()): MealPhotoKeys {
   };
 }
 
-function encodeKey(key: string): string {
-  return key.split("/").map(encodeURIComponent).join("/");
-}
-
-function publicUrl(key: string): string {
-  const { bucket, region } = getBaseOptions();
-  const base = env("COS_PUBLIC_BASE_URL").replace(/\/+$/, "");
-  if (base) return `${base}/${encodeKey(key)}`;
-  return `https://${bucket}.cos.${region}.myqcloud.com/${encodeKey(key)}`;
-}
-
-function signedUrl(key: string): Promise<string> {
-  const { bucket, region } = getOptions();
-  const ttlRaw = Number(env("COS_PHOTO_URL_TTL") || 3600);
-  const expires = Number.isInteger(ttlRaw) && ttlRaw > 0 ? ttlRaw : 3600;
-  return new Promise((resolve, reject) => {
-    getClient().getObjectUrl(
-      { Bucket: bucket, Region: region, Key: key, Sign: true, Expires: expires },
-      (error, data) => (error ? reject(new PhotoStorageError("生成照片地址失败")) : resolve(data.Url)),
-    );
-  });
-}
-
+/** 旧配置即使仍指定公有读或自定义域名，也不能降级为永久链接。 */
 export async function getMealPhotoUrl(key: string): Promise<string> {
-  return env("COS_PHOTO_ACCESS") === "signed" ? signedUrl(key) : publicUrl(key);
+  const { bucket, region } = getOptions();
+  const ttl = Number(env("COS_PHOTO_URL_TTL"));
+  const expires = Number.isInteger(ttl) && ttl > 0 ? Math.min(ttl, MAX_PHOTO_URL_TTL) : MAX_PHOTO_URL_TTL;
+  try {
+    const address = await new Promise<string>((resolve, reject) => {
+      getClient().getObjectUrl({
+        Bucket: bucket, Region: region, Key: key, Protocol: "https:", Method: "GET",
+        Sign: true, Expires: expires,
+        // 历史对象可能带有长期公开缓存头，下载时通过签名参数一并覆盖。
+        Query: { "response-cache-control": PHOTO_CACHE_CONTROL },
+      }, (error, data) => error ? reject(error) : resolve(data?.Url));
+    });
+    const url = new URL(address);
+    if (url.protocol === "https:" && url.searchParams.get("q-signature")) return address;
+  } catch {
+    // SDK 异常可能包含临时链接或认证信息，不能直接透传或写入日志。
+  }
+  throw new PhotoStorageError("生成照片地址失败");
 }
 
 export type StoredMealPhotoObject = {
@@ -168,7 +165,7 @@ export async function putMealPhotoObjects(
     Bucket: bucket,
     Region: region,
     ContentType: "image/webp",
-    CacheControl: "public, max-age=31536000, immutable",
+    CacheControl: PHOTO_CACHE_CONTROL,
   };
   const results = await Promise.allSettled([
     cos.putObject({ ...common, Key: keys.objectKey, Body: main }),

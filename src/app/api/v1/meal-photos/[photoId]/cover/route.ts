@@ -12,5 +12,5 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ ph
   const result = await setMealPhotoCover(session.user.id, parsed.data);
   if (!result.ok) return Response.json({ error: result.error }, { status: result.status });
   void notifyBuddyWidgetRefresh(session.user.id, result.photo.date);
-  return Response.json({ photo: result.photo });
+  return Response.json({ photo: result.photo }, { headers: { "Cache-Control": "private, no-store" } });
 }

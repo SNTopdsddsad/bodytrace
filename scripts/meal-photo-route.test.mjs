@@ -69,7 +69,9 @@ test("新照片路由保留真实会话与 Origin 守卫，校验失败不触发
 });
 test("POST 从会话取得归属，并准确映射创建、重放、冲突与存储状态", async () => {
   const app = routes();
-  assert.equal((await app.POST(post({ userId: "attacker" }))).status, 201);
+  const created = await app.POST(post({ userId: "attacker" }));
+  assert.equal(created.status, 201);
+  assert.equal(created.headers.get("Cache-Control"), "private, no-store");
   assert.equal(app.calls[0][0], "owner");
   assert.equal(app.calls[0][1].date, "2026-01-01");
   assert.equal(app.calls[0][1].mealType, "lunch");
@@ -89,6 +91,7 @@ test("GET 只按本人编号核对，DELETE 只接受照片编号", async () => 
   const app = routes({result:{ok:true,photo:null}});
   assert.equal((await app.GET(new Request("http://localhost:3001/api/v1/meal-photos"))).status,400);
   const response = await app.GET(new Request(`http://localhost:3001/api/v1/meal-photos?requestId=${id}`));
+  assert.equal(response.headers.get("Cache-Control"), "private, no-store");
   assert.deepEqual(await response.json(),{photo:null});
   assert.deepEqual(app.calls[0],["owner",id]);
   assert.equal((await routes({result:{ok:false,message:"已删除"}}).GET(new Request(`http://localhost:3001/api/v1/meal-photos?requestId=${id}`))).status,409);
@@ -130,7 +133,9 @@ test("封面路由校验会话、来源和 UUID，仅成功后传入本人及照
   assert.equal((await patch(routes({ loggedIn: false }))).status, 401);
   assert.equal((await patch(app, id, { Origin: "https://other.invalid" })).status, 401);
   assert.equal((await patch(app, "invalid")).status, 400);
-  assert.deepEqual(await (await patch(app)).json(), { photo });
+  const result = await patch(app);
+  assert.deepEqual(await result.json(), { photo });
+  assert.equal(result.headers.get("Cache-Control"), "private, no-store");
   assert.deepEqual(app.calls, [["owner", id]]);
   assert.deepEqual(app.refreshes, [["owner", photo.date]]);
   for (const status of [404, 409]) {
@@ -138,4 +143,29 @@ test("封面路由校验会话、来源和 UUID，仅成功后传入本人及照
     assert.equal((await patch(failed)).status, status);
     assert.deepEqual(failed.refreshes, []);
   }
+});
+
+test("含餐照地址的日汇总、餐次列表和绑定回执都禁止缓存", async () => {
+  const owner = { user: { id: "owner" } };
+  const photo = { id, thumbUrl: "https://photos.invalid/mock" };
+  const modules = {
+    "@/lib/api-auth": { getSession: async () => owner, requireSession: async () => owner },
+    "@/lib/date": dates,
+    "@/lib/nutrition": { MEAL_ORDER },
+    "@/lib/buddy": { buddyBindSchema: z.object({ code: z.string() }) },
+    "@/services/buddy": { bindBuddyByCode: async () => ({ buddy: { photo } }) },
+    "@/services/meal-photos": { getPhotosForDay: async () => new Map([["breakfast", [photo]]]) },
+    "@/services/meals": { getDaySummary: async () => ({ photos: [photo] }), getDayEntries: async () => [] },
+  };
+  for (const endpoint of ["summary", "meals"]) {
+    const { GET } = load(`../src/app/api/v1/${endpoint}/route.ts`, modules);
+    const response = await GET(new Request("https://test.invalid/?date=2026-01-01"));
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).photos, [photo]);
+    assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+  }
+  const { POST } = load("../src/app/api/v1/buddy/bind/route.ts", modules);
+  const binding = await POST(new Request("https://test.invalid/", { method: "POST", body: JSON.stringify({ code: "123456" }) }));
+  assert.equal(binding.status, 201);
+  assert.equal(binding.headers.get("Cache-Control"), "private, no-store");
 });

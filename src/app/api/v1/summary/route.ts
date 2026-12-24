@@ -14,5 +14,5 @@ export async function GET(request: Request) {
   if (!isValidDateStr(date)) {
     return Response.json({ error: "date 参数格式应为 YYYY-MM-DD" }, { status: 400 });
   }
-  return Response.json(await getDaySummary(session.user.id, date));
+  return Response.json(await getDaySummary(session.user.id, date), { headers: { "Cache-Control": "private, no-store" } });
 }

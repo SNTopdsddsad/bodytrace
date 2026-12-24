@@ -14,7 +14,7 @@ export async function POST(request: Request) {
 
   try {
     const today = await bindBuddyByCode(session.user.id, parsed.data.code);
-    return Response.json(today, { status: 201 });
+    return Response.json(today, { status: 201, headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     if (error instanceof BuddyServiceError) {
       const headers = error.retryAfterSeconds

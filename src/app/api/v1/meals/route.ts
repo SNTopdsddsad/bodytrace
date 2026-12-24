@@ -22,7 +22,10 @@ export async function GET(request: Request) {
     getDayEntries(session.user.id, date),
     getPhotosForDay(session.user.id, date),
   ]);
-  return Response.json({ entries, photos: MEAL_ORDER.flatMap((meal) => byMeal.get(meal) ?? []) });
+  return Response.json(
+    { entries, photos: MEAL_ORDER.flatMap((meal) => byMeal.get(meal) ?? []) },
+    { headers: { "Cache-Control": "private, no-store" } },
+  );
 }
 
 export async function POST(request: Request) {

@@ -140,7 +140,7 @@ export function MealPhotoGallery({
       ) : "已添加 0 张"} · 每餐最多 {MEAL_PHOTO_MAX} 张</p>
       <div className="flex flex-wrap items-center gap-1.5">
         {photos.slice(0, 3).map((photo, index) => (
-          <MealPhotoPreview key={photo.id} src={photo.thumbUrl} label={`${mealLabel}的第 ${index + 1} 张照片`}
+          <MealPhotoPreview key={photo.id} photos={photos} index={index} label={`${mealLabel}的第 ${index + 1} 张照片`}
             onView={() => setViewerOpen(true)} className="size-14 shrink-0 overflow-hidden rounded-lg border bg-muted" />
         ))}
         {photos.length > 3 && (
@@ -242,7 +242,7 @@ export function MealPhotoGallery({
             <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               {photos.map((photo, index) => (
                 <li key={photo.id} className="overflow-hidden rounded-xl border bg-muted/30">
-                  <MealPhotoPreview src={photo.url} label={`${mealLabel}的第 ${index + 1} 张照片`} />
+                  <MealPhotoPreview photos={photos} index={index} label={`${mealLabel}的第 ${index + 1} 张照片`} />
                   <div className="flex items-center justify-between gap-2 border-t bg-card px-3 py-2">
                     <span className="text-xs tabular-nums text-muted-foreground">
                       第 {index + 1} 张 · {photo.width}×{photo.height}

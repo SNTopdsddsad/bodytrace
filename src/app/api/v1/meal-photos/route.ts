@@ -15,6 +15,7 @@ export const runtime = "nodejs";
 
 /** multipart 会比文件本身多一些边界和字段开销。 */
 const MULTIPART_OVERHEAD = 512 * 1024;
+const headers = { "Cache-Control": "private, no-store" };
 const flag = photoFlagText.transform((value) => value === "true").optional();
 const uploadSchema = mealWriteSlotSchema.extend({
   requestId: z.uuid().optional(),
@@ -30,10 +31,10 @@ export async function GET(request: Request) {
   if (!parsed.success) return invalidBody(parsed.error);
   try {
     const result = await getMealPhotoRequest(session.user.id, parsed.data);
-    if (result.ok) return Response.json({ photo: result.photo });
+    if (result.ok) return Response.json({ photo: result.photo }, { headers });
     return Response.json({ error: result.message }, { status: 409 });
-  } catch (error) {
-    console.error("[BodyTrace] 照片核对暂不可用", error);
+  } catch {
+    console.error("[BodyTrace] 照片核对暂不可用");
     return Response.json({ error: "暂时无法核对照片，请稍后重试" }, { status: 502 });
   }
 }
@@ -77,15 +78,15 @@ export async function POST(request: Request) {
   let result: AddMealPhotoResult;
   try {
     result = await addMealPhoto(session.user.id, parsed.data, file, parsed.data.requestId);
-  } catch (error) {
-    console.error("[BodyTrace] 照片保存结果待核对", error);
+  } catch {
+    console.error("[BodyTrace] 照片保存结果待核对");
     return Response.json({ error: "照片保存结果尚未确认，请重试核对" }, { status: 502 });
   }
   if (result.ok) {
     if (result.created) {
       void notifyBuddyWidgetRefresh(session.user.id, parsed.data.date);
     }
-    return Response.json({ photo: result.photo }, { status: result.created ? 201 : 200 });
+    return Response.json({ photo: result.photo }, { status: result.created ? 201 : 200, headers });
   }
 
   switch (result.reason) {

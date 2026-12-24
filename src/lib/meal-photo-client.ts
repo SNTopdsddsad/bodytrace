@@ -12,6 +12,30 @@ import type { MealPhotoDto, MealSlot } from "./meal-photo";
 
 const MAX_EDGE = 1600;
 
+// 同一餐卡的多张图片可能同时过期。仅合并当前照片列表正在进行的查询，不缓存签名。
+const pendingLinks = new WeakMap<MealPhotoDto[], Promise<MealPhotoDto[]>>();
+
+export async function refreshMealPhotoUrl(
+  photos: MealPhotoDto[],
+  photo: MealPhotoDto,
+  variant: "url" | "thumbUrl",
+): Promise<string | null> {
+  let request = pendingLinks.get(photos);
+  if (!request) {
+    request = withRequestTimeout(async signal => {
+      const result = await api<{ photos: MealPhotoDto[] }>(
+        `/api/v1/meals?date=${encodeURIComponent(photo.date)}`, { signal, cache: "no-store" },
+      );
+      return result.photos;
+    }).finally(() => pendingLinks.delete(photos));
+    pendingLinks.set(photos, request);
+  }
+  const current = (await request).find(item =>
+    item.id === photo.id && item.date === photo.date && item.mealType === photo.mealType,
+  );
+  return current?.[variant] ?? null;
+}
+
 export type PreparedMealPhoto = {
   file: File;
   previewUrl: string;

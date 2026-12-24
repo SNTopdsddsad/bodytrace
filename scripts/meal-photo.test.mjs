@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test, { after } from "node:test";
+import COS from "cos-nodejs-sdk-v5";
 import sharp from "sharp";
 import { processMealPhoto, MealPhotoImageError } from "../src/lib/meal-photo-image.ts";
 import {
@@ -7,6 +8,7 @@ import {
   getMealPhotoUrl,
   isPhotoStorageConfigured,
   normalizePrefix,
+  putMealPhotoObjects,
 } from "../src/lib/cos.ts";
 
 const savedEnv = { ...process.env };
@@ -38,29 +40,60 @@ test("对象 key 使用前缀、月份和随机 UUID，不包含用户信息", (
   assert.equal(normalizePrefix(""), "");
 });
 
-test("公有读模式返回对象地址，自定义域名优先", async () => {
+// 使用 SDK 本地签名和合成配置，不请求对象存储或打印完整临时链接。
+async function assertSigned(key, ttl) {
+  const url = new URL(await getMealPhotoUrl(key));
+  assert.equal(url.origin, "https://bodytrace-1250000000.cos.ap-guangzhou.myqcloud.com");
+  assert.equal(decodeURIComponent(url.pathname), "/" + key);
+  assert.ok(url.searchParams.get("q-signature"));
+  const [issued, expires] = url.searchParams.get("q-sign-time").split(";").map(Number);
+  assert.equal(expires - issued, ttl);
+  assert.equal(url.searchParams.get("response-cache-control"), "private, no-store");
+  assert.ok(url.searchParams.get("q-url-param-list").split(";").includes("response-cache-control"));
+}
+
+test("主图和缩略图默认签名 15 分钟，旧公开配置和自定义域名无法降级", async () => {
   configure();
   assert.equal(isPhotoStorageConfigured(), true);
   const keys = buildMealPhotoKeys(new Date("2026-10-21T12:00:00Z"));
-  assert.equal(
-    await getMealPhotoUrl(keys.objectKey),
-    `https://bodytrace-1250000000.cos.ap-guangzhou.myqcloud.com/${keys.objectKey}`,
-  );
-
+  await assertSigned(keys.objectKey, 900);
+  process.env.COS_PHOTO_ACCESS = "public";
   process.env.COS_PUBLIC_BASE_URL = "https://cdn.example.com/photos/";
-  assert.equal(
-    await getMealPhotoUrl(keys.objectKey),
-    `https://cdn.example.com/photos/${keys.objectKey}`,
-  );
+  process.env.COS_PHOTO_URL_TTL = "3600";
+  await assertSigned(keys.thumbKey, 900);
 });
 
-test("signed 模式生成带签名的短时地址", async () => {
+test("照片有效期可缩短，超长、空白和非法配置均限制到 15 分钟", async () => {
   configure();
   process.env.COS_PHOTO_ACCESS = "signed";
-  process.env.COS_PHOTO_URL_TTL = "60";
-  const url = await getMealPhotoUrl("bodytrace/meal-photos/2026-10/abc.webp");
-  assert.match(url, /^https:\/\/bodytrace-1250000000\.cos\.ap-guangzhou\.myqcloud\.com\//);
-  assert.match(url, /q-signature|sign=/);
+  for (const [value, ttl] of [["60", 60], ["900", 900], ["901", 900], ["", 900], ["-10", 900],
+                             ["0", 900], ["1.5", 900], ["invalid", 900]]) {
+    process.env.COS_PHOTO_URL_TTL = value;
+    await assertSigned("bodytrace/meal-photos/2026-10/abc.webp", ttl);
+  }
+});
+
+test("签名失败、明文链接或凭证不全时拒绝生成地址，SDK 错误不透传", async (t) => {
+  configure();
+  const { objectKey } = buildMealPhotoKeys();
+  const mock = t.mock.method(COS.prototype, "getObjectUrl", (_, done) => done(null, { Url: "https://photos.invalid/unsigned" }));
+  await assert.rejects(getMealPhotoUrl(objectKey), /生成照片地址失败/);
+  mock.mock.mockImplementation((_, done) => done(null, { Url: "http://photos.invalid/abc?q-signature=fake" }));
+  await assert.rejects(getMealPhotoUrl(objectKey), /生成照片地址失败/);
+  mock.mock.mockImplementation((_, done) => done(new Error("模拟第三方错误"), null));
+  await assert.rejects(getMealPhotoUrl(objectKey), { message: "生成照片地址失败" });
+  delete process.env.COS_SECRET_KEY;
+  await assert.rejects(getMealPhotoUrl(objectKey), /尚未配置/);
+  assert.equal(mock.mock.callCount(), 3);
+});
+
+test("上传原图和缩略图均要求私有且不缓存", async (t) => {
+  configure();
+  const keys = buildMealPhotoKeys();
+  const put = t.mock.method(COS.prototype, "putObject", async () => ({}));
+  await putMealPhotoObjects(keys, Buffer.from("main"), Buffer.from("thumb"));
+  const uploads = put.mock.calls.map(({ arguments: [input] }) => [input.Key, input.CacheControl]);
+  assert.deepEqual(uploads, [[keys.objectKey, "private, no-store"], [keys.thumbKey, "private, no-store"]]);
 });
 
 test("服务端统一转 WebP、限制长边并生成缩略图", async () => {

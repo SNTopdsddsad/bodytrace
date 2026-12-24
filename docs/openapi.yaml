@@ -419,12 +419,12 @@ components:
           type:
             - string
             - "null"
-          description: WebP 主图，生成地址失败时为 null，签名地址不能长期缓存
+          description: WebP 主图的 HTTPS GET 签名链接，最长 900 秒有效，禁止缓存，生成失败时为 null
         thumbUrl:
           type:
             - string
             - "null"
-          description: WebP 缩略图，生成地址失败时为 null
+          description: WebP 缩略图的 HTTPS GET 签名链接，最长 900 秒有效，禁止缓存，生成失败时为 null
         width:
           type: integer
         height:
@@ -1341,6 +1341,7 @@ components:
           type:
             - string
             - "null"
+          description: 缩略图签名链接，最长 900 秒有效，未共享或无法提供时为 null
         thumbKey:
           type:
             - string
@@ -1413,6 +1414,7 @@ components:
                 type:
                   - string
                   - "null"
+                description: 缩略图签名链接，最长 900 秒有效，未共享或无法提供时为 null
               thumbKey:
                 type:
                   - string
@@ -1433,6 +1435,7 @@ components:
                       type: string
                     thumbUrl:
                       type: string
+                      description: 缩略图签名链接，最长 900 秒有效
                     isCover:
                       type: boolean
                       description: 手动封面标记

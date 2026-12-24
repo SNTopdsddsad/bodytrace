@@ -385,7 +385,7 @@ function MealCard({
                         transition={SOFT_SPRING}
                         className="group relative h-16 w-24 shrink-0 overflow-hidden rounded-xl border bg-background"
                       >
-                        <MealPhotoPreview src={photo.thumbUrl} label={`${meal.label}第 ${idx + 1} 张照片`}
+                        <MealPhotoPreview photos={meal.photos} index={idx} label={`${meal.label}第 ${idx + 1} 张照片`}
                           onView={() => setViewerOpen(true)} className="size-full [&_img]:transition-transform [&_img]:duration-300 group-hover:[&_img]:scale-105" />
                         <div className="absolute right-1 top-1">
                           <InlineConfirmButton
@@ -686,7 +686,7 @@ function MealCard({
             <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               {meal.photos.map((photo, idx) => (
                 <li key={photo.id} className="overflow-hidden rounded-xl border bg-muted/30">
-                  <MealPhotoPreview src={photo.url} label={`${meal.label}第 ${idx + 1} 张照片`} />
+                  <MealPhotoPreview photos={meal.photos} index={idx} label={`${meal.label}第 ${idx + 1} 张照片`} />
                   <div className="flex items-center justify-between gap-2 border-t bg-card px-3 py-2">
                     <span className="font-mono text-xs tabular-nums text-muted-foreground">
                       #{idx + 1} · {photo.width}×{photo.height}

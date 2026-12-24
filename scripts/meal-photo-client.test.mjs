@@ -24,10 +24,44 @@ vm.runInNewContext(ts.transpileModule(readFileSync(new URL("../src/lib/meal-phot
     throw new Error(name);
   },
 });
-const { uploadMealPhoto } = exports;
+const { refreshMealPhotoUrl, uploadMealPhoto } = exports;
 const requestId = "158205a4-fb05-4e2d-b1dd-d85134cbad28";
 const file = new File(["synthetic"], "photo.webp", { type: "image/webp" });
 const photo = { date: "2026-01-01", mealType: "breakfast", id: "photo-id", url: "/main", thumbUrl: "/thumb", width: 80, height: 60, position: 0 };
+
+test("同餐大图与缩略图同时续签只查一次，照片调序仍按编号匹配，结果不跨次缓存", async t => {
+  const other = { ...photo, id: "other" };
+  const photos = [photo, other];
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push({ url, init });
+    return Response.json({ photos: [
+      { ...other, thumbUrl: "/second-thumb" },
+      { ...photo, url: `/main-${calls.length}` },
+    ] });
+  });
+  assert.deepEqual(await Promise.all([
+    refreshMealPhotoUrl(photos, photo, "url"),
+    refreshMealPhotoUrl(photos, other, "thumbUrl"),
+  ]), ["/main-1", "/second-thumb"]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/v1/meals?date=2026-01-01");
+  assert.equal(calls[0].init.cache, "no-store");
+  assert.equal(await refreshMealPhotoUrl(photos, photo, "url"), "/main-2");
+});
+
+test("续签时只接收同日同餐的原照片，失去授权不回退到旧链接", async t => {
+  const photos = [photo];
+  const responses = [
+    Response.json({ photos: [{ ...photo, id: "other" }, { ...photo, date: "2026-01-02" }, { ...photo, mealType: "dinner" }] }),
+    Response.json({ error: "未登录" }, { status: 401 }),
+    Response.json({ photos: [{ ...photo, url: null }] }),
+  ];
+  t.mock.method(globalThis, "fetch", async () => responses.shift());
+  assert.equal(await refreshMealPhotoUrl(photos, photo, "url"), null);
+  await assert.rejects(refreshMealPhotoUrl(photos, photo, "url"), /未登录/);
+  assert.equal(await refreshMealPhotoUrl(photos, photo, "url"), null);
+});
 
 test("上传前先核对 requestId，POST 携带原文件和相同编号", async t => {
   const calls = [];
