@@ -628,10 +628,10 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
   assert.ok(migrationSql.includes("user_deletion_lifecycle_idx"), "0018 迁移须包含用户注销生命周期索引");
   const payload = await response.json();
 
-  assert.equal(payload.updatedAt, "2026-12-24");
+  assert.equal(payload.updatedAt, "2026-12-25");
   assert.equal(payload.privacy.effectiveDate, "2026-12-09");
-  assert.equal(payload.privacy.updatedAt, "2026-12-24");
-  assert.equal(payload.terms.updatedAt, "2026-12-24");
+  assert.equal(payload.privacy.updatedAt, payload.updatedAt);
+  assert.equal(payload.terms.updatedAt, payload.updatedAt);
   assert.equal(payload.operatorName, "BodyTrace（aigcwe.com）");
   assert.equal(payload.contactEmail, "xuwudi404@outlook.com");
   assert.equal(payload.privacy.title, "BodyTrace 隐私政策");
@@ -661,6 +661,16 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
     "不会自动提交到公共食物候选池",
     "绝不与「饭搭子」共享",
     "云端 AI 营养估算与食品标签识别隐私说明",
+    "「同时保存餐照到手账」首次默认勾选",
+    "本次全部餐照都会上传到云端手账，包括未选给 AI 识别的照片",
+    "取消勾选后，确认记餐只保存营养记录，不上传餐照到手账",
+    "「仅存餐照」，确认保存后只上传餐照到手账，不会自动调用 AI",
+    "「同步保存到系统相册」设置和系统授权",
+    "恢复餐照草稿不会自动识别",
+    "AI 识别与手账保存分开处理",
+    "您确认保存到手账的餐照按本政策第二章另行上传和存储",
+    "餐照、食品标签图片或食物描述",
+    "本次对话最近 6 条消息、当前营养草稿及匹配的个人食物库条目",
     "EXIF",
     "即用即焚",
     "绝不持久化存储于腾讯云对象存储（COS）",
@@ -696,10 +706,13 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
   }
   assert.ok(!fullPrivacyText.includes("BYOK"), "隐私政策不得残留旧版客户端 BYOK 条款");
   assert.doesNotMatch(fullPrivacyText, /默认开启能量云同步|只读访问两类数据|HealthKit 只读健康数据接入/);
+  assert.doesNotMatch(fullPrivacyText, /仅当您在饮食手账中主动选择“上传餐次照片”|纯匿名的食品包装图像字节/);
 
   for (const keyword of [
     "xuwudi404@outlook.com",
     "云端 AI 营养估算与食品标签识别服务约定",
+    "AI 网关仅在处理请求期间使用识别图片",
+    "您确认保存到云端手账的餐照将按《隐私政策》第二章另行存储",
     "BodyTrace Pro 会员订阅规则",
     "自动续订",
     "免费试用",
@@ -717,6 +730,10 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
   const privacyHtml = legalLib.renderStandaloneLegalHtml("privacy");
   assert.ok(privacyHtml.includes("能量云同步默认关闭") && privacyHtml.includes("饮水写入权限"));
   const termsHtml = legalLib.renderStandaloneLegalHtml("terms");
+  assert.ok(privacyHtml.includes("「同时保存餐照到手账」首次默认勾选"));
+  assert.ok(termsHtml.includes("您确认保存到云端手账的餐照将按《隐私政策》第二章另行存储"));
+  const termsPage = readFileSync(new URL("../src/app/terms/page.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(termsPage, /自带密钥|BYOK/, "用户协议网页摘要应与云端托管方式一致");
   assert.ok(privacyHtml.includes("隐藏邮件地址") && privacyHtml.includes("向 Apple 申请撤销授权"));
   assert.ok(termsHtml.includes("通过 Apple 登录"));
   assert.ok(privacyHtml.includes("云端 AI 营养估算与食品标签识别隐私说明"), "独立 privacy.html 须与单一数据源同步");
