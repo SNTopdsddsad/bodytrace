@@ -14,7 +14,7 @@ import {
 export async function POST(request: Request) {
   const session = await requireSession(request);
   if (!session || !matchesAiAccount(request, session.user.id)) return unauthorized();
-  const checkPermission = await bindAiPermission(session.user.id, session.session.id).catch(aiGatewayErrorToResponse);
+  const checkPermission = await bindAiPermission(session.user.id, session.session.id, request).catch(aiGatewayErrorToResponse);
   if (checkPermission instanceof Response) return checkPermission;
 
   const body = await request.json().catch(() => null);
@@ -28,7 +28,7 @@ export async function POST(request: Request) {
       name: (parsed.data.name ?? parsed.data.foodName ?? "").trim(),
       brand: parsed.data.brand,
     });
-    return Response.json(result);
+    return Response.json(result, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     return aiGatewayErrorToResponse(error);
   }

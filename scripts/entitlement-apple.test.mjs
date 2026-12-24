@@ -1,4 +1,4 @@
-import { appleVerifyRequest, createAppleHarness, createTestCertChain, signStoreKitJws, appleFixtures } from "./lib/apple-store-fixture.mjs";
+import { appleEntitlementRequest, appleVerifyRequest, createAppleHarness, createTestCertChain, signStoreKitJws, appleFixtures } from "./lib/apple-store-fixture.mjs";
 import assert from "node:assert/strict";
 import * as crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
@@ -32,7 +32,8 @@ function createEntitlementServiceHarness(t, envOverrides = {}) {
   const sqlite = new DatabaseSync(":memory:");
   t.after(() => sqlite.close());
 
-  for (const key of ["user", "session", "userEntitlement", "subscriptionEvent", "promoCode", "aiConsent", "appleSubscription", "appleStoreLedger"]) {
+  for (const key of ["user", "session", "userEntitlement", "subscriptionEvent", "promoCode", "aiConsent", "appleSubscription", "appleStoreLedger",
+    "sandboxAppleSubscription", "sandboxSubscriptionEvent", "sandboxUserEntitlement"]) {
     const table = schema[key];
     const cols = Object.values(orm.getTableColumns(table)).map((col) => `"${col.name}"`);
     sqlite.exec(`CREATE TABLE "${orm.getTableName(table)}" (${cols.join(", ")})`);
@@ -42,6 +43,11 @@ function createEntitlementServiceHarness(t, envOverrides = {}) {
   sqlite.exec(`
     INSERT INTO bodytrace_session(id, user_id, expires_at)
       VALUES ('sid-user-a','user-a','2099-12-31'), ('sid-user-b','user-b','2099-12-31');
+    CREATE UNIQUE INDEX sandbox_event_key ON bodytrace_sandbox_subscription_event(external_event_id);
+    CREATE UNIQUE INDEX sandbox_original_tx ON bodytrace_sandbox_apple_subscription(original_transaction_id);
+    CREATE UNIQUE INDEX sandbox_apple_tx ON bodytrace_sandbox_apple_subscription(transaction_id);
+    CREATE UNIQUE INDEX sandbox_member ON bodytrace_sandbox_user_entitlement(user_id);
+    CREATE UNIQUE INDEX sandbox_owner ON bodytrace_sandbox_user_entitlement(external_sub_id);
     CREATE UNIQUE INDEX event_key ON bodytrace_subscription_event(external_event_id);
     CREATE UNIQUE INDEX original_tx ON bodytrace_apple_subscription(original_transaction_id);
     CREATE UNIQUE INDEX apple_tx ON bodytrace_apple_subscription(transaction_id);
@@ -778,4 +784,117 @@ test("验签 HTTP 入口禁止以成功状态返回未确认订单，旧端不�
     }
   }
   assert.equal((await member()).isPro, true);
+});
+
+function sandboxRequests(t) {
+  const fixture = scenario(t);
+  const { service, sign } = fixture;
+  const sandbox = appleFixtures("user-a", "Sandbox", "10001", now);
+  const proof = { receiptType: "Sandbox", receiptCreationDate: now, bundleId: bundle };
+  const headers = { Authorization: "Bearer fixture", "X-BodyTrace-App-Transaction": sign(proof) };
+  const get = appleEntitlementRequest(service);
+  const verify = appleVerifyRequest(service);
+  return { ...fixture, sandbox, headers, get, verify, proof };
+}
+
+test("正式服务使用有效沙盒 AppTransaction 读取与入账。凭据、会话、交易、续订任一错误均不能回退", async (t) => {
+  const { sandbox, headers, get, verify, proof, sign, tx, renew, count, service, env } = sandboxRequests(t);
+  const key = "X-BodyTrace-App-Transaction";
+  assert.equal((await (await get(headers)).json()).storeEnvironment, "Sandbox");
+  assert.equal((await (await get({ "X-Store-Environment": "Sandbox" })).json()).storeEnvironment, "Production");
+  for (const invalid of [
+    { [key]: headers[key] }, { ...headers, Cookie: "session=fixture" }, { ...headers, [key]: "" },
+    { ...headers, [key]: "Sandbox" }, { ...headers, [key]: sign(sandbox.tx) },
+    { ...headers, [key]: sign({ ...proof, receiptType: "Production" }) },
+    { ...headers, [key]: sign({ ...proof, receiptType: "Xcode" }) },
+    { ...headers, [key]: sign({ ...proof, bundleId: "com.other" }) },
+    { ...headers, [key]: sign({ ...proof, receiptCreationDate: undefined, signedDate: now }) },
+    { ...headers, [key]: sign({ ...proof, receiptCreationDate: now + day, signedDate: now }) },
+    { ...headers, [key]: sign({ ...proof, receiptCreationDate: 1 }) },
+    { ...headers, [key]: headers[key].slice(0, -2) + "xx" },
+  ]) {
+    const response = await get(invalid);
+    assert.equal(response.status, 400);
+    assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+    assert.equal((await verify(sign(sandbox.tx), invalid)).status, 400);
+  }
+  assert.equal((await verify(sign(sandbox.tx))).status, 400);
+  assert.equal((await verify(sign(tx), headers)).status, 400);
+  assert.equal((await verify(sign(sandbox.tx), headers, sign(renew))).status, 400);
+  assert.equal((await verify(sign({ ...sandbox.tx, appAccountToken: appleStore.appleAccountToken("user-b") }), headers)).status, 409);
+  assert.equal(count("subscription_event"), 0);
+  assert.equal(count("sandbox_subscription_event"), 0);
+  env.APPLE_STORE_ENVIRONMENT = "Sandbox";
+  await assert.rejects(service.resolveUserEntitlement("user-a"), { code: "STORE_LEDGER_UNAVAILABLE" });
+  assert.equal((await get(headers)).status, 503);
+});
+
+test("同用户、同交易号、同通知号可在两套账本独立认领、恢复和退款，沙盒不占用正式会员或审计流水", async (t) => {
+  const { sandbox, headers, get, verify, sign, tx, renew, count, service, refund } = sandboxRequests(t);
+  const read = async (context) => {
+    const response = await get(context);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+    return response.json();
+  };
+  for (let i = 0; i < 2; ++i) {
+    const result = await verify(sign(sandbox.tx), headers, sign(sandbox.renew));
+    assert.equal(result.status, 200);
+    const snapshot = await result.json();
+    assert.equal(snapshot.storeEnvironment, "Sandbox");
+    assert.equal(snapshot.appleTransaction.environment, "Sandbox");
+    assert.equal(snapshot.appleTransaction.recorded, true);
+    assert.equal(snapshot.entitlement.autoRenew, true);
+    assert.equal(snapshot.quotas.vision.dailyLimit, 80);
+  }
+  assert.equal(count("sandbox_subscription_event"), 1);
+  assert.equal(count("sandbox_apple_subscription"), 1);
+  assert.equal(count("subscription_event"), 0);
+  assert.equal(count("user_entitlement"), 0);
+  assert.equal((await read()).entitlement.isPro, false);
+  assert.equal((await read(headers)).entitlement.isPro, true);
+  assert.equal((await service.resolveUserEntitlement("user-b", "Sandbox")).isPro, false);
+  assert.equal((await verify(sign(tx), undefined, sign(renew))).status, 200);
+  const production = await read();
+  assert.equal(production.storeEnvironment, "Production");
+  assert.equal(production.entitlement.isPro, true);
+  assert.deepEqual(production.quotas, (await read(headers)).quotas);
+  const notificationUUID = crypto.randomUUID();
+  const notice = (item, environment) => sign({
+    notificationType: "REFUND", notificationUUID, signedDate: now,
+    data: { bundleId: bundle, environment, signedTransactionInfo: sign(item) },
+  });
+  await assert.rejects(service.handleAppleWebhookNotification(notice(refund, "Sandbox")), { code: "STORE_ENVIRONMENT_MISMATCH" });
+  for (const item of [sandbox.refund, refund]) {
+    const payload = notice(item, item.environment);
+    assert.equal((await service.handleAppleWebhookNotification(payload)).duplicate, undefined);
+    assert.equal((await service.handleAppleWebhookNotification(payload)).duplicate, true);
+    if (item.environment === "Sandbox") {
+      assert.deepEqual(await read(), production);
+      assert.equal((await read(headers)).entitlement.status, "revoked");
+      assert.equal((await verify(sign(sandbox.tx), headers)).status, 422);
+    }
+  }
+  assert.equal((await read()).entitlement.status, "revoked");
+  assert.equal(count("subscription_event"), 2);
+  assert.equal(count("sandbox_subscription_event"), 2);
+});
+
+test("沙盒通知先到再由用户认领，后续续期与终身交易均留在沙盒", async (t) => {
+  const { sandbox, headers, get, verify, sign, service, count } = sandboxRequests(t);
+  const notify = (item, kind) => service.handleAppleWebhookNotification(sign({
+    notificationType: kind, notificationUUID: crypto.randomUUID(), signedDate: now,
+    data: { bundleId: bundle, environment: "Sandbox", signedTransactionInfo: sign(item) },
+  }));
+  await notify(sandbox.tx, "SUBSCRIBED");
+  assert.equal(count("sandbox_user_entitlement"), 0);
+  assert.equal((await verify(sign(sandbox.tx), headers)).status, 200);
+  await notify(sandbox.newTx, "DID_RENEW");
+  const active = await (await get(headers)).json();
+  assert.equal(active.entitlement.expiresAt, new Date(sandbox.newTx.expiresDate).toISOString());
+  assert.equal((await verify(sign(sandbox.tx), headers)).status, 422);
+  assert.equal((await verify(sign(sandbox.lifetimeTx), headers)).status, 200);
+  assert.equal((await (await get(headers)).json()).entitlement.plan, "pro_lifetime");
+  assert.equal((await (await get()).json()).entitlement.isPro, false);
+  assert.equal(count("apple_subscription"), 0);
 });

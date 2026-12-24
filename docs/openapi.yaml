@@ -1207,6 +1207,11 @@ components:
     EntitlementSnapshot:
       type: object
       properties:
+        storeEnvironment:
+          type: string
+          enum:
+            - Production
+            - Sandbox
         entitlement:
           type: object
           properties:
@@ -1281,6 +1286,7 @@ components:
         aiConsentGranted:
           type: boolean
       required:
+        - storeEnvironment
         - entitlement
         - quotas
         - limits
@@ -6277,19 +6283,45 @@ paths:
         - 会员权益与订阅
       summary: 查询当前账号权益快照
       description: 周期订阅超过有效期时实时降级。以 isPro 和各功能开关判断权限，不能仅按 plan 开通。
+      parameters:
+        - schema:
+            type: string
+            description: 沙盒原生客户端专用。仅 Bearer 会话携带 Apple 签名的 Sandbox AppTransaction JWS，正式环境省略。
+          required: false
+          description: 沙盒原生客户端专用。仅 Bearer 会话携带 Apple 签名的 Sandbox AppTransaction JWS，正式环境省略。
+          name: X-BodyTrace-App-Transaction
+          in: header
       responses:
         "200":
           description: 返回当前有效权益、今日配额、功能开关与 AI 授权状态
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                  - private, no-store
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/EntitlementSnapshot"
+        "400":
+          description: 应用凭据、原生会话或环境不匹配
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceError"
         "401":
           description: 未登录或会话无效
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiError"
+        "503":
+          description: 账本配置不一致或服务暂不可用
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceError"
   /api/v1/entitlement/redeem:
     post:
       operationId: redeemPromoCode
@@ -6312,6 +6344,12 @@ paths:
       responses:
         "200":
           description: 返回当前有效权益、今日配额、功能开关与 AI 授权状态
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                  - private, no-store
           content:
             application/json:
               schema:
@@ -6347,6 +6385,14 @@ paths:
         - 会员权益与订阅
       summary: 核验 StoreKit 2 购买或恢复交易
       description: 提交 Apple 签名的交易 JWS。交易内 appAccountToken 必须属于当前用户。可附签名续订信息及用于核对的商品编号。事务内复核账号与会话。仅当 appleTransaction 与本次待处理交易一致且 recorded=true 时才可调用 finish()，不能只依据 200 或当前权益。
+      parameters:
+        - schema:
+            type: string
+            description: 沙盒原生客户端专用。仅 Bearer 会话携带 Apple 签名的 Sandbox AppTransaction JWS，正式环境省略。
+          required: false
+          description: 沙盒原生客户端专用。仅 Bearer 会话携带 Apple 签名的 Sandbox AppTransaction JWS，正式环境省略。
+          name: X-BodyTrace-App-Transaction
+          in: header
       requestBody:
         required: true
         content:
@@ -6473,7 +6519,7 @@ paths:
       tags:
         - 会员权益与订阅
       summary: 接收 App Store Server Notifications V2
-      description: 无需用户登录，可独立处理退款。校验 Apple 签名的通知及所附交易和续订信息，按 notificationUUID 幂等处理。成功回执不表示一定授予权益。
+      description: 无需用户登录，可独立处理退款。校验 Apple 签名的通知及所附交易和续订信息，在签名所属环境内按 notificationUUID 幂等处理。成功回执不表示一定授予权益。
       security: []
       requestBody:
         required: true

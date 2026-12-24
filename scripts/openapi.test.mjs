@@ -231,7 +231,14 @@ test("Apple 通知免用户会话，只有客户端验签在权益快照之外�
   assert.equal(jsonResponse(verify, 401).$ref, "#/components/schemas/ServiceError");
   assert.equal(jsonResponse(webhook).properties.appleTransaction, undefined);
   assert.equal(webhook.responses[401], undefined);
-  assert.deepEqual(snapshot.required, ["entitlement", "quotas", "limits", "aiConsentGranted"]);
+  assert.deepEqual(snapshot.required, ["storeEnvironment", "entitlement", "quotas", "limits", "aiConsentGranted"]);
+  assert.deepEqual(snapshot.properties.storeEnvironment.enum, ["Production", "Sandbox"]);
+  for (const operation of [entitlement, verify]) {
+    const header = operation.parameters.find(item => item.name === "X-BodyTrace-App-Transaction");
+    assert.equal(header.in, "header");
+    assert.equal(header.required, false);
+    assert.deepEqual(operation.responses[200].headers["Cache-Control"].schema.enum, ["private, no-store"]);
+  }
   assert.deepEqual(snapshot.properties.quotas.required, ["vision", "text"]);
   assert.deepEqual(snapshot.properties.limits.required, ["maxFreeTrendDays", "allowDataExport", "allowProThemes"]);
   assert.ok(snapshot.properties.entitlement.properties.expiresAt.type.includes("null"));

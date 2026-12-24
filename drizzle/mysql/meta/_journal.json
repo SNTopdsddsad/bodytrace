@@ -197,6 +197,13 @@
       "when": 1798084116410,
       "tag": "0027_period_sync",
       "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "5",
+      "when": 1798118309681,
+      "tag": "0028_apple_sandbox",
+      "breakpoints": true
     }
   ]
 }

@@ -33,7 +33,7 @@ function parseJsonArrayField<T>(raw: FormDataEntryValue | null, schema: z.ZodTyp
 export async function POST(request: Request) {
   const session = await requireSession(request);
   if (!session || !matchesAiAccount(request, session.user.id)) return unauthorized();
-  const checkPermission = await bindAiPermission(session.user.id, session.session.id).catch(aiGatewayErrorToResponse);
+  const checkPermission = await bindAiPermission(session.user.id, session.session.id, request).catch(aiGatewayErrorToResponse);
   if (checkPermission instanceof Response) return checkPermission;
 
   const contentLength = Number(request.headers.get("content-length") ?? 0);
@@ -100,7 +100,7 @@ export async function POST(request: Request) {
           previousDrafts: parsed.data.previousDrafts,
           history: parsed.data.history,
         });
-        return Response.json(result);
+        return Response.json(result, { headers: { "Cache-Control": "private, no-store" } });
       }
 
       const rawText =
@@ -127,7 +127,7 @@ export async function POST(request: Request) {
         previousDrafts,
         history,
       });
-      return Response.json(result);
+      return Response.json(result, { headers: { "Cache-Control": "private, no-store" } });
     }
 
     const body = await request.json().catch(() => null);
@@ -150,7 +150,7 @@ export async function POST(request: Request) {
       previousDrafts: parsed.data.previousDrafts,
       history: parsed.data.history,
     });
-    return Response.json(result);
+    return Response.json(result, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     return aiGatewayErrorToResponse(error);
   }

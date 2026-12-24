@@ -22,6 +22,7 @@ import { appleStoreEnvironments, entitlementPlans, entitlementSources, entitleme
 import { AI_EXPECTED_USER } from "@/lib/ai-request-account";
 import {
   aiConsentInputSchema,
+  APP_TRANSACTION_HEADER,
   appleVerifyInputSchema,
   appleWebhookBodySchema,
   redeemPromoCodeSchema,
@@ -1939,7 +1940,13 @@ const aiDailyQuota = registry.register("AiDailyQuota", z.object({
   usedToday: z.number().int().nonnegative(),
   remaining: z.number().int().nonnegative(),
 }));
+const storeHeaders = z.object({
+  [APP_TRANSACTION_HEADER]: z.string().optional().describe(
+    "沙盒原生客户端专用。仅 Bearer 会话携带 Apple 签名的 Sandbox AppTransaction JWS，正式环境省略。",
+  ),
+});
 const entitlementSnapshot = registry.register("EntitlementSnapshot", z.object({
+  storeEnvironment: z.enum(appleStoreEnvironments),
   entitlement: z.object({
     isPro: z.boolean(),
     plan: z.enum(entitlementPlans),
@@ -1956,7 +1963,7 @@ const entitlementSnapshot = registry.register("EntitlementSnapshot", z.object({
   }),
   aiConsentGranted: z.boolean(),
 }));
-const entitlementReply = jsonReply("返回当前有效权益、今日配额、功能开关与 AI 授权状态", entitlementSnapshot);
+const entitlementReply = privateReply("返回当前有效权益、今日配额、功能开关与 AI 授权状态", entitlementSnapshot);
 const noSession = jsonReply("未登录或会话无效", ApiError);
 registry.registerPath({
   method: "get",
@@ -1965,7 +1972,13 @@ registry.registerPath({
   tags: ["会员权益与订阅"],
   summary: "查询当前账号权益快照",
   description: "周期订阅超过有效期时实时降级。以 isPro 和各功能开关判断权限，不能仅按 plan 开通。",
-  responses: { "200": entitlementReply, "401": noSession },
+  request: { headers: storeHeaders },
+  responses: {
+    "200": entitlementReply,
+    "400": jsonReply("应用凭据、原生会话或环境不匹配", serviceError),
+    "401": noSession,
+    "503": jsonReply("账本配置不一致或服务暂不可用", serviceError),
+  },
 });
 registry.registerPath({
   method: "post",
@@ -2007,7 +2020,7 @@ registry.registerPath({
   tags: ["会员权益与订阅"],
   summary: "核验 StoreKit 2 购买或恢复交易",
   description: "提交 Apple 签名的交易 JWS。交易内 appAccountToken 必须属于当前用户。可附签名续订信息及用于核对的商品编号。事务内复核账号与会话。仅当 appleTransaction 与本次待处理交易一致且 recorded=true 时才可调用 finish()，不能只依据 200 或当前权益。",
-  request: { body: jsonBody(appleVerifyInputSchema) },
+  request: { headers: storeHeaders, body: jsonBody(appleVerifyInputSchema) },
   responses: {
     "200": privateReply("权益快照和已确认入账的交易回执", appleVerification),
     "422": privateReply("已验签的交易未确认入账，保留待处理订单", z.object({
@@ -2023,7 +2036,7 @@ registry.registerPath({
   operationId: "handleAppleNotification",
   tags: ["会员权益与订阅"],
   summary: "接收 App Store Server Notifications V2",
-  description: "无需用户登录，可独立处理退款。校验 Apple 签名的通知及所附交易和续订信息，按 notificationUUID 幂等处理。成功回执不表示一定授予权益。",
+  description: "无需用户登录，可独立处理退款。校验 Apple 签名的通知及所附交易和续订信息，在签名所属环境内按 notificationUUID 幂等处理。成功回执不表示一定授予权益。",
   security: [],
   request: { body: jsonBody(appleWebhookBodySchema) },
   responses: {

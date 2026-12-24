@@ -35,13 +35,15 @@
 
 ## 迁移与回退
 
-1. **先隔离环境。** 现有库默认按 Production 处理。正式和沙盒各有独立服务地址、数据库、凭证及 Apple 通知入口。先核对目标库、备份和恢复演练，检查历史环境来源、缺少账号令牌的订单、已撤权和退款记录。默认标记不能证明所有历史数据均来自生产。核对不清时暂停切换。
-2. **停止旧版写入。** 避免旧版和新版服务同时处理验签、回调、授权及设备登记。保留失败通知的重试能力。审查 [0025](../drizzle/mysql/0025_apple_ledger_consent_revision.sql) 和 [0026](../drizzle/mysql/0026_device_session.sql) 后按顺序执行 `npm run db:migrate`。0025 增加单环境账本、交易链和同意修订号。0026 增加可空会话外键，删除会话时级联删除设备登记。旧设备记录不自动授予权限。
-3. **确认服务配置。** `APPLE_STORE_ENVIRONMENT` 只接受 `Production` 或 `Sandbox`，未设置时取前者。环境和账本不符时拒绝入账。对照 [环境配置样例](../.env.example) 核实包名、三个商品编号、服务地址、通知入口、APNs 和 Apple 登录签名文件。正式 iOS 现仅连接正式账本，真实沙盒需要独立的客户端和服务配置。
-4. **使用合成账号复测。** 查验交易回执、重试、退款、权益读取、双端换绑、重新登记、旧令牌失效、撤回后拒绝识别。监控 401、409、422、503、重复通知和未入账交易比例，避免日志记录原始凭据。持续出现环境冲突、错发权益或越权读取时立即停止相关流量。
+1. **先隔离环境。** 现有库默认按 Production 处理。正式服务保持原有主账本环境，迁移 0028 后通过专用表隔离沙盒数据。先核对目标库、备份和恢复演练，检查历史环境来源、缺少账号令牌的订单、已撤权和退款记录。默认标记不能证明所有历史数据均来自生产。核对不清时暂停切换。
+2. **停止旧版写入。** 避免旧版和新版服务同时处理验签、回调、授权及设备登记。保留失败通知的重试能力。审查 [0025](../drizzle/mysql/0025_apple_ledger_consent_revision.sql) 和 [0026](../drizzle/mysql/0026_device_session.sql) 后按顺序执行 `npm run db:migrate`。0025 增加单环境账本、交易链和同意修订号。0026 增加可空会话外键，删除会话时级联删除设备登记。旧设备记录不自动授予权限。随后按序应用 [0028](../drizzle/mysql/0028_apple_sandbox.sql)，只新增三张沙盒表、外键和索引，不重写主表。
+3. **确认服务配置。** `APPLE_STORE_ENVIRONMENT` 只接受 `Production` 或 `Sandbox`，未设置时取前者。环境和账本不符时拒绝入账。对照 [环境配置样例](../.env.example) 核实包名、三个商品编号、服务地址、通知入口、APNs 和 Apple 登录签名文件。同一生产服务保留 `Production` 配置。确认边缘代理能完整转发 `X-BodyTrace-App-Transaction` 并在日志中脱敏，按真机票据大小核对单个请求头和全部请求头限制。生产与沙盒的 Apple 通知可使用同一地址。
+4. **使用合成账号复测。** 在 TestFlight 验证购买、重装恢复、续订、退款及 AI。核对带签名头时返回 `storeEnvironment=Sandbox`，同一账号正式请求返回 `Production`，两端权益和日用量独立。查验交易回执、重试、退款、权益读取、双端换绑、重新登记、旧令牌失效、撤回后拒绝识别。监控 401、409、422、503、重复通知和未入账交易比例，避免日志记录原始凭据。持续出现环境冲突、错发权益或越权读取时立即停止相关流量。
 5. **回退要保留已受理事件。** 单独回滚到不核实会话或商店环境的旧写入逻辑会重新引入风险。先暂停敏感写入和回调消费，确认已执行的 DDL、已提交订单和需重试的通知，再修复或切至兼容版本。保留新表和撤权记录，不在有新交易的数据库直接恢复旧快照或删除新表。
 
-### 仅限全新空白沙盒库的初始化
+### 仅适用于另建全新独立沙盒库的旧部署模式
+
+正式服务内接收审核或 TestFlight 交易无需以下操作。
 
 在从未接收业务流量、无其他写入的独立测试库中，先完成迁移，核对目标库和环境后执行以下受限初始化。必须恰好更新一行，并确认读取结果是 Sandbox。若未满足则停止接入。不得在存量库执行，也不得通过删除数据满足条件。
 
@@ -52,7 +54,10 @@ WHERE id = 1 AND environment = 'Production'
   AND NOT EXISTS (SELECT 1 FROM bodytrace_user)
   AND NOT EXISTS (SELECT 1 FROM bodytrace_user_entitlement)
   AND NOT EXISTS (SELECT 1 FROM bodytrace_subscription_event)
-  AND NOT EXISTS (SELECT 1 FROM bodytrace_apple_subscription);
+  AND NOT EXISTS (SELECT 1 FROM bodytrace_apple_subscription)
+  AND NOT EXISTS (SELECT 1 FROM bodytrace_sandbox_user_entitlement)
+  AND NOT EXISTS (SELECT 1 FROM bodytrace_sandbox_subscription_event)
+  AND NOT EXISTS (SELECT 1 FROM bodytrace_sandbox_apple_subscription);
 
 SELECT environment FROM bodytrace_apple_store_ledger WHERE id = 1;
 ```

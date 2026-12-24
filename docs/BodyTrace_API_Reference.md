@@ -913,6 +913,8 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 `/api/v1/ai/*` 可携带 **可选** 请求头 `X-BodyTrace-Expected-User`。值为 `encodeURIComponent(userId)`（最多 255 个 Unicode 码点，编码后最多 3060 字符），仅用于发现旧页面与当前登录账号不一致。身份、数据归属和权限始终来自服务端会话。省略此头兼容旧客户端，显式发送但不匹配返回 `401`。不得将核对值当作凭证。
 
+沙盒原生客户端对 `estimate`、`estimate/stream`、`food-label`、`prefill-food` 同样发送[商店环境凭据](#商店环境与沙盒请求)。同意查询与撤回按业务账号生效，无需商店头。网关复用现有 Pro 限额和模型配置，按环境分开统计和退回每日次数，账号级分钟防刷仍由两种环境共享。环境凭据无效时不扣额度也不调用模型。
+
 ### POST /api/v1/ai/consent
 
 必须显式提交布尔值 `accepted`。`true` 表示同意，`false` 表示撤回。`version` 可省略，默认 `1`。若提交，必须是 1–100 的整数。无请求体、损坏的 JSON、缺少 `accepted`、字符串布尔值、`null`、无效版本均返回 `400`，不会变更授权。
@@ -1042,7 +1044,7 @@ AI 处理前及后续关键步骤复核会话、授权和修订号。会话失�
 - **前置同步错误契约**：身份鉴权、参数校验、`sharp` 内存 EXIF/GPS 剥离、知情同意门控与每日配额预占均在开启 SSE 流**之前**同步完成；因此 `400`、`401`、`403 AI_CONSENT_REQUIRED`、`413 AI_IMAGE_TOO_LARGE`、`429 AI_QUOTA_EXCEEDED` / `AI_RATE_LIMITED` 及 `503 AI_UNCONFIGURED` 均直接返回标准 `application/json` 错误响应。
 - **流式响应头**：
   - `Content-Type: text/event-stream; charset=utf-8`
-  - `Cache-Control: no-cache, no-transform`
+  - `Cache-Control: private, no-store, no-cache, no-transform`
   - `Connection: keep-alive`
   - `X-Accel-Buffering: no`
 - **SSE 报文帧格式**（每帧严格遵循 `event: <name>\ndata: <single-line-json>\n\n`）：
@@ -1112,12 +1114,21 @@ AI 处理前及后续关键步骤复核会话、授权和修订号。会话失�
 - `source`：`app_store` / `wechat` / `alipay` / `promo_code` / `admin_grant` / `null`
 - `isPro` 判定：`status` 属于 `["trialing", "active", "grace_period"]`，方案为终身或尚未过期的月度、年度方案。周期方案到期即使尚未收到通知也按 `expired` 返回，保留原方案标识。
 
+### 商店环境与沙盒请求
+
+- 主账本默认 `Production`。旧客户端和网页均省略商店环境请求头。正式库完成 [0028](../drizzle/mysql/0028_apple_sandbox.sql) 迁移后，同一服务可同时处理生产和沙盒订单。`bodytrace_sandbox_apple_subscription`、`bodytrace_sandbox_subscription_event` 和 `bodytrace_sandbox_user_entitlement` 分别保存沙盒交易链、幂等事件和用户权益。主账本中的正式收入、管理操作、兑换码、历史退款记录不受影响。
+- 仅当 StoreKit 已在本机核实 AppTransaction 为 Sandbox，才在同一可信服务的 `GET /api/v1/entitlement`、`POST /api/v1/entitlement/apple-verify` 和四个 AI 请求中携带 `X-BodyTrace-App-Transaction`。值为原始的 Apple [AppTransaction JWS](https://developer.apple.com/documentation/appstoreserverapi/jwsapptransactiondecodedpayload)，用于选择当前请求的环境。客户端仅发送 `Authorization: Bearer <token>` 作为登录凭据，不携带 Cookie。重定向不得将凭据转发到其他来源。客户端、代理和服务端均不得记录凭据明文。
+- 服务端验证应用签名链、`receiptCreationDate`、`bundleId` 和 `receiptType=Sandbox`。该凭据仅选择沙盒，不能代表某个用户或代替订阅交易。业务会话、交易归属、实际商店环境、续订及签名均独立核对。错误或伪造的应用凭据返回 `400`，不会回退到主账本。自研兑换接口拒绝带该头的请求。旧版独立沙盒服务可继续使用匹配独立库的 `APPLE_STORE_ENVIRONMENT=Sandbox`。
+- 权益响应顶层返回 `storeEnvironment`，取值为 `Production` 或 `Sandbox`。客户端按来源、账号与环境隔离缓存，服务端返回环境与当前环境不符时禁止应用该快照。服务端以 `Cache-Control: private, no-store` 禁止缓存。商店主账本标记与服务配置不一致返回 `503`。
+- 生产与沙盒的 App Store Server Notifications V2 可配置同一回调地址，服务端读取外层签名中的环境，再核对内层交易和续订。通知不使用应用凭据请求头。
+
 ### GET /api/v1/entitlement
 
 读取当前登录账号的会员权益、今日 AI 配额、功能开关和云端 AI 授权状态。配额按当前配置计算；导出和装帧分别读取 `allowDataExport` 和 `allowProThemes`。`autoRenew` 表示已记录的自动续订状态，不能用来判断当前是否享有权益。下列三个权益接口均需有效登录，缺失会话返回 `401`。
 
 ```json
 {
+  "storeEnvironment": "Production",
   "entitlement": {
     "isPro": false,
     "plan": "free",
@@ -1156,7 +1167,7 @@ iOS 客户端购买或恢复时提交 StoreKit 2 原始签名凭证。请求体�
 | `signedRenewalInfo` | 否 | 签名续订信息，长度同上，仅适用于周期方案 |
 | `productId` | 否 | 1–128 字符，须与已签名交易一致，仅用于核对 |
 
-- 服务端校验 ES256 签名、`x5c` 证书链、证书用途、受信任根及签发时刻的证书有效期。交易内 `bundleId` 必须匹配 `APPLE_BUNDLE_ID`（默认 `com.aigcwe.bodytrace`），商店环境必须与 `APPLE_STORE_ENVIRONMENT`（默认 `Production`）及数据库账本一致。`Sandbox` 与 `Production` 不混用。
+- 服务端校验 ES256 签名、`x5c` 证书链、证书用途、受信任根及签发时刻的证书有效期。交易内 `bundleId` 必须匹配 `APPLE_BUNDLE_ID`（默认 `com.aigcwe.bodytrace`），交易及续订环境须与本次请求核实的商店环境一致，数据库主账本标记须与服务配置一致。
 - 服务端按 `APPLE_PRODUCT_*` 映射商品。默认月、年、终身依次为 `com.aigcwe.bodytrace.pro.monthly`、`com.aigcwe.bodytrace.pro.yearly`、`com.aigcwe.bodytrace.pro.lifetime`。周期交易类型为 `Auto-Renewable Subscription`，要求到期时间晚于购买时间。终身交易为 `Non-Consumable`，无到期时间。试用按已签名的 `FREE_TRIAL` 判断。
 - 已签名交易必须含 `appAccountToken`。购买时按 RFC 4122 UUID v5 的 URL 命名空间，使用 `bodytrace:user:` 与去除首尾空白的当前 `userId` 拼接作为名称生成。服务端核对当前账号及 `originalTransactionId` 归属。缺失或格式错误返回 `400 INVALID_TX_PAYLOAD`，跨账号返回 `409 SUBSCRIPTION_BOUND_TO_OTHER_ACCOUNT`。
 - 提交续订 JWS 时，额外校验签名、原始交易号、商店环境、商品、签署时间及其中可能携带的账号令牌。`autoRenewStatus` 仅接受 `0` 或 `1`。重复提交旧交易不能覆盖较新的续订状态。未提供续订凭证不能推断自动续订已开启。
@@ -1180,7 +1191,7 @@ iOS 客户端购买或恢复时提交 StoreKit 2 原始签名凭证。请求体�
 
 App Store Server Notifications V2 接收端点，不依赖用户登录会话，可独立处理退款和撤销。请求体唯一必填字段为 `signedPayload`，即 Apple 签名通知 JWS，去除首尾空白后 10–131072 字符。外层通知及所附交易、续订凭证分别验签。
 
-- 按 `notificationUUID` 幂等处理。非 `TEST` 通知必须含匹配的 `data.bundleId` 和 `data.environment`。`TEST` 可省略，若提供仍需匹配。支持更新权益的通知或附带续订信息时必须提供已签名交易。先收到通知时可记录未归属的原始订单，不能仅凭通知指定任意用户。
+- 在各自环境内按 `notificationUUID` 幂等处理。非 `TEST` 通知必须含匹配的 `data.bundleId` 和 `data.environment`。`TEST` 可省略，若提供仍需匹配。支持更新权益的通知或附带续订信息时必须提供已签名交易。先收到通知时可记录未归属的原始订单，不能仅凭通知指定任意用户。
 - 处理 `SUBSCRIBED`、`DID_RENEW`、`ONE_TIME_CHARGE`、`OFFER_REDEEMED` 等事件。`DID_FAIL_TO_RENEW` 需同时满足 `GRACE_PERIOD` 子类型和有效宽限期凭证才进入宽限期。`EXPIRED`、`GRACE_PERIOD_EXPIRED` 处理到期。`DID_CHANGE_RENEWAL_STATUS` 须与已签名续订状态一致。`REFUND`、`REVOKE` 须含有效撤销时间。保留有效的终身订单，不因旧周期到期而降级。
 - 成功返回 `200`，含 `ok: true` 和 `handledType`（通知类型），重复通知额外含 `duplicate: true`。通过验签但未支持的类型只留事件记录，不据此发放权益。响应不包含用户快照。
 - 校验、归属、大小和配置错误同上。通知已关联的账号不存在或已删除时返回 `404`，未预期的通知处理异常返回 `500`。

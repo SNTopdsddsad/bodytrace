@@ -7,6 +7,7 @@ import { invalidBody, requireSession, unauthorized } from "@/lib/api-auth";
 import {
   appleVerifyInputSchema,
   EntitlementError,
+  storeEnvironmentForRequest,
   verifyApplePurchaseForUser,
 } from "@/services/entitlement";
 
@@ -19,9 +20,10 @@ export async function POST(request: Request) {
   const parsed = appleVerifyInputSchema.safeParse(body);
   if (!parsed.success) return invalidBody(parsed.error);
 
+  const headers = { "Cache-Control": "private, no-store" };
   try {
-    const snapshot = await verifyApplePurchaseForUser(session.user.id, session.session.id, parsed.data);
-    const headers = { "Cache-Control": "private, no-store" };
+    const environment = storeEnvironmentForRequest(request);
+    const snapshot = await verifyApplePurchaseForUser(session.user.id, session.session.id, parsed.data, environment);
     // 旧客户端会在任意成功响应后完结订单，不能把仅有审计流水的交易作为成功返回。
     if (snapshot.appleTransaction.recorded !== true) {
       return Response.json({
@@ -34,11 +36,11 @@ export async function POST(request: Request) {
     if (error instanceof EntitlementError) {
       return Response.json(
         { code: error.code, error: error.message },
-        { status: error.httpStatus },
+        { status: error.httpStatus, headers },
       );
     }
     // 数据库异常可能包含凭证摘要和账号信息，不记录原异常或返回给请求方。
     console.error("[BodyTrace] Apple 交易暂时无法核验");
-    return Response.json({ error: "暂时无法核验购买，请稍后重试" }, { status: 503 });
+    return Response.json({ error: "暂时无法核验购买，请稍后重试" }, { status: 503, headers });
   }
 }

@@ -144,7 +144,7 @@ RAM 最小发送权限为 `dysms:SendSms`（资源 `*`）；使用 STS 临时凭
 
 ### M4.5 会员、饭搭子与云端识别（0025–0026）
 
-升级前先读[本地验收与上线清单](docs/m45_review.md)。暂停旧实例写入后按序执行 `npm run db:migrate`。每套服务只连接同一商店环境的独立数据库，`APPLE_STORE_ENVIRONMENT` 默认 `Production`。不要通过修改旧库标志切换到沙盒。推送和登录签名文件仅运行时挂载，构建不会复制 `APNS_PRIVATE_KEY_PATH` 或 `APPLE_SIGNIN_PRIVATE_KEY_PATH` 指向的文件。旧设备需重新登记。
+升级前先读[本地验收与上线清单](docs/m45_review.md)。暂停旧实例写入后按序执行 `npm run db:migrate`。主账本的 `APPLE_STORE_ENVIRONMENT` 保持 `Production`。迁移 [0028](drizzle/mysql/0028_apple_sandbox.sql) 为同一服务增加隔离的沙盒订单、事件与权益表。审核和 TestFlight 请求用 Apple 签名的 AppTransaction 选择沙盒，无需切换服务地址或修改旧库标记。推送和登录签名文件仅运行时挂载，构建不会复制 `APNS_PRIVATE_KEY_PATH` 或 `APPLE_SIGNIN_PRIVATE_KEY_PATH` 指向的文件。旧设备需重新登记。
 
 使用 `npm run test:apple-store`、`npm run test:ai`、`npm run test:buddy` 做专项回归，隔离 MySQL 另跑 `npm run test:store-consent-integration` 和 `npm run test:buddy-integration`。契约变更后执行 `npm run docs:api` 和 `npm run test:openapi`。
 

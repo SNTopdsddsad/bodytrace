@@ -45,7 +45,10 @@ import {
   type AiQuotaKind,
   type AiQuotaUsage,
 } from "./ai-quota";
-import { hasAiConsent, readAiPermission, resolveUserEntitlement } from "./entitlement";
+import {
+  EntitlementError, hasAiConsent, readAiPermission, resolveUserEntitlement,
+  storeEnvironmentForRequest, type StoreEnvironment,
+} from "./entitlement";
 import {
   findExistingFoodByNameAndBrand,
   listFoods,
@@ -102,6 +105,11 @@ export function aiGatewayErrorToResponse(error: unknown): Response {
       headers["Retry-After"] = String(error.retryAfterSeconds);
     }
     return Response.json(payload, { status: error.httpStatus, headers });
+  }
+  if (error instanceof EntitlementError) {
+    return Response.json({ code: error.code, error: error.message }, {
+      status: error.httpStatus, headers: { "Cache-Control": "private, no-store" },
+    });
   }
   if (error instanceof AiQuotaExceededError) {
     return Response.json(
@@ -347,14 +355,17 @@ function extractChatCompletionText(data: unknown): string {
   throw new AiGatewayError("AI 服务返回内容为空，请重试", "AI_PARSE_ERROR", 502);
 }
 
-type CheckAiPermission = () => Promise<void>;
+// 只保留已验签的环境标记。凭据本身不传给模型、配额服务或流式回调。
+type CheckAiPermission = (() => Promise<void>) & { readonly environment?: StoreEnvironment };
 
 function consentRequired() {
   return new AiGatewayError(AI_CONSENT_REQUIRED_MESSAGE, "AI_CONSENT_REQUIRED", 403);
 }
 
 /** 从已验证的会话取得快照。跨端撤回后即使又同意，旧请求也不得借用新授权继续处理。 */
-export async function bindAiPermission(userId: string, sessionId: string): Promise<CheckAiPermission> {
+export async function bindAiPermission(
+  userId: string, sessionId: string, request: Request,
+): Promise<CheckAiPermission> {
   async function readRevision() {
     const state = await readAiPermission(userId, sessionId).catch(() => {
       throw new AiGatewayError("暂时无法核实 AI 授权，请稍后重试", "AI_UPSTREAM_ERROR", 503);
@@ -364,9 +375,10 @@ export async function bindAiPermission(userId: string, sessionId: string): Promi
     return state.revision;
   }
   const revision = await readRevision();
-  return async () => {
+  const environment = storeEnvironmentForRequest(request);
+  return Object.assign(async () => {
     if (revision !== await readRevision()) throw consentRequired();
-  };
+  }, { environment });
 }
 
 function checkConsentForUser(userId: string, check = hasAiConsent): CheckAiPermission {
@@ -399,7 +411,7 @@ async function ensureConsentAndReserveQuota(
 ): Promise<{ isPro: boolean; quota: AiQuotaUsage }> {
   assertAiServiceEnabled(runtime);
   await checkPermission();
-  const entitlement = await resolveUserEntitlement(userId);
+  const entitlement = await resolveUserEntitlement(userId, checkPermission.environment);
   // 校验对应模型密钥与安全地址已配置后再扣额度，避免服务未配置或维护时白扣用户次数
   if (kind === "vision") {
     resolveVisionModelConfig(entitlement.isPro, env, runtime);
@@ -407,6 +419,7 @@ async function ensureConsentAndReserveQuota(
     resolveTextModelConfig(env, { isPro: entitlement.isPro, runtime });
   }
   const quota = await reserveAiQuota(userId, kind, entitlement.isPro, {
+    environment: checkPermission.environment,
     env,
     limits: runtime.limits,
   });
@@ -478,7 +491,7 @@ export async function parseFoodLabelForUser(params: {
     check,
   );
   const send = checkedAiFetch(check, () => refundAiQuotaBestEffort(
-    params.userId, "vision", { env: params.env },
+    params.userId, "vision", { environment: check.environment, env: params.env },
   ), params.fetchImpl);
   const visionConfig = resolveVisionModelConfig(isPro, params.env, runtimeConfig);
 
@@ -520,7 +533,7 @@ export async function parseFoodLabelForUser(params: {
   } catch (error) {
     if (error instanceof UpstreamHttpError) {
       if (error.refundable) {
-        await refundAiQuotaBestEffort(params.userId, "vision", { env: params.env });
+        await refundAiQuotaBestEffort(params.userId, "vision", { environment: check.environment, env: params.env });
       }
       throw new AiGatewayError(
         error.refundable
@@ -1169,7 +1182,7 @@ export async function estimateMealForUser(params: {
     check,
   );
   const send = checkedAiFetch(check, () => refundAiQuotaBestEffort(
-    params.userId, quotaKind, { env: params.env },
+    params.userId, quotaKind, { environment: check.environment, env: params.env },
   ), params.fetchImpl);
 
   // 服务端内聚直查个人食物库与公共成分表上下文
@@ -1260,7 +1273,7 @@ export async function estimateMealForUser(params: {
   } catch (error) {
     if (error instanceof UpstreamHttpError) {
       if (error.refundable) {
-        await refundAiQuotaBestEffort(params.userId, quotaKind, { env: params.env });
+        await refundAiQuotaBestEffort(params.userId, quotaKind, { environment: check.environment, env: params.env });
       }
       throw new AiGatewayError(
         error.refundable ? `${error.message}（本次未扣减额度）` : error.message,
@@ -1299,7 +1312,7 @@ export type EstimateMealStreamDeps = {
     env?: Record<string, string | undefined>;
   }) => Promise<EffectiveAiRuntimeConfig>;
   hasAiConsent: (userId: string) => Promise<boolean>;
-  resolveUserEntitlement: (userId: string) => Promise<{ isPro: boolean }>;
+  resolveUserEntitlement: (userId: string, environment?: StoreEnvironment) => Promise<{ isPro: boolean }>;
   reserveAiQuota: typeof reserveAiQuota;
   refundAiQuotaBestEffort: typeof refundAiQuotaBestEffort;
   listFoods: (userId: string) => Promise<PersonalFoodRef[]>;
@@ -1309,7 +1322,7 @@ export type EstimateMealStreamDeps = {
 const defaultEstimateStreamDeps: EstimateMealStreamDeps = {
   getRuntimeConfig: (opts) => getEffectiveAiRuntimeConfig(opts),
   hasAiConsent: (userId) => hasAiConsent(userId),
-  resolveUserEntitlement: (userId) => resolveUserEntitlement(userId),
+  resolveUserEntitlement,
   reserveAiQuota,
   refundAiQuotaBestEffort,
   listFoods: (userId) => listFoods(userId),
@@ -1373,7 +1386,7 @@ export async function estimateMealStreamForUser(params: {
 
     await check();
 
-    const entitlement = await deps.resolveUserEntitlement(params.userId);
+    const entitlement = await deps.resolveUserEntitlement(params.userId, check.environment);
     isPro = entitlement.isPro;
 
     // 校验模型密钥与合规端点后再扣减配额，防止服务未配置时白扣用户次数
@@ -1382,6 +1395,7 @@ export async function estimateMealStreamForUser(params: {
       : resolveTextModelConfig(params.env, { isPro, runtime: runtimeConfig });
 
     quota = await deps.reserveAiQuota(params.userId, quotaKind, isPro, {
+      environment: check.environment,
       env: params.env,
       limits: runtimeConfig.limits,
     });
@@ -1394,7 +1408,7 @@ export async function estimateMealStreamForUser(params: {
   const history = params.history ?? [];
   const revising = previous.length > 0;
   const fetchFn = checkedAiFetch(check, () => deps.refundAiQuotaBestEffort(
-    params.userId, quotaKind, { env: params.env },
+    params.userId, quotaKind, { environment: check.environment, env: params.env },
   ), params.fetchImpl);
   const timeoutMs = useVision ? VISION_TIMEOUT_MS : TEXT_TIMEOUT_MS;
   const encoder = new TextEncoder();
@@ -1624,7 +1638,7 @@ export async function estimateMealStreamForUser(params: {
           if (error instanceof UpstreamHttpError || error instanceof UpstreamStreamError) {
             if (error.refundable) {
               await deps.refundAiQuotaBestEffort(params.userId, quotaKind, {
-                env: params.env,
+                environment: check.environment, env: params.env,
               });
             }
             const message = error.refundable
@@ -1640,7 +1654,7 @@ export async function estimateMealStreamForUser(params: {
             enqueue("error", { code: error.code, error: error.message });
           } else {
             await deps.refundAiQuotaBestEffort(params.userId, quotaKind, {
-              env: params.env,
+              environment: check.environment, env: params.env,
             });
             enqueue("error", {
               code: "AI_UPSTREAM_ERROR",
@@ -1701,7 +1715,7 @@ export async function prefillFoodForUser(params: {
     check,
   );
   const send = checkedAiFetch(check, () => refundAiQuotaBestEffort(
-    params.userId, "text", { env: params.env },
+    params.userId, "text", { environment: check.environment, env: params.env },
   ), params.fetchImpl);
   const textConfig = resolveTextModelConfig(params.env, { isPro, runtime: runtimeConfig });
 
@@ -1761,7 +1775,7 @@ export async function prefillFoodForUser(params: {
   } catch (error) {
     if (error instanceof UpstreamHttpError) {
       if (error.refundable) {
-        await refundAiQuotaBestEffort(params.userId, "text", { env: params.env });
+        await refundAiQuotaBestEffort(params.userId, "text", { environment: check.environment, env: params.env });
       }
       throw new AiGatewayError(
         error.refundable ? `${error.message}（本次未扣减额度）` : error.message,

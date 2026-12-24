@@ -14,7 +14,7 @@ const MULTIPART_MAX_TOTAL_BYTES = 2 * LABEL_PHOTO_MAX_BYTES + 1024 * 1024;
 export async function POST(request: Request) {
   const session = await requireSession(request);
   if (!session || !matchesAiAccount(request, session.user.id)) return unauthorized();
-  const checkPermission = await bindAiPermission(session.user.id, session.session.id).catch(aiGatewayErrorToResponse);
+  const checkPermission = await bindAiPermission(session.user.id, session.session.id, request).catch(aiGatewayErrorToResponse);
   if (checkPermission instanceof Response) return checkPermission;
 
   const contentLength = Number(request.headers.get("content-length") ?? 0);
@@ -82,7 +82,7 @@ export async function POST(request: Request) {
       rawImages,
       hint,
     });
-    return Response.json(result);
+    return Response.json(result, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     return aiGatewayErrorToResponse(error);
   }

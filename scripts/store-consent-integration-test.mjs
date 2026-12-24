@@ -70,6 +70,20 @@ try {
     signedTransactionInfo: sandbox.sign(sandboxTx),
   }), { code: "STORE_LEDGER_UNAVAILABLE" });
   assert.equal((await run("SELECT 1 FROM bodytrace_apple_subscription WHERE original_transaction_id=?", [firstId])).length, 0);
+  const proof = sign({ receiptType: "Sandbox", receiptCreationDate: now, bundleId: tx.bundleId });
+  const headers = { "X-BodyTrace-App-Transaction": proof };
+  // HTTP 进程不信任本测试根。独立 VM 核验签名后，使用真实同库双账本执行并发和回滚。
+  await api(a, "/api/v1/entitlement", "GET", undefined, 400, headers);
+  const environment = service.storeEnvironmentForRequest(new Request("https://test.invalid", {
+    headers: { ...headers, Authorization: "Bearer fixture" },
+  }));
+  const sandboxClaim = () => service.verifyApplePurchaseForUser(a.id, sid, {
+    signedTransactionInfo: sign(sandboxTx),
+  }, environment);
+  const sandboxClaims = await Promise.all([sandboxClaim(), sandboxClaim()]);
+  assert.ok(sandboxClaims.every(r => r.storeEnvironment === "Sandbox" && r.appleTransaction.recorded));
+  assert.equal((await service.resolveUserEntitlement(a.id, "Production")).isPro, false);
+  assert.equal((await service.resolveUserEntitlement(a.id, environment)).isPro, true);
   const claim = () => service.verifyApplePurchaseForUser(a.id, sid, signed);
   const claims = await Promise.all(Array.from({ length: 5 }, claim));
   assert.ok(claims.every(v => v.entitlement.isPro && v.entitlement.autoRenew && v.appleTransaction.recorded));
@@ -85,10 +99,20 @@ try {
   const afterRefund = await claim();
   assert.equal(afterRefund.entitlement.status, "revoked");
   assert.equal(afterRefund.appleTransaction.recorded, false);
+  assert.equal((await service.resolveUserEntitlement(a.id, environment)).isPro, true);
+  const sandboxNotice = sign({
+    notificationType: "REFUND", notificationUUID: noticeId, signedDate: now,
+    data: { environment, bundleId: tx.bundleId, signedTransactionInfo: sign({ ...refund, environment }) },
+  });
+  const sandboxResponses = await Promise.all([1, 2].map(() => service.handleAppleWebhookNotification(sandboxNotice)));
+  assert.equal(sandboxResponses.filter(r => r.duplicate).length, 1);
+  assert.equal((await sandboxClaim()).appleTransaction.recorded, false);
   await service.verifyApplePurchaseForUser(a.id, sid, { signedTransactionInfo: sign(newTx) });
   await Promise.all([claim(), notify()]);
   const snapshot = await api(a, "/api/v1/entitlement", "GET", undefined, 200);
+  assert.equal(snapshot.storeEnvironment, "Production");
   assert.equal(snapshot.entitlement.isPro, true);
+  assert.equal((await service.resolveUserEntitlement(a.id, environment)).isPro, false);
   assert.equal(snapshot.entitlement.expiresAt, new Date(newTx.expiresDate).toISOString());
   assert.equal((await api(b, "/api/v1/entitlement", "GET", undefined, 200)).entitlement.isPro, false);
   console.log("真实事务拒绝跨库、跨号与测试根，重复验签、退款乱序及新账期通过");
@@ -127,6 +151,8 @@ try {
       for (const email of emails) {
         const [owner] = await run("SELECT id FROM bodytrace_user WHERE email=?", [email]);
         if (!owner) continue;
+        await run("DELETE FROM bodytrace_sandbox_subscription_event WHERE user_id=?", [owner.id]);
+        await run("DELETE FROM bodytrace_sandbox_apple_subscription WHERE user_id=?", [owner.id]);
         await run("DELETE FROM bodytrace_subscription_event WHERE user_id=?", [owner.id]);
         await run("DELETE FROM bodytrace_apple_subscription WHERE user_id=?", [owner.id]);
         await run("DELETE FROM bodytrace_user WHERE id=?", [owner.id]);

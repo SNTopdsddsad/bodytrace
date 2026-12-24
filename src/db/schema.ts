@@ -928,7 +928,7 @@ export const entitlementSources = [
 
 export const appleStoreEnvironments = ["Production", "Sandbox"] as const;
 
-/** 一个库只能写入一个商店环境。迁移为已有正式库建立唯一标记。 */
+/** 保留主账本的历史环境锁。正式库另用独立沙盒表接收审核与 TestFlight 交易。 */
 export const appleStoreLedger = mysqlTable(
   "bodytrace_apple_store_ledger",
   {
@@ -942,9 +942,8 @@ export const appleStoreLedger = mysqlTable(
 );
 
 /** 独立保存每条原始交易链，切换计划或收到尚未认领的通知时仍保留归属及事件顺序。 */
-export const appleSubscription = mysqlTable(
-  "bodytrace_apple_subscription",
-  {
+function appleSubscriptionColumns() {
+  return {
     originalTransactionId: varchar("original_transaction_id", { length: 191 }).primaryKey(),
     userId: varchar("user_id", { length: 255 }).references(() => user.id, { onDelete: "set null" }),
     environment: mysqlEnum("environment", appleStoreEnvironments).notNull(),
@@ -959,7 +958,12 @@ export const appleSubscription = mysqlTable(
     signedDate: datetime("signed_date", { mode: "date", fsp: 3 }).notNull(),
     renewalSignedDate: datetime("renewal_signed_date", { mode: "date", fsp: 3 }),
     autoRenew: boolean("auto_renew").notNull().default(false),
-  },
+  };
+}
+
+export const appleSubscription = mysqlTable(
+  "bodytrace_apple_subscription",
+  appleSubscriptionColumns(),
   (t) => [
     foreignKey({
       name: "apple_subscription_environment_fk",
@@ -971,12 +975,22 @@ export const appleSubscription = mysqlTable(
   ],
 );
 
+export const sandboxAppleSubscription = mysqlTable(
+  "bodytrace_sandbox_apple_subscription",
+  { ...appleSubscriptionColumns(), userId: varchar("user_id", { length: 255 }) },
+  (t) => [
+    foreignKey({ name: "sandbox_apple_user_fk", columns: [t.userId], foreignColumns: [user.id] }).onDelete("set null"),
+    check("sandbox_apple_environment", sql`${t.environment} = 'Sandbox'`),
+    unique("sandbox_apple_subscription_tx_unique").on(t.transactionId),
+    index("sandbox_apple_subscription_user_idx").on(t.userId),
+  ],
+);
+
 export type AppleSubscriptionRow = typeof appleSubscription.$inferSelect;
 
 /** 用户当前会员权益 1:1 极速鉴权快照表（解耦具体支付渠道）。 */
-export const userEntitlement = mysqlTable(
-  "bodytrace_user_entitlement",
-  {
+function userEntitlementColumns() {
+  return {
     userId: varchar("user_id", { length: 255 })
       .primaryKey()
       .references(() => user.id, { onDelete: "cascade" }),
@@ -991,14 +1005,24 @@ export const userEntitlement = mysqlTable(
     updatedAt: datetime("updated_at", { mode: "date", fsp: 3 })
       .notNull()
       .default(sql`CURRENT_TIMESTAMP(3)`),
-  },
+  };
+}
+
+export const userEntitlement = mysqlTable(
+  "bodytrace_user_entitlement",
+  userEntitlementColumns(),
   (t) => [unique("user_entitlement_ext_sub_unique").on(t.externalSubId)],
 );
 
+export const sandboxUserEntitlement = mysqlTable(
+  "bodytrace_sandbox_user_entitlement",
+  userEntitlementColumns(),
+  (t) => [unique("sandbox_user_entitlement_ext_sub_unique").on(t.externalSubId)],
+);
+
 /** 订阅交易、Webhook 与兑换码核销幂等审计账本（externalEventId 全局唯一防重放）。 */
-export const subscriptionEvent = mysqlTable(
-  "bodytrace_subscription_event",
-  {
+function subscriptionEventColumns() {
+  return {
     id: varchar("id", { length: 36 }).primaryKey().$defaultFn(randomUUID),
     userId: varchar("user_id", { length: 255 }).references(() => user.id, {
       onDelete: "set null",
@@ -1010,10 +1034,25 @@ export const subscriptionEvent = mysqlTable(
     createdAt: datetime("created_at", { mode: "date", fsp: 3 })
       .notNull()
       .default(sql`CURRENT_TIMESTAMP(3)`),
-  },
+  };
+}
+
+export const subscriptionEvent = mysqlTable(
+  "bodytrace_subscription_event",
+  subscriptionEventColumns(),
   (t) => [
     unique("sub_event_external_id_unique").on(t.externalEventId),
     index("sub_event_user_created_idx").on(t.userId, t.createdAt),
+  ],
+);
+
+export const sandboxSubscriptionEvent = mysqlTable(
+  "bodytrace_sandbox_subscription_event",
+  { ...subscriptionEventColumns(), userId: varchar("user_id", { length: 255 }) },
+  (t) => [
+    foreignKey({ name: "sandbox_event_user_fk", columns: [t.userId], foreignColumns: [user.id] }).onDelete("set null"),
+    unique("sandbox_sub_event_external_id_unique").on(t.externalEventId),
+    index("sandbox_sub_event_user_created_idx").on(t.userId, t.createdAt),
   ],
 );
 

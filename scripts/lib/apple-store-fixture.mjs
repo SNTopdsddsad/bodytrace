@@ -279,8 +279,8 @@ export function appleFixtures(userId, environment = "Production", txId = "10001"
 }
 
 /** 在内存中只替换登录入口，使用同一套服务、签名校验和真实 Route Handler。 */
-export function appleVerifyRequest(service) {
-  const raw = readFileSync(new URL("../../src/app/api/v1/entitlement/apple-verify/route.ts", import.meta.url), "utf8");
+function appleRoute(service, path) {
+  const raw = readFileSync(new URL("../../src/app/api/v1/entitlement/" + path + "route.ts", import.meta.url), "utf8");
   const { outputText } = ts.transpileModule(raw, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   });
@@ -288,6 +288,7 @@ export function appleVerifyRequest(service) {
     "@/lib/apple-store": appleStore,
     "@/services/entitlement": service,
     "@/lib/api-auth": {
+      getSession: async () => ({ user: { id: "user-a" }, session: { id: "sid-user-a" } }),
       requireSession: async () => ({ user: { id: "user-a" }, session: { id: "sid-user-a" } }),
       invalidBody: () => new Response(null, { status: 400 }),
     },
@@ -299,7 +300,17 @@ export function appleVerifyRequest(service) {
       return modules[id];
     },
   });
-  return (signedTransactionInfo) => exports.POST(new Request("https://test.invalid/api/v1/entitlement/apple-verify", {
-    method: "POST", body: JSON.stringify({ signedTransactionInfo }),
+  return exports;
+}
+
+export function appleEntitlementRequest(service) {
+  const route = appleRoute(service, "");
+  return (headers) => route.GET(new Request("https://test.invalid/api/v1/entitlement", { headers }));
+}
+
+export function appleVerifyRequest(service) {
+  const route = appleRoute(service, "apple-verify/");
+  return (signedTransactionInfo, headers, signedRenewalInfo) => route.POST(new Request("https://test.invalid/api/v1/entitlement/apple-verify", {
+    method: "POST", headers, body: JSON.stringify({ signedTransactionInfo, signedRenewalInfo }),
   }));
 }

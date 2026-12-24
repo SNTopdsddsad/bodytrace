@@ -10,6 +10,7 @@ import { db } from "@/db";
 import { smsRateLimit } from "@/db/schema";
 import { todayStr } from "@/lib/date";
 import { getDynamicAiLimitOverrides } from "./ai-config";
+import type { StoreEnvironment } from "./entitlement";
 
 export type AiQuotaKind = "vision" | "text";
 
@@ -155,12 +156,15 @@ export function buildAiBucketIds(
   userId: string,
   bizDate: string = todayStr(),
   secret: string = resolveHmacSecret(),
+  environment: StoreEnvironment = "Production",
 ) {
   const compactDate = bizDate.replace(/-/g, "");
+  // 沙盒与正式使用同一档位配置。分开日计数，按账号共享短时防刷，保留全部已有正式计数键。
+  const dailyScope = environment === "Sandbox" ? "sb_" : "";
   return {
     rpm: `ai_rpm:${digestUserKey(userId, 48, secret)}`,
-    vision: `ai_v:${compactDate}:${digestUserKey(userId, 40, secret)}`,
-    text: `ai_t:${compactDate}:${digestUserKey(userId, 40, secret)}`,
+    vision: `ai_${dailyScope}v:${compactDate}:${digestUserKey(userId, 40, secret)}`,
+    text: `ai_${dailyScope}t:${compactDate}:${digestUserKey(userId, 40, secret)}`,
   };
 }
 
@@ -172,6 +176,7 @@ export async function getAiQuotaSnapshot(
   userId: string,
   isPro: boolean,
   options?: {
+    environment?: StoreEnvironment;
     bizDate?: string;
     env?: Record<string, string | undefined>;
     limits?: Partial<AiLimitConfig> | null;
@@ -179,7 +184,7 @@ export async function getAiQuotaSnapshot(
 ): Promise<AiQuotasSnapshot> {
   const env = options?.env ?? process.env;
   const limits = await resolveEffectiveAiLimits(env, options?.limits);
-  const ids = buildAiBucketIds(userId, options?.bizDate ?? todayStr(), resolveHmacSecret(env));
+  const ids = buildAiBucketIds(userId, options?.bizDate ?? todayStr(), resolveHmacSecret(env), options?.environment);
 
   const rows = await db
     .select()
@@ -225,6 +230,7 @@ export async function reserveAiQuota(
   kind: AiQuotaKind,
   isPro: boolean,
   options?: {
+    environment?: StoreEnvironment;
     bizDate?: string;
     env?: Record<string, string | undefined>;
     limits?: Partial<AiLimitConfig> | null;
@@ -234,7 +240,7 @@ export async function reserveAiQuota(
   const limits = await resolveEffectiveAiLimits(env, options?.limits);
   const tier: "free" | "pro" = isPro ? "pro" : "free";
   const dailyLimit = getDailyLimitForTier(kind, isPro, limits);
-  const ids = buildAiBucketIds(userId, options?.bizDate ?? todayStr(), resolveHmacSecret(env));
+  const ids = buildAiBucketIds(userId, options?.bizDate ?? todayStr(), resolveHmacSecret(env), options?.environment);
   const dailyId = kind === "vision" ? ids.vision : ids.text;
 
   const buckets = [
@@ -317,11 +323,11 @@ export async function reserveAiQuota(
 export async function refundAiQuotaBestEffort(
   userId: string,
   kind: AiQuotaKind,
-  options?: { bizDate?: string; env?: Record<string, string | undefined> },
+  options?: { environment?: StoreEnvironment; bizDate?: string; env?: Record<string, string | undefined> },
 ): Promise<void> {
   try {
     const env = options?.env ?? process.env;
-    const ids = buildAiBucketIds(userId, options?.bizDate ?? todayStr(), resolveHmacSecret(env));
+    const ids = buildAiBucketIds(userId, options?.bizDate ?? todayStr(), resolveHmacSecret(env), options?.environment);
     const dailyId = kind === "vision" ? ids.vision : ids.text;
     await db
       .update(smsRateLimit)

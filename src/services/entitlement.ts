@@ -14,6 +14,10 @@ import {
   aiConsent,
   session,
   appleSubscription,
+  appleStoreLedger,
+  sandboxAppleSubscription,
+  sandboxSubscriptionEvent,
+  sandboxUserEntitlement,
   promoCode,
   subscriptionEvent,
   user,
@@ -47,6 +51,7 @@ export type EntitlementLimitsView = {
 };
 
 export type EntitlementFullResponse = {
+  storeEnvironment: StoreEnvironment;
   entitlement: EntitlementView;
   quotas: AiQuotasSnapshot;
   limits: EntitlementLimitsView;
@@ -254,27 +259,41 @@ export async function setAiConsentStatus(
 /* ==================== 用户权益查询 ==================== */
 
 /** 极速点查当前用户是否为有效 Pro 会员（供 AI 网关等高频接口调用）。 */
-export async function resolveUserEntitlement(userId: string): Promise<EntitlementView> {
-  const [row] = await db
-    .select()
-    .from(userEntitlement)
-    .where(eq(userEntitlement.userId, userId));
-  return computeEntitlementState(row);
+export async function resolveUserEntitlement(
+  userId: string, environment: StoreEnvironment = storeEnvironment(),
+): Promise<EntitlementView> {
+  const { userEntitlement } = appleTables(environment);
+  // 单条点查同时核对主表环境，避免配置指向旧独立沙盒库时把该库权益当作正式权益。
+  const [row] = await db.select({
+    primary: appleStoreLedger.environment,
+    member: {
+      plan: userEntitlement.plan, status: userEntitlement.status, source: userEntitlement.source,
+      currentPeriodEnd: userEntitlement.currentPeriodEnd, autoRenew: userEntitlement.autoRenew,
+    },
+  }).from(appleStoreLedger)
+    .leftJoin(userEntitlement, eq(userEntitlement.userId, userId))
+    .where(eq(appleStoreLedger.id, 1));
+  if (row?.primary !== storeEnvironment()) {
+    throw new EntitlementError("当前商店账本不可用，请稍后重试", "STORE_LEDGER_UNAVAILABLE", 503);
+  }
+  const { plan, status, source, currentPeriodEnd, autoRenew } = row.member ?? {};
+  return computeEntitlementState(plan && status && autoRenew != null
+    ? { plan, status, source: source ?? null, currentPeriodEnd: currentPeriodEnd ?? null, autoRenew }
+    : null);
 }
 
-/** 组装 GET /api/v1/entitlement 的完整动态权益与配额响应。 */
+/** 权益、使用量与功能开关始终属于同一账本，AI 知情同意仍绑定业务账号。 */
 export async function getEntitlementSnapshotForUser(
-  userId: string,
+  userId: string, environment: StoreEnvironment = storeEnvironment(),
 ): Promise<EntitlementFullResponse> {
-  const [[entRow], consent] = await Promise.all([
-    db.select().from(userEntitlement).where(eq(userEntitlement.userId, userId)),
+  const [entitlement, consent] = await Promise.all([
+    resolveUserEntitlement(userId, environment),
     getAiConsentStatus(userId),
   ]);
-
-  const entitlement = computeEntitlementState(entRow);
-  const quotas = await getAiQuotaSnapshot(userId, entitlement.isPro);
+  const quotas = await getAiQuotaSnapshot(userId, entitlement.isPro, { environment });
 
   return {
+    storeEnvironment: environment,
     entitlement,
     quotas,
     limits: {
@@ -424,7 +443,7 @@ const DEFAULT_APPLE_ROOT_FINGERPRINTS = new Set([
   "C2:B9:B0:42:DD:57:83:0E:7D:11:7D:AC:55:AC:8A:E1:94:07:D3:8E:41:D8:8F:32:15:BC:3A:89:04:44:A0:50",
 ]);
 
-type StoreEnvironment = "Production" | "Sandbox";
+export type StoreEnvironment = "Production" | "Sandbox";
 
 function storeEnvironment(): StoreEnvironment {
   const environment = process.env.APPLE_STORE_ENVIRONMENT ?? "Production";
@@ -434,9 +453,21 @@ function storeEnvironment(): StoreEnvironment {
   return environment;
 }
 
+/** 保留历史主账本及其环境锁。正式服务内的沙盒数据全部写入独立表，管理员与兑换码只访问主表。 */
+function appleTables(environment: StoreEnvironment) {
+  if (environment === storeEnvironment()) return { appleSubscription, userEntitlement, subscriptionEvent };
+  assertEnvironment(environment, "Sandbox");
+  return {
+    appleSubscription: sandboxAppleSubscription,
+    userEntitlement: sandboxUserEntitlement,
+    subscriptionEvent: sandboxSubscriptionEvent,
+  };
+}
+
 export type VerifyStoreKitJwsOptions = {
   now?: Date;
   allowedRootFingerprints?: Set<string>;
+  appTransaction?: boolean;
 };
 
 /**
@@ -518,7 +549,10 @@ export function verifyStoreKitJws(
   }
   const now = (options?.now ?? new Date()).getTime();
   // 离线验签按已签名的签发时刻校验证书，允许恢复历史购买。业务日期另行按服务器当前时间计算。
-  const nowMs = payload && typeof payload === "object" && "signedDate" in payload ? payload.signedDate : now;
+  // AppTransaction 只使用 Apple 签名的 receiptCreationDate，不能混用订阅或通知的 signedDate。
+  const nowMs = options?.appTransaction
+    ? payload && typeof payload === "object" && "receiptCreationDate" in payload && payload.receiptCreationDate
+    : payload && typeof payload === "object" && "signedDate" in payload ? payload.signedDate : now;
   if (typeof nowMs !== "number" || !Number.isSafeInteger(nowMs) || nowMs > now + 300_000) {
     throw new EntitlementError("签署时间不合法", "INVALID_SIGNED_DATE", 400);
   }
@@ -599,6 +633,28 @@ const appleId = z.string().regex(/^[1-9]\d{0,30}$/);
 const appleTime = z.number().int().positive().max(253402300799999);
 const product = z.string().min(1).max(128);
 const token = z.uuid().transform((s) => s.toLowerCase());
+
+export const APP_TRANSACTION_HEADER = "X-BodyTrace-App-Transaction";
+const sandboxAppSchema = z.object({
+  receiptType: z.literal("Sandbox"),
+  bundleId: z.string().min(1),
+  receiptCreationDate: appleTime,
+});
+
+/** 登录守卫通过后，凭 Apple 签名的 AppTransaction 选择沙盒。环境凭据不授予权益，仍须查本人已验签订单。 */
+export function storeEnvironmentForRequest(request: Request): StoreEnvironment {
+  const proof = request.headers.get(APP_TRANSACTION_HEADER);
+  if (proof === null) return storeEnvironment();
+  if (request.headers.get("cookie")?.trim() || !/^Bearer [^\s,]+$/i.test(request.headers.get("authorization") ?? "")) {
+    throw new EntitlementError("沙盒环境需要原生登录会话", "APP_TRANSACTION_SESSION_REQUIRED", 400);
+  }
+  const parsed = sandboxAppSchema.safeParse(verifyStoreKitJws(proof, { appTransaction: true }));
+  if (!parsed.success) {
+    throw new EntitlementError("商店环境凭据不匹配", "INVALID_APP_TRANSACTION", 400);
+  }
+  assertAppleBundleIdMatch({ actualBundleId: parsed.data.bundleId, expectedBundleId: process.env.APPLE_BUNDLE_ID });
+  return parsed.data.receiptType;
+}
 
 export const appleVerifyInputSchema = z.object({
   signedTransactionInfo: jws,
@@ -766,6 +822,7 @@ function retryable(error: unknown): boolean {
 
 /** 先找用户再加用户行锁，与兑换码、账号注销的顺序一致。加锁前后发生首次绑定则重试。 */
 async function lockAppleOwner(tx: AppleTransaction, incoming: AppleChain, sessionId?: string) {
+  const { appleSubscription, userEntitlement } = appleTables(incoming.environment);
   const { originalTransactionId: original, appAccountToken: account } = incoming;
   const onChain = eq(appleSubscription.originalTransactionId, original);
   const onLegacy = eq(userEntitlement.externalSubId, original);
@@ -823,6 +880,7 @@ function mayAdoptLegacy(current: UserEntitlementRow, incoming: AppleChain, now: 
 
 /** 旧版通知只有审计流水，不能靠新表为空推断从未退款。旧记录只读，不回填签名时间。 */
 async function hadLegacyRefund(tx: AppleTransaction, chain: AppleChain) {
+  const { subscriptionEvent } = appleTables(chain.environment);
   const owner = chain.userId ? eq(subscriptionEvent.userId, chain.userId) : undefined;
   const [refund] = await tx.select({ id: subscriptionEvent.id })
     .from(subscriptionEvent)
@@ -839,6 +897,7 @@ async function hadLegacyRefund(tx: AppleTransaction, chain: AppleChain) {
 }
 
 async function applyAppleChain(tx: AppleTransaction, incoming: AppleChain, previous?: AppleChain) {
+  const { appleSubscription, userEntitlement, subscriptionEvent } = appleTables(incoming.environment);
   const { userId } = incoming;
   const now = new Date();
   const [current] = userId ? await tx.select().from(userEntitlement)
@@ -930,6 +989,7 @@ async function applyAppleChain(tx: AppleTransaction, incoming: AppleChain, previ
 async function saveAppleEvent(
   environment: StoreEnvironment, chain: AppleChain | null, source: { sessionId: string } | { notification: Notification },
 ) {
+  const { appleSubscription, subscriptionEvent } = appleTables(environment);
   const notification = "notification" in source ? source.notification : undefined;
   const sessionId = "sessionId" in source ? source.sessionId : undefined;
   const key = notification ? `apple_notif:${notification.notificationUUID}` :
@@ -941,7 +1001,7 @@ async function saveAppleEvent(
     try {
       return await db.transaction(async (tx) => {
         try {
-          await assertAppleLedger(tx, environment);
+          await assertAppleLedger(tx, storeEnvironment());
         } catch {
           throw new EntitlementError("当前商店账本不可用，请稍后重试", "STORE_LEDGER_UNAVAILABLE", 503);
         }
@@ -992,12 +1052,12 @@ async function saveAppleEvent(
 
 export async function verifyApplePurchaseForUser(
   userId: string, sessionId: string, input: VerificationInput,
+  environment: StoreEnvironment = storeEnvironment(),
 ) {
-  const environment = storeEnvironment();
   const { chain, productId } = readAppleChain(input, environment, userId);
   const { recorded } = await saveAppleEvent(environment, chain, { sessionId });
   return {
-    ...await getEntitlementSnapshotForUser(userId),
+    ...await getEntitlementSnapshotForUser(userId, environment),
     appleTransaction: {
       transactionId: chain.transactionId,
       originalTransactionId: chain.originalTransactionId,
@@ -1009,7 +1069,6 @@ export async function verifyApplePurchaseForUser(
 export async function handleAppleWebhookNotification(
   signedPayload: string,
 ): Promise<{ ok: true; duplicate?: boolean; handledType: string }> {
-  const environment = storeEnvironment();
   const parsed = notificationSchema.safeParse(verifyStoreKitJws(signedPayload));
   if (!parsed.success) {
     throw new EntitlementError("Apple 通知载荷字段不完整", "INVALID_APPLE_NOTIFICATION", 400);
@@ -1017,6 +1076,8 @@ export async function handleAppleWebhookNotification(
   const notification = parsed.data;
   const { notificationType, data } = notification;
   const test = notificationType === "TEST";
+  // 只有签名内同时指明本应用及 Sandbox 的通知才能切换到沙盒。缺少环境的空 TEST 始终留在主账本。
+  const environment = data?.environment === "Sandbox" && data.bundleId ? "Sandbox" : storeEnvironment();
   assertAppleBundleIdMatch({
     actualBundleId: data?.bundleId, expectedBundleId: process.env.APPLE_BUNDLE_ID, allowMissing: test,
   });

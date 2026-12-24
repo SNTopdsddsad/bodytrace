@@ -803,3 +803,18 @@ test("隐私与 Apple HealthKit 5.1.3 物理隔离审计：AI 模块零健康模
 
   assert.match(aiServiceCode, /enable_thinking:\s*false/);
 });
+
+test("沙盒和正式复用动态 Pro 配置，分开日计数并共享短时防刷", async () => {
+  const harness = createAiQuotaHarness();
+  const user = "pro-both-stores";
+  const limits = { proDailyText: 132, proDailyVision: 78 };
+  const sandbox = { environment: "Sandbox", limits };
+  const production = { environment: "Production", limits };
+  assert.equal((await harness.reserveAiQuota(user, "text", true, sandbox)).usedToday, 1);
+  assert.equal((await harness.reserveAiQuota(user, "text", true, sandbox)).remaining, 130);
+  assert.equal((await harness.reserveAiQuota(user, "text", true, production)).remaining, 131);
+  assert.equal((await harness.reserveAiQuota(user, "text", true, { limits })).remaining, 130);
+  assert.equal((await harness.reserveAiQuota(user, "vision", true, sandbox)).remaining, 77);
+  assert.equal((await harness.reserveAiQuota(user, "vision", true, production)).remaining, 77);
+  await assert.rejects(harness.reserveAiQuota(user, "vision", true, sandbox), harness.AiRateLimitError);
+});

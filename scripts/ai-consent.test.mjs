@@ -9,6 +9,7 @@ import { drizzle } from "drizzle-orm/mysql-proxy";
 import { require as requireTs } from "tsx/cjs/api";
 import ts from "typescript";
 import { z } from "zod";
+import { createAppleHarness } from "./lib/apple-store-fixture.mjs";
 
 const schema = requireTs("../src/db/schema.ts", import.meta.url);
 const sources = new Map();
@@ -87,7 +88,7 @@ function fixture(t) {
   const send = (body) => consent.POST(new Request("https://test.invalid/api/v1/ai/consent", {
     method: "POST", body: typeof body === "string" ? body : JSON.stringify(body),
   }));
-  return { consent, send, service, auth, sql, locks, state };
+  return { consent, send, service, auth, sql, locks, state, db };
 }
 
 test("授权请求必须提供显式布尔值，损坏 JSON 和不合法版本均不落库", async (t) => {
@@ -160,7 +161,9 @@ test("事务加锁后重新核对账号、会话归属和有效期，注销与�
 const paths = ["estimate", "estimate/stream", "prefill-food", "food-label"];
 
 function gateway(t) {
-  const { state, service, send, sql, auth } = fixture(t);
+  const { state, db, send, sql, auth } = fixture(t);
+  const { service, sign } = createAppleHarness(db);
+  const signedApp = sign({ receiptType: "Sandbox", receiptCreationDate: Date.now(), bundleId: "com.aigcwe.bodytrace" });
   const common = {
     zod: { z },
     "@/lib/label-photo-image": {
@@ -186,18 +189,23 @@ function gateway(t) {
     "./ai-quota": {
       AiQuotaExceededError: class extends Error {},
       AiRateLimitError: class extends Error {},
-      reserveAiQuota: async () => {
+      reserveAiQuota: async (_user, _kind, isPro, options) => {
+        state.ledger = { isPro, environment: options.environment };
         state.reserved += 1;
         await state.beforeModel();
         return { dailyLimit: 20, usedToday: 1, remaining: 19 };
       },
-      refundAiQuotaBestEffort: async () => { state.refunds += 1; },
+      refundAiQuotaBestEffort: async (_user, _kind, options) => {
+        state.refunds += 1;
+        state.refundEnvironment = options.environment;
+      },
     },
-    "./entitlement": { ...service, resolveUserEntitlement: async () => ({ isPro: false }) },
+    "./entitlement": { ...service, resolveUserEntitlement: async (_user, environment) => ({ isPro: environment === "Sandbox" }) },
     "./foods": { listFoods: async () => [], searchFoodReference: async () => [] },
   }, {
     fetch: async (url, init) => {
       assert.equal(init.redirect, "error");
+      assert.ok(!JSON.stringify([init.headers, init.body]).includes(signedApp));
       assert.doesNotMatch(init.body, /alice|用户身份字段|不应转发/);
       state.requests += 1;
       await state.onModel();
@@ -226,7 +234,7 @@ function gateway(t) {
       }),
     }));
   }
-  return { state, post, send, sql };
+  return { state, post, send, sql, signedApp };
 }
 
 test("四个托管入口统一在无同意或旧会话时拒绝，既不扣费也不调用模型", async (t) => {
@@ -330,4 +338,39 @@ test("账号核对头按字符数与编码后长度限界，拒绝截断、伪�
   }
   assert.equal(matches("a", "%61"), false);
   assert.equal(matches("a", "a".repeat(3061)), false);
+});
+
+test("四个 AI 入口都校验沙盒应用凭据，失效时不扣额度，撤回时按原账本退回", async (t) => {
+  for (const path of paths) {
+    const { state, post, send, signedApp } = gateway(t);
+    const headers = { Authorization: "Bearer fixture", "X-BodyTrace-App-Transaction": signedApp };
+    await send({ accepted: true });
+    const denied = await post(path, { ...headers, "X-BodyTrace-App-Transaction": "Sandbox" });
+    assert.equal(denied.status, 400);
+    assert.equal(denied.headers.get("Cache-Control"), "private, no-store");
+    assert.equal(state.reserved, 0);
+    state.beforeModel = async () => { await send({ accepted: false }); };
+    const reply = await post(path, headers);
+    assert.match(await reply.text(), /AI_CONSENT_REQUIRED/);
+    assert.deepEqual(state.ledger, { isPro: true, environment: "Sandbox" });
+    assert.equal(state.refundEnvironment, "Sandbox");
+    assert.equal(state.requests, 0);
+  }
+});
+
+test("同一会话按当次签名选择 Pro，正式请求不继承沙盒权益，应用凭据不会送给模型", async (t) => {
+  const { state, post, send, signedApp } = gateway(t);
+  await send({ accepted: true });
+  for (const path of ["estimate", "estimate/stream"]) {
+    const response = await post(path, { Authorization: "Bearer fixture", "X-BodyTrace-App-Transaction": signedApp });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("Cache-Control"), /no-store/);
+    assert.match(await response.text(), /白饭/);
+    assert.deepEqual(state.ledger, { environment: "Sandbox", isPro: true });
+    const production = await post(path);
+    assert.equal(production.status, 200);
+    await production.text();
+    assert.deepEqual(state.ledger, { environment: "Production", isPro: false });
+  }
+  assert.equal(state.requests, 4);
 });

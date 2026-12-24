@@ -25,7 +25,7 @@ const MULTIPART_MAX_TOTAL_BYTES = 3 * LABEL_PHOTO_MAX_BYTES + 1024 * 1024;
 
 const SSE_RESPONSE_HEADERS = {
   "Content-Type": "text/event-stream; charset=utf-8",
-  "Cache-Control": "no-cache, no-transform",
+  "Cache-Control": "private, no-store, no-cache, no-transform",
   Connection: "keep-alive",
   "X-Accel-Buffering": "no",
 } as const;
@@ -47,7 +47,7 @@ function parseJsonArrayField<T>(
 export async function POST(request: Request) {
   const session = await requireSession(request);
   if (!session || !matchesAiAccount(request, session.user.id)) return unauthorized();
-  const checkPermission = await bindAiPermission(session.user.id, session.session.id).catch(aiGatewayErrorToResponse);
+  const checkPermission = await bindAiPermission(session.user.id, session.session.id, request).catch(aiGatewayErrorToResponse);
   if (checkPermission instanceof Response) return checkPermission;
 
   const contentLength = Number(request.headers.get("content-length") ?? 0);

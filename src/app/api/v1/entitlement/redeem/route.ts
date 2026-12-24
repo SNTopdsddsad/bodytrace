@@ -4,6 +4,7 @@
  */
 import { invalidBody, requireSession, unauthorized } from "@/lib/api-auth";
 import {
+  APP_TRANSACTION_HEADER,
   EntitlementError,
   redeemPromoCodeForUser,
   redeemPromoCodeSchema,
@@ -13,12 +14,15 @@ export async function POST(request: Request) {
   const session = await requireSession(request);
   if (!session) return unauthorized();
 
+  if (request.headers.has(APP_TRANSACTION_HEADER)) {
+    return Response.json({ code: "STORE_ENVIRONMENT_MISMATCH", error: "沙盒不支持兑换码" }, { status: 400 });
+  }
   const parsed = redeemPromoCodeSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return invalidBody(parsed.error);
 
   try {
     const snapshot = await redeemPromoCodeForUser(session.user.id, parsed.data.code);
-    return Response.json(snapshot);
+    return Response.json(snapshot, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     if (error instanceof EntitlementError) {
       return Response.json(

@@ -958,7 +958,7 @@ test("前置同步 HTTP JSON 错误（401 / 403 知情同意 / 413 超限 / 429 
   );
   assert.equal(
     sseRes.headers.get("cache-control"),
-    "no-cache, no-transform",
+    "private, no-store, no-cache, no-transform",
   );
   assert.equal(sseRes.headers.get("connection"), "keep-alive");
   assert.equal(sseRes.headers.get("x-accel-buffering"), "no");
