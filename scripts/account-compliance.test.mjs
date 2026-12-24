@@ -670,7 +670,18 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
     "PrivacyInfo.xcprivacy",
     "7 天",
     "Apple HealthKit",
-    "默认开启能量云同步",
+    "能量云同步默认关闭",
+    "近 30 天或近 90 天",
+    "近 7 天的汇总",
+    "不上传原始样本或训练明细",
+    "心率变异性（HRV）",
+    "血氧饱和度",
+    "睡眠",
+    "咖啡因摄入量",
+    "勾选并确认导入",
+    "来源备注",
+    "饮水写入权限",
+    "不会向 Apple 健康写入其他数据",
     "通过 Apple HealthKit 读取的所有健康与运动数据绝不用于广告宣传、精准营销或数据挖掘，绝不发送给第三方 AI 模型，也绝不出售或共享给任何第三方广告商及数据经纪商",
     "WidgetKit",
     "App Group",
@@ -681,6 +692,7 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
     assert.ok(fullPrivacyText.includes(keyword), `隐私政策必须准确披露: ${keyword}`);
   }
   assert.ok(!fullPrivacyText.includes("BYOK"), "隐私政策不得残留旧版客户端 BYOK 条款");
+  assert.doesNotMatch(fullPrivacyText, /默认开启能量云同步|只读访问两类数据|HealthKit 只读健康数据接入/);
 
   for (const keyword of [
     "xuwudi404@outlook.com",
@@ -700,6 +712,7 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
   assert.ok(!fullTermsText.includes("BYOK"), "用户协议不得残留旧版客户端 BYOK 条款");
 
   const privacyHtml = legalLib.renderStandaloneLegalHtml("privacy");
+  assert.ok(privacyHtml.includes("能量云同步默认关闭") && privacyHtml.includes("饮水写入权限"));
   const termsHtml = legalLib.renderStandaloneLegalHtml("terms");
   assert.ok(privacyHtml.includes("隐藏邮件地址") && privacyHtml.includes("向 Apple 申请撤销授权"));
   assert.ok(termsHtml.includes("通过 Apple 登录"));
