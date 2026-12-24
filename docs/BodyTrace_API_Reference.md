@@ -1189,13 +1189,64 @@ App Store Server Notifications V2 接收端点，不依赖用户登录会话，�
 
 ### DELETE /api/v1/records
 
-一键清空当前用户的**全部饮食记录、餐次照片、身体指标、补剂服用记录、力量训练打卡记录与能量汇总**：同一事务内硬删除，包含此前软删除行。个人食物库、个人补剂库配置、训练动作清单、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时返回数量 0。清空与照片写入先锁同一用户行，在事务内取得对象 key 并删除记录，COS 对象在事务提交后批量清理；对象清理失败只记录日志，不影响清空结果。
+一键清空当前用户的**全部饮食记录、餐次照片、身体指标、补剂服用记录、力量训练打卡记录、能量汇总与生理期记录**：同一事务内硬删除，包含此前软删除行。个人食物库、个人补剂库配置、训练动作清单、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时返回数量 0。清空与照片写入先锁同一用户行，在事务内取得对象 key 并删除记录，COS 对象在事务提交后批量清理；对象清理失败只记录日志，不影响清空结果。
 
-同时撤销能量云同步授权和本人的推送、小组件令牌，保留饭搭子绑定。`cleared.energyDays` 为删除的汇总天数。返回的 `cleared.measurements` / `cleared.mealPhotos` / `cleared.supplementIntakes` / `cleared.workoutLogs` 包括各自已软删除的行，所以可能大于清空前界面可见的记录数。硬删除会清除测量、照片、补剂、训练记录和餐次复用的 `requestId` 占用与删除标记；清空后重放旧新增请求可能重新创建记录，客户端应停止上传、丢弃待重试的旧新增操作并刷新状态。用户行锁只保证事务串行，不会使尚在转码/上传或其他设备保留的旧请求失效；这些请求在清空后提交仍可能创建照片。跨设备阻止恢复需要另外的服务端失效机制。
+同时撤销能量云同步授权、关闭生理期记录（并递增其 `revision` 防止旧请求复活数据）及撤销本人的推送、小组件令牌，保留饭搭子绑定。`cleared.energyDays` 为删除的汇总天数，`cleared.periodEntries` / `cleared.periodLogs` 分别为删除的经期区间数与每日体感日志数。返回的 `cleared.measurements` / `cleared.mealPhotos` / `cleared.supplementIntakes` / `cleared.workoutLogs` 包括各自已软删除的行，所以可能大于清空前界面可见的记录数。硬删除会清除测量、照片、补剂、训练记录和餐次复用的 `requestId` 占用与删除标记；清空后重放旧新增请求可能重新创建记录，客户端应停止上传、丢弃待重试的旧新增操作并刷新状态。用户行锁只保证事务串行，不会使尚在转码/上传或其他设备保留的旧请求失效；这些请求在清空后提交仍可能创建照片。跨设备阻止恢复需要另外的服务端失效机制。
 
 ```json
-{ "ok": true, "cleared": { "mealEntries": 42, "measurements": 17, "mealPhotos": 8, "supplementIntakes": 35, "workoutLogs": 24, "energyDays": 30 } }
+{ "ok": true, "cleared": { "mealEntries": 42, "measurements": 17, "mealPhotos": 8, "supplementIntakes": 35, "workoutLogs": 24, "energyDays": 30, "periodEntries": 3, "periodLogs": 12 } }
 ```
+
+## 生理期记录（period）
+
+可选的跨端生理期记录与同步接口。全部响应均携带 `Cache-Control: private, no-store`，严格按 `userId` 隔离，不参与饭搭子共享、桌面小组件及 AI 上下文。所有写操作基于账户级单调递增的 `revision` 实施乐观并发控制；冲突时返回 `409 { error, state }` 附带服务端最新完整状态。
+
+状态结构 `PeriodJournalState`：
+
+```json
+{
+  "enabled": true,
+  "revision": 3,
+  "today": "2026-12-24",
+  "entries": [
+    { "id": "8e23f4d8-1b9c-49d0-94c8-51e6d2c1b0a1", "start": "2026-12-01", "end": "2026-12-05" }
+  ],
+  "logs": {
+    "2026-12-01": { "feelings": ["cramps", "tired"], "flow": "medium", "note": "注意保暖" }
+  }
+}
+```
+
+- `feelings` 枚举：`well`（状态不错）、`cramps`（轻微腹痛）、`swelling`（轻微水肿）、`tired`（疲惫）、`irritable`（易烦躁）、`sweet`（嗜甜）。
+- `flow` 枚举：`light`（少）、`medium`（中）、`heavy`（多）或 `null`；仅允许在已记经期区间 `[start, end ?? today]` 内填写。
+
+### GET /api/v1/period
+
+返回当前账号完整 `PeriodJournalState`（未启用过时返回 `enabled: false, revision: 0, entries: [], logs: {}`）。
+
+### PATCH /api/v1/period
+
+开启或关闭生理期记录（保留历史记录），请求体 `{ "enabled": true, "expectedRevision": 0 }`。成功返回最新 `PeriodJournalState`（`revision + 1`），版本冲突返回 `409`。
+
+### DELETE /api/v1/period
+
+硬删除当前账号全部经期区间与每日体感/流量/笔记，关闭开关并递增 `revision`（阻止清除前在途请求或旧本地迁移请求复活已删记录）。返回清空后的 `PeriodJournalState`。
+
+### PUT /api/v1/period/entries
+
+按客户端 UUID 新增或修改一段经期，请求体 `{ "id": "uuid", "start": "YYYY-MM-DD", "end": "YYYY-MM-DD" | null, "expectedRevision": 1 }`。校验不晚于上海今天且不与其他经期重叠；移出经期区间的日期自动清除 `flow`，若清除后无体感且无笔记则删除该日日志，否则保留体感和笔记。
+
+### DELETE /api/v1/period/entries/:id
+
+删除指定 UUID 的经期区间，请求体 `{ "expectedRevision": 2 }`。自动清除移出经期日期上的 `flow` 并保留体感和笔记；不存在返回 `404`，版本冲突返回 `409`。
+
+### PUT /api/v1/period/logs/:date
+
+保存或清空指定日期（`YYYY-MM-DD`，不晚于今天）的体感、流量与笔记，请求体 `{ "feelings": [...], "flow": "light"|"medium"|"heavy"|null, "note": "...", "expectedRevision": 3 }`。当 `feelings` 为空、`flow` 为 `null` 且 `note` 去空白后为空时删除该日记录；在已记经期外设置 `flow` 返回 `400`。
+
+### POST /api/v1/period/import
+
+用于旧版纯本机生理期记录升级云同步时的一次性迁移，请求体 `{ "enabled": true, "entries": [...], "logs": {...}, "expectedRevision": 0 }`。仅在云端处于初始空白状态（`revision = 0` 且无任何数据）时原子写入并将 `revision` 置为 `1`；若云端已有记录或曾被主动清空，返回 `409 { error, state }` 保留云端数据。
 
 ### DELETE /api/v1/account
 

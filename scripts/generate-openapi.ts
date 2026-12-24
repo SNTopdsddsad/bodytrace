@@ -28,6 +28,7 @@ import {
 } from "@/services/entitlement";
 import { appleNativeInput } from "@/lib/apple-signin";
 import { energyConsentSchema, energySchemas } from "@/lib/energy";
+import { PERIOD_FEELINGS, PERIOD_FLOWS, periodSchemas } from "@/lib/period";
 import { todayStr } from "@/lib/date";
 import { RECENT_MEALS_DEFAULT_DAYS, RECENT_MEALS_MAX_DAYS } from "@/lib/meal-reuse";
 import { MEAL_ORDER } from "@/lib/nutrition";
@@ -1787,7 +1788,7 @@ registry.registerPath({
   tags: ["数据管理"],
   summary: "一键清空本人全部业务记录",
   description:
-    "同一事务内硬删除全部饮食记录、餐次照片、身体指标、补剂服用记录、力量训练打卡记录与能量汇总（含此前软删除行），并关闭能量云同步。保留搭子关系，撤销本人的推送和小组件令牌。个人食物库、个人补剂库配置、训练动作清单、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时数量为 0。cleared 含已软删除的行，可能大于界面可见数量。硬删除会清除幂等编号占用：清空后重放旧新增请求可能重新创建记录，客户端应停止上传并刷新状态。",
+    "同一事务内硬删除全部饮食记录、餐次照片、身体指标、补剂服用记录、力量训练打卡记录、能量汇总与生理期记录（含此前软删除行），关闭能量云同步并关闭生理期记录（递增生理期 revision 防止旧请求复活数据）。保留搭子关系，撤销本人的推送和小组件令牌。个人食物库、个人补剂库配置、训练动作清单、每日目标和个人资料不受影响。重复调用成功；两次之间没有新写入时数量为 0。cleared 含已软删除的行，可能大于界面可见数量。硬删除会清除幂等编号占用：清空后重放旧新增请求可能重新创建记录，客户端应停止上传并刷新状态。",
   responses: {
     "200": {
       description: "清空结果",
@@ -1802,6 +1803,8 @@ registry.registerPath({
               supplementIntakes: z.number().int(),
               workoutLogs: z.number().int(),
               energyDays: z.number().int(),
+              periodEntries: z.number().int(),
+              periodLogs: z.number().int(),
             }),
           }),
         },
@@ -2426,6 +2429,165 @@ registry.registerPath({
   },
 });
 
+/* ───────────────────────────── 生理期记录 ───────────────────────────── */
+
+const period = periodSchemas(todayStr());
+
+const PeriodEntry = registry.register(
+  "PeriodEntry",
+  z.object({
+    id: uuid,
+    start: z.string().describe("经期开始日 YYYY-MM-DD（上海业务日）"),
+    end: z.string().nullable().describe("经期结束日 YYYY-MM-DD，null 表示进行中至今天"),
+  }),
+);
+
+const PeriodLog = registry.register(
+  "PeriodLog",
+  z.object({
+    feelings: z.array(z.enum(PERIOD_FEELINGS)),
+    flow: z.enum(PERIOD_FLOWS).nullable(),
+    note: z.string(),
+  }),
+);
+
+const PeriodJournalState = registry.register(
+  "PeriodJournalState",
+  z.object({
+    enabled: z.boolean(),
+    revision: z.number().int().nonnegative().describe("单调递增版本号，写操作需传 expectedRevision"),
+    today: z.string().describe("服务端当前上海业务日 YYYY-MM-DD"),
+    entries: z.array(PeriodEntry),
+    logs: z.record(z.string(), PeriodLog),
+  }),
+);
+
+const PeriodConflictError = registry.register(
+  "PeriodConflictError",
+  z.object({
+    error: z.string(),
+    state: PeriodJournalState,
+  }),
+);
+
+const periodPrivateJson = (description: string, schema: z.ZodType) => ({
+  description,
+  headers: privateHeaders,
+  content: { "application/json": { schema } },
+});
+
+const periodCommonErrors = {
+  "400": periodPrivateJson("参数、日期或区间重叠校验失败", ApiError),
+  "401": { description: "未登录或账号处于注销冷静期", content: { "application/json": { schema: ApiError } } },
+  "409": periodPrivateJson("乐观锁版本过期或生理期已关闭，附带服务端最新完整状态", PeriodConflictError),
+  "503": periodPrivateJson("生理期记录暂时不可用", ApiError),
+};
+
+registry.registerPath({
+  method: "get",
+  path: "/api/v1/period",
+  operationId: "getPeriodJournal",
+  tags: ["生理期记录"],
+  summary: "查询当前用户的生理期完整状态",
+  description: "返回开关状态、乐观锁 revision、全部经期区间及每日体感/流量/笔记。响应禁止缓存。",
+  responses: {
+    "200": periodPrivateJson("当前生理期状态", PeriodJournalState),
+    "401": periodCommonErrors["401"],
+    "503": periodCommonErrors["503"],
+  },
+});
+
+registry.registerPath({
+  method: "patch",
+  path: "/api/v1/period",
+  operationId: "setPeriodEnabled",
+  tags: ["生理期记录"],
+  summary: "开启或关闭生理期记录（不删除历史）",
+  description: "关闭后仅隐藏卡片，云端历史记录完整保留，随时可重新开启。须携带 expectedRevision。",
+  request: { body: { required: true, content: { "application/json": { schema: period.toggle } } } },
+  responses: {
+    "200": periodPrivateJson("更新后的生理期状态", PeriodJournalState),
+    ...periodCommonErrors,
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/v1/period",
+  operationId: "erasePeriodJournal",
+  tags: ["生理期记录"],
+  summary: "永久清除本人全部生理期记录并关闭",
+  description: "同一事务内硬删除全部经期区间与每日体感/流量/笔记，并将开关设为关闭同时递增 revision，阻止旧写入或旧本地迁移请求复活已删记录。",
+  responses: {
+    "200": periodPrivateJson("清空后的空白状态（revision 递增）", PeriodJournalState),
+    "401": periodCommonErrors["401"],
+    "503": periodCommonErrors["503"],
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/v1/period/entries",
+  operationId: "upsertPeriodEntry",
+  tags: ["生理期记录"],
+  summary: "新增或修改一段经期区间",
+  description: "按客户端 UUID 新增或更新经期起止日，校验不晚于今天且不与其他经期重叠；移出经期的日期自动清除流量，保留体感与笔记。",
+  request: { body: { required: true, content: { "application/json": { schema: period.upsertEntry } } } },
+  responses: {
+    "200": periodPrivateJson("保存后的生理期状态", PeriodJournalState),
+    ...periodCommonErrors,
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/v1/period/entries/{id}",
+  operationId: "deletePeriodEntry",
+  tags: ["生理期记录"],
+  summary: "删除指定经期区间",
+  description: "硬删除指定经期区间并自动清除对应日期上的流量，保留体感与笔记。须携带 expectedRevision。",
+  request: {
+    params: z.object({ id: uuid }),
+    body: { required: true, content: { "application/json": { schema: period.deleteEntry } } },
+  },
+  responses: {
+    "200": periodPrivateJson("删除后的生理期状态", PeriodJournalState),
+    "404": periodPrivateJson("经期记录不存在", ApiError),
+    ...periodCommonErrors,
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/v1/period/logs/{date}",
+  operationId: "upsertPeriodLog",
+  tags: ["生理期记录"],
+  summary: "保存或清空指定日期的体感、流量与笔记",
+  description: "仅允许在已记经期内设置 flow；当 feelings 为空、flow 为 null 且 note 为空时删除该日日志行。",
+  request: {
+    params: z.object({ date: z.string().describe(BUSINESS_DATE) }),
+    body: { required: true, content: { "application/json": { schema: period.upsertLog } } },
+  },
+  responses: {
+    "200": periodPrivateJson("保存后的生理期状态", PeriodJournalState),
+    ...periodCommonErrors,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/v1/period/import",
+  operationId: "importPeriodJournal",
+  tags: ["生理期记录"],
+  summary: "旧版本机生理期记录首次迁移上云",
+  description: "仅当云端处于初始空白状态（revision = 0 且无记录）时原子导入；若云端已有记录或曾被主动清空（revision > 0），返回 409 及云端最新状态，绝不覆盖云端数据。",
+  request: { body: { required: true, content: { "application/json": { schema: period.importJournal } } } },
+  responses: {
+    "200": periodPrivateJson("迁移后的生理期状态", PeriodJournalState),
+    ...periodCommonErrors,
+  },
+});
+
 /* ───────────────────────────── 组装输出 ───────────────────────────── */
 
 registry.registerComponent("securitySchemes", "cookieAuth", {
@@ -2489,6 +2651,7 @@ const doc = generator.generateDocument({
     { name: "身体指标", description: "体重 kg / 体脂率 % / 血压 mmHg；乐观并发（version）与 requestId 幂等" },
     { name: "补剂记录", description: "个人补剂库（多时段/按星期/按需）与每日服用快照记录，支持批量全服与 requestId 幂等" },
     { name: "力量训练", description: "个人力量训练动作清单、按日期逐组打卡记录、单次总容量/新高对比、自然周复盘与单动作走势" },
+    { name: "生理期记录", description: "可选个人生理期起止区间、每日流量/体感/笔记的跨端同步与旧本机记录首次迁移" },
     { name: "个人资料", description: "性别 / 身高 / 体重 / 目标体重，null 表示未填写；含冷静期恢复时间戳" },
     { name: "数据管理", description: "一键清空本人全部业务记录与 7 天冷静期账号注销" },
     { name: "合规与协议", description: "公开免登录的《隐私政策》与《用户协议》结构化内容接口" },

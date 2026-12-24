@@ -7,6 +7,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { MacroLike } from "@/lib/nutrition";
+import type { PeriodFeeling, PeriodFlow } from "@/lib/period";
 import type { SupplementScheduleItem } from "@/lib/supplements";
 import type { WorkoutSet } from "@/lib/workouts";
 import { sql } from "drizzle-orm";
@@ -1119,3 +1120,74 @@ export const dailyEnergy = mysqlTable(
   },
   (t) => [primaryKey({ columns: [t.userId, t.date] })],
 );
+
+/* ---------------- 生理期云同步记录 ---------------- */
+
+/** 每用户一行生理期开关与乐观锁版本号；清空或删除时递增 revision 防止旧请求复活数据。 */
+export const periodProfile = mysqlTable(
+  "bodytrace_period_profile",
+  {
+    userId: varchar("user_id", { length: 255 })
+      .primaryKey()
+      .references(() => user.id, { onDelete: "cascade" }),
+    enabled: boolean("enabled").notNull().default(false),
+    revision: int("revision").notNull().default(0),
+    updatedAt: datetime("updated_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [check("period_profile_revision_valid", sql`${t.revision} >= 0`)],
+);
+
+/** 经期起止区间（上海业务日，首末两天均包含，endDate 为空表示进行中至今天）。 */
+export const periodEntry = mysqlTable(
+  "bodytrace_period_entry",
+  {
+    userId: varchar("user_id", { length: 255 })
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    id: varchar("id", { length: 36 }).notNull(),
+    startDate: date("start_date", { mode: "string" }).notNull(),
+    endDate: date("end_date", { mode: "string" }),
+    createdAt: datetime("created_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+    updatedAt: datetime("updated_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.id] }),
+    unique("period_entry_user_start_unique").on(t.userId, t.startDate),
+    index("period_entry_user_idx").on(t.userId, t.startDate),
+    check("period_entry_dates_valid", sql`${t.endDate} IS NULL OR ${t.startDate} <= ${t.endDate}`),
+  ],
+);
+
+/** 每日生理期体感、流量与笔记日志（仅在已记经期内允许填写流量）。 */
+export const periodLog = mysqlTable(
+  "bodytrace_period_log",
+  {
+    userId: varchar("user_id", { length: 255 })
+      .notNull()
+      .references(() => user.id, { onDelete: "cascade" }),
+    date: date("date", { mode: "string" }).notNull(),
+    feelings: json("feelings").$type<PeriodFeeling[]>().notNull(),
+    flow: varchar("flow", { length: 16, enum: ["light", "medium", "heavy"] }).$type<PeriodFlow | null>(),
+    note: varchar("note", { length: 500 }).notNull().default(""),
+    updatedAt: datetime("updated_at", { mode: "date", fsp: 3 })
+      .notNull()
+      .default(sql`CURRENT_TIMESTAMP(3)`),
+  },
+  (t) => [
+    primaryKey({ columns: [t.userId, t.date] }),
+    check(
+      "period_log_values_valid",
+      sql`JSON_TYPE(${t.feelings}) = 'ARRAY' AND (${t.flow} IS NULL OR ${t.flow} IN ('light', 'medium', 'heavy'))`,
+    ),
+  ],
+);
+
+export type PeriodProfileRow = typeof periodProfile.$inferSelect;
+export type PeriodEntryRow = typeof periodEntry.$inferSelect;
+export type PeriodLogRow = typeof periodLog.$inferSelect;

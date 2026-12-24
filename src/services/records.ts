@@ -7,6 +7,7 @@
 import { and, count, eq, inArray, isNull } from "drizzle-orm";
 import { revokeBuddyDevicesInTx } from "./devices";
 import { setEnergyConsentInTx } from "./energy-consent";
+import { clearPeriodInTx } from "./period";
 import { MEAL_ORDER } from "@/lib/nutrition";
 import { db } from "@/db";
 import {
@@ -15,6 +16,8 @@ import {
   mealEntry,
   mealPhoto,
   measurement,
+  periodEntry,
+  periodLog,
   supplementIntake,
   user,
   workoutLog,
@@ -28,11 +31,13 @@ export type RecordCounts = {
   supplementIntakes: number;
   workoutLogs: number;
   energyDays: number;
+  periodEntries: number;
+  periodLogs: number;
 };
 
 /** 当前用户可见数量（排除指标、照片、补剂和训练记录删除标记），供清空确认展示。 */
 export async function getRecordCounts(userId: string): Promise<RecordCounts> {
-  const [meals, measurements, photos, supplements, workouts, energy] = await Promise.all([
+  const [meals, measurements, photos, supplements, workouts, energy, periods, pLogs] = await Promise.all([
     db.select({ value: count() }).from(mealEntry).where(eq(mealEntry.userId, userId)),
     db
       .select({ value: count() })
@@ -49,6 +54,8 @@ export async function getRecordCounts(userId: string): Promise<RecordCounts> {
       .from(workoutLog)
       .where(and(eq(workoutLog.userId, userId), isNull(workoutLog.deletedAt))),
     db.select({ value: count() }).from(dailyEnergy).where(eq(dailyEnergy.userId, userId)),
+    db.select({ value: count() }).from(periodEntry).where(eq(periodEntry.userId, userId)),
+    db.select({ value: count() }).from(periodLog).where(eq(periodLog.userId, userId)),
   ]);
   return {
     mealEntries: meals[0]?.value ?? 0,
@@ -57,11 +64,13 @@ export async function getRecordCounts(userId: string): Promise<RecordCounts> {
     supplementIntakes: supplements[0]?.value ?? 0,
     energyDays: energy[0]?.value ?? 0,
     workoutLogs: workouts[0]?.value ?? 0,
+    periodEntries: periods[0]?.value ?? 0,
+    periodLogs: pLogs[0]?.value ?? 0,
   };
 }
 
 /**
- * 一键清空：硬删除当前用户全部饮食、餐次照片、身体指标、补剂服用日志与训练打卡日志，
+ * 一键清空：硬删除当前用户全部饮食、餐次照片、身体指标、补剂服用日志、训练打卡日志、能量汇总与生理期记录，
  * 包括此前软删除的行；返回数量包含标记，请求编号等唯一键一并释放。
  */
 export async function clearAllRecords(userId: string): Promise<RecordCounts> {
@@ -78,6 +87,8 @@ export async function clearAllRecords(userId: string): Promise<RecordCounts> {
           supplementIntakes: 0,
           workoutLogs: 0,
           energyDays: 0,
+          periodEntries: 0,
+          periodLogs: 0,
         },
         photoKeys: [],
       };
@@ -86,6 +97,7 @@ export async function clearAllRecords(userId: string): Promise<RecordCounts> {
     const photoKeys = await tx.select({ objectKey: mealPhoto.objectKey, thumbKey: mealPhoto.thumbKey })
       .from(mealPhoto).where(mealPhotosForUser).for("update");
     await setEnergyConsentInTx(tx, userId, { enabled: false });
+    const periodCleared = await clearPeriodInTx(tx, userId);
     // 清空后不能再凭旧桌面令牌读取新记录。搭子的设备仍归对方管理。
     await revokeBuddyDevicesInTx(tx, [userId]);
     const [energyResult] = await tx.delete(dailyEnergy).where(eq(dailyEnergy.userId, userId));
@@ -103,6 +115,8 @@ export async function clearAllRecords(userId: string): Promise<RecordCounts> {
         supplementIntakes: supplementsResult.affectedRows,
         energyDays: energyResult.affectedRows,
         workoutLogs: workoutsResult.affectedRows,
+        periodEntries: periodCleared.periodEntries,
+        periodLogs: periodCleared.periodLogs,
       },
       photoKeys,
     };

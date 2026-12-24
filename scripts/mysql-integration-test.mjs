@@ -291,7 +291,7 @@ try {
   const beforeClear = await revision();
   const cleared = (await api(a, "/api/v1/records", "DELETE")).json;
   check("清空时也使在途的开启请求失效", (await enable(beforeClear)).status === 409);
-  assert.deepEqual(cleared, { ok: true, cleared: { mealEntries: 1, measurements: 1, mealPhotos: 0, supplementIntakes: 0, workoutLogs: 0, energyDays: 1 } });
+  assert.deepEqual(cleared, { ok: true, cleared: { mealEntries: 1, measurements: 1, mealPhotos: 0, supplementIntakes: 0, workoutLogs: 0, energyDays: 1, periodEntries: 0, periodLogs: 0 } });
   check("清空后重放不能恢复健康汇总", (await writeEnergy(a, nextGrant)).status === 409 &&
     (await api(a, period)).json.days[0].activeKcal === null);
   const [legacyTraining] = await pool.execute("SELECT id FROM bodytrace_training_record WHERE user_id = ? AND id = ?", [a.id, trainingId]);
@@ -303,7 +303,7 @@ try {
   const [[measureLeft]] = await pool.execute("SELECT COUNT(*) AS count FROM bodytrace_measurement WHERE user_id = ?", [a.id]);
   check("清空为硬删除，软删除测量行一并移除", mealLeft.count === 0 && measureLeft.count === 0);
   const repeat = (await api(a, "/api/v1/records", "DELETE")).json;
-  check("重复清空成功且数量为零", repeat.ok === true && repeat.cleared.mealEntries === 0 && repeat.cleared.measurements === 0 && repeat.cleared.mealPhotos === 0 && repeat.cleared.supplementIntakes === 0 && repeat.cleared.workoutLogs === 0);
+  check("重复清空成功且数量为零", repeat.ok === true && repeat.cleared.mealEntries === 0 && repeat.cleared.measurements === 0 && repeat.cleared.mealPhotos === 0 && repeat.cleared.supplementIntakes === 0 && repeat.cleared.workoutLogs === 0 && repeat.cleared.periodEntries === 0 && repeat.cleared.periodLogs === 0);
   check("清空后个人资料页正常渲染", (await api(a, "/profile")).status === 200);
   console.log(`\n${passed} 项 MySQL 集成检查通过。`);
 } finally {

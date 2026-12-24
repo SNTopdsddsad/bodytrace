@@ -3,7 +3,9 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { randomUUID } from "node:crypto";
 import ts from "typescript";
+import { z } from "zod";
 import * as accountDeletionLib from "../../src/lib/account-deletion.ts";
+import * as dateLib from "../../src/lib/date.ts";
 import { normalizeMainlandPhoneNumber } from "../../src/lib/phone-number.ts";
 
 export function loadTs(relativePath, modules, globals = {}) {
@@ -57,6 +59,9 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
     ]),
     energyConsent: tableKey("energyConsent", ["userId", "revision", "syncId", "version"]),
     dailyEnergy: tableKey("dailyEnergy", ["userId"]),
+    periodProfile: tableKey("periodProfile", ["userId", "enabled", "revision", "updatedAt"]),
+    periodEntry: tableKey("periodEntry", ["userId", "id", "startDate", "endDate", "createdAt", "updatedAt"]),
+    periodLog: tableKey("periodLog", ["userId", "date", "feelings", "flow", "note", "updatedAt"]),
     session: tableKey("session", ["id", "userId", "token"]),
     account: tableKey("account", ["id", "userId", "providerId", "accountId", "refreshToken"]),
     verification: tableKey("verification", ["id", "identifier", "value", "expiresAt"]),
@@ -66,6 +71,9 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
     user: (initial.users ?? []).map((u) => ({ ...u })),
     energyConsent: initial.energyConsent ?? [],
     dailyEnergy: initial.dailyEnergy ?? [],
+    periodProfile: (initial.periodProfile ?? []).map((p) => ({ ...p })),
+    periodEntry: (initial.periodEntry ?? []).map((e) => ({ ...e })),
+    periodLog: (initial.periodLog ?? []).map((l) => ({ ...l })),
     session: (initial.sessions ?? []).map((s) => ({ ...s })),
     account: (initial.accounts ?? []).map((a) => ({ ...a })),
     verification: (initial.verifications ?? []).map((v) => ({ ...v })),
@@ -82,6 +90,8 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
 
   const drizzleStubs = {
     eq: (col, val) => (row) => row[col] === val,
+    inArray: (col, vals) => (row) => vals.includes(row[col]),
+    asc: (col) => col,
     isNull: (col) => (row) => row[col] == null,
     isNotNull: (col) => (row) => row[col] != null,
     lte: (col, val) => (row) => row[col] instanceof Date && row[col].getTime() <= val.getTime(),
@@ -98,6 +108,7 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
       select(shape) {
         let rows = [];
         let predicate = () => true;
+        let orderCols = [];
         const query = {
           from(tbl) {
             rows = store[tbl.__table];
@@ -107,27 +118,48 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
             if (pred) predicate = pred;
             return query;
           },
+          orderBy(...cols) {
+            orderCols = cols;
+            return query;
+          },
           for(mode) {
             if (mode === "update") lockCount++;
             return query;
           },
           then(resolve, reject) {
-            const matched = rows.filter(predicate).map((row) => {
+            const matched = rows.filter(predicate);
+            if (orderCols.length > 0) {
+              matched.sort((a, b) => {
+                for (const col of orderCols) {
+                  const av = String(a[col] ?? "");
+                  const bv = String(b[col] ?? "");
+                  if (av !== bv) return av.localeCompare(bv);
+                }
+                return 0;
+              });
+            }
+            const projected = matched.map((row) => {
               if (!shape) return { ...row };
               return Object.fromEntries(Object.entries(shape).map(([k, col]) => [k, row[col]]));
             });
-            return Promise.resolve(matched).then(resolve, reject);
+            return Promise.resolve(projected).then(resolve, reject);
           },
         };
         return query;
       },
       insert(tbl) {
-        return { async values(row) {
+        return { async values(input) {
           const rows = store[tbl.__table];
-          if (row.id && rows.some(existing => existing.id === row.id)) {
-            throw new Error("重复主键", { cause: { code: "ER_DUP_ENTRY" } });
+          const items = Array.isArray(input) ? input : [input];
+          for (const row of items) {
+            if (row.id && tbl.__table !== "periodEntry" && rows.some(existing => existing.id === row.id)) {
+              throw new Error("重复主键", { cause: { code: "ER_DUP_ENTRY" } });
+            }
+            if (tbl.__table === "periodEntry" && rows.some(existing => existing.userId === row.userId && (existing.id === row.id || existing.startDate === row.startDate))) {
+              throw new Error("重复主键", { cause: { code: "ER_DUP_ENTRY" } });
+            }
+            rows.push({ ...row });
           }
-          rows.push({ ...row });
         } };
       },
       update(tbl) {
@@ -202,8 +234,19 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
     "./energy-consent": consent,
     "./meals": {},
   });
+  const periodLib = loadTs("../src/lib/period.ts", {
+    zod: { z },
+    "./date": dateLib,
+  });
+  const periodService = loadTs("../src/services/period.ts", {
+    "drizzle-orm": drizzleStubs,
+    "@/db": { db },
+    "@/db/schema": schema,
+    "@/lib/date": dateLib,
+    "@/lib/period": periodLib,
+  });
   return {
-    store, schema, db, drizzleStubs, accountService, energyService,
+    store, schema, db, drizzleStubs, accountService, energyService, periodService,
     getLockCount: () => lockCount, inTransaction: () => transactions > 0,
   };
 }

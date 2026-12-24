@@ -19,6 +19,9 @@ import {
   account,
   dailyEnergy,
   energyConsent,
+  periodEntry,
+  periodLog,
+  periodProfile,
   session,
   user,
   verification,
@@ -171,6 +174,9 @@ async function archiveLockedUserInTx(
   await tx.delete(session).where(eq(session.userId, row.id));
   await tx.delete(energyConsent).where(eq(energyConsent.userId, row.id));
   await tx.delete(dailyEnergy).where(eq(dailyEnergy.userId, row.id));
+  await tx.delete(periodLog).where(eq(periodLog.userId, row.id));
+  await tx.delete(periodEntry).where(eq(periodEntry.userId, row.id));
+  await tx.delete(periodProfile).where(eq(periodProfile.userId, row.id));
   await collectAppleTokens(tx, row.id, tokens);
   await tx.delete(account).where(eq(account.userId, row.id));
   // identifier 上建有 verification_identifier_idx，前缀范围扫描不会锁住 sms-login:* 验证码行。

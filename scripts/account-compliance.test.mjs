@@ -67,6 +67,9 @@ test("申请注销立即锁用户、吊销全部会话并保留所有业务记�
     ],
     energyConsent: [{ userId: "user-1", revision: 4, syncId: randomUUID() }, { userId: "user-2" }],
     dailyEnergy: [{ userId: "user-1" }],
+    periodProfile: [{ userId: "user-1", enabled: true, revision: 2 }],
+    periodEntry: [{ userId: "user-1", id: randomUUID(), startDate: "2026-12-01", endDate: "2026-12-05" }],
+    periodLog: [{ userId: "user-1", date: "2026-12-01", feelings: ["cramps"], flow: "medium", note: "测试" }],
     mealEntries: [{ id: "meal-1", userId: "user-1", name: "鸡胸肉" }],
     mealPhotos: [{ id: "photo-1", userId: "user-1", objectKey: "cos/main.webp" }],
     measurements: [{ id: "m-1", userId: "user-1", kind: "weight", value: "68.50" }],
@@ -100,6 +103,9 @@ test("申请注销立即锁用户、吊销全部会话并保留所有业务记�
   assert.equal(store.energyConsent[0].revision, 6);
   assert.deepEqual(store.energyConsent[1], { userId: "user-2" });
   assert.equal(store.dailyEnergy.length, 1);
+  assert.equal(store.periodProfile.length, 1);
+  assert.equal(store.periodEntry.length, 1);
+  assert.equal(store.periodLog.length, 1);
 
   // P1 #1 回归：若并发登录与注销竞态在 7 天冷静期内残留一条 session 行，isSessionUserActive 必须拒绝并清除该残留会话
   store.session.push({ id: "s-race", userId: "user-1", token: "tok-race" });
@@ -180,6 +186,9 @@ test("满 7 天未登录惰性封存：释放手机号与邮箱、清除认证�
       { id: "sms-login:active", identifier: "sms-login:active", value: "{\"codeHash\":\"aa\",\"attempts\":0}" },
     ],
     dailyEnergy: [{ userId: "old-phone-user" }, { userId: "other" }],
+    periodProfile: [{ userId: "old-phone-user", enabled: true, revision: 1 }, { userId: "other", enabled: true, revision: 1 }],
+    periodEntry: [{ userId: "old-phone-user", id: randomUUID(), startDate: "2026-11-01", endDate: "2026-11-05" }, { userId: "other", id: randomUUID(), startDate: "2026-11-01", endDate: "2026-11-04" }],
+    periodLog: [{ userId: "old-phone-user", date: "2026-11-01", feelings: ["well"], flow: "light", note: "" }, { userId: "other", date: "2026-11-01", feelings: ["well"], flow: "light", note: "" }],
     mealEntries: [{ id: "archived-meal", userId: "old-phone-user", name: "历史燕麦" }],
   });
 
@@ -187,6 +196,9 @@ test("满 7 天未登录惰性封存：释放手机号与邮箱、清除认证�
   const archivedByPhone = await accountService.archiveExpiredAccountByPhone(" 13900139000 ", tDay8, spyUnbind);
   assert.equal(archivedByPhone, true);
   assert.deepEqual(store.dailyEnergy, [{ userId: "other" }]);
+  assert.deepEqual(store.periodProfile.map((r) => r.userId), ["other"]);
+  assert.deepEqual(store.periodEntry.map((r) => r.userId), ["other"]);
+  assert.deepEqual(store.periodLog.map((r) => r.userId), ["other"]);
 
   const archivedPhoneUser = store.user.find((u) => u.id === "old-phone-user");
   assert.equal(archivedPhoneUser.deletedAt.toISOString(), tDay8.toISOString());
@@ -632,10 +644,10 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
   assert.ok(migrationSql.includes("user_deletion_lifecycle_idx"), "0018 迁移须包含用户注销生命周期索引");
   const payload = await response.json();
 
-  assert.equal(payload.updatedAt, "2026-12-18");
+  assert.equal(payload.updatedAt, "2026-12-24");
   assert.equal(payload.privacy.effectiveDate, "2026-12-09");
-  assert.equal(payload.privacy.updatedAt, "2026-12-18");
-  assert.equal(payload.terms.updatedAt, "2026-12-18");
+  assert.equal(payload.privacy.updatedAt, "2026-12-24");
+  assert.equal(payload.terms.updatedAt, "2026-12-24");
   assert.equal(payload.operatorName, "BodyTrace（aigcwe.com）");
   assert.equal(payload.contactEmail, "xuwudi404@outlook.com");
   assert.equal(payload.privacy.title, "BodyTrace 隐私政策");
@@ -659,6 +671,8 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
     "收缩压",
     "每日补剂打卡",
     "力量训练",
+    "生理期记录（可选）",
+    "绝不与「饭搭子」共享",
     "云端 AI 营养估算与食品标签识别隐私说明",
     "EXIF",
     "即用即焚",
@@ -740,11 +754,19 @@ test("无需再次登录，到期批处理只清除已满七天的账号授权�
     id: String(i), email: "test" + i + "@example.org", deletedAt: null, deletionRequestedAt,
   }));
   const { store, accountService } = createFakeAccountDb({
-    users, energyConsent: users.map(u => ({ userId: u.id })), dailyEnergy: users.map(u => ({ userId: u.id })),
+    users,
+    energyConsent: users.map(u => ({ userId: u.id })),
+    dailyEnergy: users.map(u => ({ userId: u.id })),
+    periodProfile: users.map(u => ({ userId: u.id, enabled: true, revision: 1 })),
+    periodEntry: users.map(u => ({ userId: u.id, id: randomUUID(), startDate: "2026-12-01", endDate: null })),
+    periodLog: users.map(u => ({ userId: u.id, date: "2026-12-01", feelings: ["tired"], flow: "light", note: "" })),
   });
   assert.equal(await accountService.archiveAllExpiredAccounts(now), 1);
   assert.deepEqual(store.dailyEnergy.map(r => r.userId), ["1", "2"]);
   assert.deepEqual(store.energyConsent.map(r => r.userId), ["1", "2"]);
+  assert.deepEqual(store.periodProfile.map(r => r.userId), ["1", "2"]);
+  assert.deepEqual(store.periodEntry.map(r => r.userId), ["1", "2"]);
+  assert.deepEqual(store.periodLog.map(r => r.userId), ["1", "2"]);
   assert.equal(await accountService.archiveAllExpiredAccounts(now), 0);
 });
 
