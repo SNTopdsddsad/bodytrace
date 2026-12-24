@@ -1,7 +1,7 @@
 /** 合规与原生登录测试共用的内存表和模块加载器，不访问应用数据库。 */
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
-import { randomUUID } from "node:crypto";
+import { randomUUID, randomBytes, createHash } from "node:crypto";
 import ts from "typescript";
 import { z } from "zod";
 import * as accountDeletionLib from "../../src/lib/account-deletion.ts";
@@ -38,7 +38,7 @@ export function loadTs(relativePath, modules, globals = {}) {
   return exports;
 }
 
-export function createFakeAccountDb(initial = {}, apple = {}) {
+export function createFakeAccountDb(initial = {}, apple = {}, cos = {}) {
   const tableKey = (name, cols) => ({
     __table: name,
     ...Object.fromEntries(cols.map((c) => [c, c])),
@@ -57,6 +57,17 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
       "deletionRestoredAt",
       "updatedAt",
     ]),
+    userEntitlement: tableKey("userEntitlement", ["userId"]),
+    sandboxUserEntitlement: tableKey("sandboxUserEntitlement", ["userId"]),
+    detachedApplePurchase: tableKey("detachedApplePurchase", ["ledger", "originalTransactionId"]),
+    deletionReceipt: tableKey("deletionReceipt", ["userId", "digest", "effectiveAt", "expiresAt", "status"]),
+    accountCleanup: tableKey("accountCleanup", ["id", "kind", "payload", "receiptDigest", "nextAttemptAt"]),
+    mealPhoto: tableKey("mealPhoto", ["userId", "objectKey", "thumbKey"]),
+    aiRuntimeConfig: tableKey("aiRuntimeConfig", ["updatedBy"]),
+    appleSubscription: tableKey("appleSubscription", ["userId", "purchaseDate", "status", "detachedAt"]),
+    sandboxAppleSubscription: tableKey("sandboxAppleSubscription", ["userId", "purchaseDate", "status", "detachedAt"]),
+    subscriptionEvent: tableKey("subscriptionEvent", ["userId", "source", "eventType", "createdAt"]),
+    sandboxSubscriptionEvent: tableKey("sandboxSubscriptionEvent", ["userId", "source", "eventType", "createdAt"]),
     energyConsent: tableKey("energyConsent", ["userId", "revision", "syncId", "version"]),
     dailyEnergy: tableKey("dailyEnergy", ["userId"]),
     periodProfile: tableKey("periodProfile", ["userId", "enabled", "revision", "updatedAt"]),
@@ -69,6 +80,17 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
 
   const store = {
     user: (initial.users ?? []).map((u) => ({ ...u })),
+    userEntitlement: initial.userEntitlement ?? [],
+    sandboxUserEntitlement: initial.sandboxUserEntitlement ?? [],
+    detachedApplePurchase: [],
+    deletionReceipt: [],
+    accountCleanup: [],
+    mealPhoto: (initial.mealPhotos ?? []).map(row => ({ ...row })),
+    aiRuntimeConfig: initial.aiRuntimeConfig ?? [],
+    appleSubscription: initial.appleSubscription ?? [],
+    sandboxAppleSubscription: initial.sandboxAppleSubscription ?? [],
+    subscriptionEvent: initial.subscriptionEvent ?? [],
+    sandboxSubscriptionEvent: initial.sandboxSubscriptionEvent ?? [],
     energyConsent: initial.energyConsent ?? [],
     dailyEnergy: initial.dailyEnergy ?? [],
     periodProfile: (initial.periodProfile ?? []).map((p) => ({ ...p })),
@@ -92,6 +114,8 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
     eq: (col, val) => (row) => row[col] === val,
     inArray: (col, vals) => (row) => vals.includes(row[col]),
     asc: (col) => col,
+    desc: (col) => ({ desc: col }),
+    ne: (col, val) => (row) => row[col] !== val,
     isNull: (col) => (row) => row[col] == null,
     isNotNull: (col) => (row) => row[col] != null,
     lte: (col, val) => (row) => row[col] instanceof Date && row[col].getTime() <= val.getTime(),
@@ -109,6 +133,7 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
         let rows = [];
         let predicate = () => true;
         let orderCols = [];
+        let limit;
         const query = {
           from(tbl) {
             rows = store[tbl.__table];
@@ -122,6 +147,10 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
             orderCols = cols;
             return query;
           },
+          limit(n) {
+            limit = n;
+            return query;
+          },
           for(mode) {
             if (mode === "update") lockCount++;
             return query;
@@ -131,6 +160,7 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
             if (orderCols.length > 0) {
               matched.sort((a, b) => {
                 for (const col of orderCols) {
+                  if (col.desc) return b[col.desc] - a[col.desc];
                   const av = String(a[col] ?? "");
                   const bv = String(b[col] ?? "");
                   if (av !== bv) return av.localeCompare(bv);
@@ -138,7 +168,7 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
                 return 0;
               });
             }
-            const projected = matched.map((row) => {
+            const projected = matched.slice(0, limit).map((row) => {
               if (!shape) return { ...row };
               return Object.fromEntries(Object.entries(shape).map(([k, col]) => [k, row[col]]));
             });
@@ -185,6 +215,21 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
             const arr = store[tbl.__table];
             const kept = arr.filter((row) => !(pred ? pred(row) : true));
             const affectedRows = arr.length - kept.length;
+            if (tbl.__table === "user") {
+              // 模拟 schema 定义的用户外键，真实 MySQL 级联另由独立集成脚本验证。
+              for (const { id } of arr.filter(pred)) {
+                for (const key of ["session", "account", "mealPhoto", "userEntitlement", "sandboxUserEntitlement", "energyConsent", "dailyEnergy",
+                  "periodProfile", "periodEntry", "periodLog"]) {
+                  store[key] = store[key].filter(row => row.userId !== id);
+                }
+                for (const key of Object.keys(store.business ?? {})) {
+                  store.business[key] = store.business[key].filter(row => row.userId !== id);
+                }
+                for (const key of ["appleSubscription", "sandboxAppleSubscription", "subscriptionEvent", "sandboxSubscriptionEvent"]) {
+                  for (const row of store[key]) if (row.userId === id) row.userId = null;
+                }
+              }
+            }
             store[tbl.__table] = kept;
             return [{ affectedRows }];
           },
@@ -215,7 +260,17 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
     "drizzle-orm": drizzleStubs,
     "@/db/schema": schema,
   });
+  const purge = loadTs("../src/services/account-purge.ts", {
+    "node:crypto": { createHash, randomBytes, randomUUID },
+    "drizzle-orm": drizzleStubs,
+    "@/db": { db },
+    "@/db/schema": schema,
+    "@/lib/apple-signin": apple,
+    "@/lib/cos": cos,
+    "@/lib/apple-store": { appleAccountToken: () => "mock-token" },
+  });
   const accountService = loadTs("../src/services/account.ts", {
+    "./account-purge": purge,
     "./buddy": { unbindBuddyAndRevokeDevicesInTx: async () => ({ exBuddyUserId: null, linkId: null }) },
     "./energy-consent": consent,
     "drizzle-orm": drizzleStubs,
@@ -246,7 +301,7 @@ export function createFakeAccountDb(initial = {}, apple = {}) {
     "@/lib/period": periodLib,
   });
   return {
-    store, schema, db, drizzleStubs, accountService, energyService, periodService,
+    store, schema, db, drizzleStubs, accountService, purge, energyService, periodService,
     getLockCount: () => lockCount, inTransaction: () => transactions > 0,
   };
 }

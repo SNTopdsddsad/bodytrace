@@ -116,8 +116,9 @@ export function selectAppleChain(chains: AppleChain[], now: Date, currentId?: st
 }
 
 /** 两个签名入口均限制实收字节数，兼容系统回调的分块传输。 */
-export async function readAppleRequest(request: Request): Promise<unknown> {
-  const limit = 272 * 1024;
+export async function readAppleRequest(request: Request, operation: "verify" | "webhook" = "webhook"): Promise<unknown> {
+  // 客户端恢复最多携带交易、续期与应用三份 128 KiB JWS，另留 JSON 封装空间。
+  const limit = (operation === "verify" ? 400 : 272) * 1024;
   const oversized = () => Response.json({ error: "商店请求体过大" }, { status: 413 });
   if (Number(request.headers.get("content-length")) > limit) return oversized();
   const reader = request.body?.getReader();

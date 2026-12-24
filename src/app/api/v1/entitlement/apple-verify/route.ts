@@ -15,7 +15,7 @@ export async function POST(request: Request) {
   const session = await requireSession(request);
   if (!session) return unauthorized();
 
-  const body = await readAppleRequest(request);
+  const body = await readAppleRequest(request, "verify");
   if (body instanceof Response) return body;
   const parsed = appleVerifyInputSchema.safeParse(body);
   if (!parsed.success) return invalidBody(parsed.error);

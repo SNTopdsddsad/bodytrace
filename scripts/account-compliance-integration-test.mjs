@@ -1,6 +1,6 @@
-// 账号 7 天冷静期注销、自动恢复、期满封存/号码释放与公开协议路由的端到端 MySQL 集成测试。
+// 账号 7 天冷静期注销、自动恢复、期满删除/号码释放与公开协议路由的端到端 MySQL 集成测试。
 import assert from "node:assert/strict";
-import { createHmac, randomInt, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomInt, randomUUID } from "node:crypto";
 import { startLocalTestApp } from "./lib/local-test-app.mjs";
 
 let passed = 0;
@@ -15,6 +15,10 @@ const app = await startLocalTestApp({ smsMock: true });
 const createdUserIds = new Set();
 const phones = new Set();
 const emails = new Set();
+const receipts = new Set();
+const photo = randomUUID();
+const receiptDigest = token => createHash("sha256").update(token).digest("hex");
+const status = bearer => api("/api/v1/account/deletion-status", { bearer, includeOrigin: false });
 const hmac = (value) => createHmac("sha256", app.smsRateLimitSecret).update(value).digest("hex");
 const digest = (value) => hmac(value).slice(0, 56);
 const sourceKey = `ip:${digest("shared")}`;
@@ -129,6 +133,9 @@ try {
     delRes.status === 200 && delRes.json?.ok === true && delRes.json?.graceDays === 7,
   );
 
+  receipts.add(receiptDigest(delRes.json.deletionReceipt));
+  assert.equal((await status(delRes.json.deletionReceipt)).json.status, "pending");
+  assert.equal((await status(firstLogin.token)).status, 404);
   const afterDel = await api("/api/v1/profile", {
     bearer: firstLogin.token,
     includeOrigin: false,
@@ -137,6 +144,7 @@ try {
 
   const restoredLogin = await loginWithPhone(phone);
   check("7 天冷静期内同手机号重新登录恢复原 user.id", restoredLogin.id === firstLogin.id);
+  assert.equal((await status(delRes.json.deletionReceipt)).json.status, "cancelled");
   const restoredProfile = await api("/api/v1/profile", {
     bearer: restoredLogin.token,
     includeOrigin: false,
@@ -152,13 +160,21 @@ try {
       restoredFoods.json?.foods?.length === 1,
   );
 
-  // 3. 满 7 天未登录惰性封存并释放手机号，重新登录创建全新隔离 user.id
+  // 3. 满 7 天未登录惰性删除并释放手机号，重新登录创建全新隔离 user.id
   const delAgain = await api("/api/v1/account", {
     method: "DELETE",
     bearer: restoredLogin.token,
     includeOrigin: false,
   });
   assert.equal(delAgain.status, 200);
+  const secondDigest = receiptDigest(delAgain.json.deletionReceipt);
+  receipts.add(secondDigest);
+  // 仅模拟数据库引用，不向 COS 上传真实对象。
+  await app.pool.execute(
+    "INSERT INTO bodytrace_meal_photo (id,user_id,date,meal_type,object_key,thumb_key,mime_type,byte_size,width,height,position,deleted_at) " +
+      "VALUES (?,?,CURRENT_DATE,'body',?,?,'image/webp',100,4,4,0,UTC_TIMESTAMP(3))",
+    [photo, firstLogin.id, photo + ".webp", photo + "_thumb.webp"],
+  );
   await app.pool.execute(
     "UPDATE bodytrace_user SET deletion_requested_at = DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 8 DAY) WHERE id = ?",
     [firstLogin.id],
@@ -170,21 +186,24 @@ try {
     bearer: brandNewLogin.token,
     includeOrigin: false,
   });
-  check("新账号完全隔离，无法读取已封存旧账号的私人数据", newFoods.status === 200 && newFoods.json?.foods?.length === 0);
+  check("新账号完全隔离，无法读取已删除旧账号的私人数据", newFoods.status === 200 && newFoods.json?.foods?.length === 0);
 
-  const [[archivedRow]] = await app.pool.execute(
-    "SELECT deleted_at, phone_number, email FROM bodytrace_user WHERE id = ?",
-    [firstLogin.id],
+  for (const [table, key] of [
+    ["user", "id"], ["session", "user_id"], ["account", "user_id"], ["food", "user_id"],
+    ["meal_photo", "user_id"], ["energy_consent", "user_id"],
+  ]) {
+    const [rows] = await app.pool.execute("SELECT 1 FROM bodytrace_" + table + " WHERE " + key + " = ?", [firstLogin.id]);
+    check("旧账号已从 " + table + " 删除", rows.length === 0);
+  }
+  const [jobs] = await app.pool.execute(
+    "SELECT payload FROM bodytrace_account_cleanup WHERE receipt_digest = ? AND kind='cos'", [secondDigest],
   );
-  check(
-    "旧账号标记 deleted_at 并释放原手机号与邮箱",
-    archivedRow.deleted_at !== null &&
-      archivedRow.phone_number !== phone &&
-      String(archivedRow.phone_number).includes("__deleted_") &&
-      archivedRow.email === `deleted+${firstLogin.id}@deleted.bodytrace.invalid`,
-  );
+  assert.deepEqual(jobs.map(row => row.payload).sort(), [photo + ".webp", photo + "_thumb.webp"]);
+  assert.equal((await status(delAgain.json.deletionReceipt)).json.status, "processing");
+  await app.pool.execute("DELETE FROM bodytrace_account_cleanup WHERE receipt_digest=?", [secondDigest]);
+  assert.equal((await status(delAgain.json.deletionReceipt)).json.status, "completed");
 
-  // 4. 邮箱账号同样支持满 7 天封存与释放
+  // 4. 邮箱账号同样支持满 7 天删除与释放
   const email = `cancel_${randomUUID()}@bodytrace.dev`;
   const password = "CancelFlow2026!";
   emails.add(email);
@@ -199,7 +218,9 @@ try {
     .getSetCookie()
     .map((v) => v.split(";")[0])
     .join("; ");
-  assert.equal((await api("/api/v1/account", { method: "DELETE", cookie: emailCookie })).status, 200);
+  const emailDelete = await api("/api/v1/account", { method: "DELETE", cookie: emailCookie });
+  assert.equal(emailDelete.status, 200);
+  receipts.add(receiptDigest(emailDelete.json.deletionReceipt));
   await app.pool.execute(
     "UPDATE bodytrace_user SET deletion_requested_at = DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 8 DAY) WHERE id = ?",
     [emailUserId],
@@ -208,7 +229,7 @@ try {
     method: "POST",
     body: { email, password },
   });
-  check("满 7 天后旧邮箱密码登录被拒绝且触发封存释放", expiredEmailSignIn.status === 401);
+  check("满 7 天后旧邮箱密码登录被拒绝且触发删除释放", expiredEmailSignIn.status === 401);
   const reSignup = await api("/api/auth/sign-up/email", {
     method: "POST",
     body: { name: "全新同邮箱账号", email, password },
@@ -223,6 +244,10 @@ try {
     await app.stop();
   } finally {
     try {
+      for (const hash of receipts) {
+        await app.pool.execute("DELETE FROM bodytrace_account_cleanup WHERE receipt_digest=?", [hash]);
+        await app.pool.execute("DELETE FROM bodytrace_deletion_receipt WHERE digest=?", [hash]);
+      }
       for (const uid of createdUserIds) {
         if (uid) await app.pool.execute("DELETE FROM bodytrace_user WHERE id = ?", [uid]);
       }

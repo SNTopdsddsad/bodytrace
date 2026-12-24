@@ -1,6 +1,6 @@
 // 在隔离 MySQL 中复核真实事务。商店凭证由内存测试证书签发，绝不向真实模型或 Apple 发请求。
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { require as requireTs } from "tsx/cjs/api";
 import { createMySqlPool } from "../src/db/connection.ts";
 import { startLocalTestApp } from "./lib/local-test-app.mjs";
@@ -12,6 +12,8 @@ const { drizzle } = requireTs("drizzle-orm/mysql2", import.meta.url);
 const db = drizzle(concurrent);
 const emails = [];
 const noticeId = randomUUID();
+const restoreOrder = BigInt("0x" + randomBytes(12).toString("hex")).toString();
+let restoreDigest;
 const firstId = BigInt("0x" + randomBytes(12).toString("hex")).toString();
 const run = async (query, args) => (await pool.execute(query, args))[0];
 
@@ -63,7 +65,8 @@ try {
   const signed = { signedTransactionInfo: sign(tx), signedRenewalInfo: sign(renew) };
   // 模拟商店信任根只在当前测试的 VM 中生效。实际 HTTP 入口必须拒绝该证书。
   await api(a, "/api/v1/entitlement/apple-verify", "POST", signed, 400);
-  await assert.rejects(service.verifyApplePurchaseForUser(b.id, sid, signed), { code: "SUBSCRIPTION_BOUND_TO_OTHER_ACCOUNT" });
+  const [{ id: sidB }] = await run("SELECT id FROM bodytrace_session WHERE user_id = ?", [b.id]);
+  await assert.rejects(service.verifyApplePurchaseForUser(b.id, sidB, signed), { code: "SUBSCRIPTION_BOUND_TO_OTHER_ACCOUNT" });
   const sandbox = createAppleHarness(db, { APPLE_STORE_ENVIRONMENT: "Sandbox" });
   const sandboxTx = appleFixtures(a.id, "Sandbox", firstId).tx;
   await assert.rejects(sandbox.service.verifyApplePurchaseForUser(a.id, sid, {
@@ -143,10 +146,51 @@ try {
   assert.equal(await service.setAiConsentStatus(a.id, sid, grant, revision), null);
   await assert.rejects(claim(), { code: "SESSION_EXPIRED", httpStatus: 401 });
   console.log("过期登录不能恢复同意或补单");
+
+  // 用独立样本走 HTTP 申请、锁内删除和两名真实会话同时恢复，确保同一原始单只能归一人。
+  const oldOwner = await signup();
+  const other = await signup();
+  const [{ id: oldSid }] = await run("SELECT id FROM bodytrace_session WHERE user_id=?", [oldOwner.id]);
+  const [{ id: sidOther }] = await run("SELECT id FROM bodytrace_session WHERE user_id=?", [other.id]);
+  const purchase = {
+    ...appleFixtures(oldOwner.id, "Production", restoreOrder).tx,
+    appTransactionId: "711111", inAppOwnershipType: "PURCHASED",
+  };
+  const signedTransactionInfo = sign(purchase);
+  await service.verifyApplePurchaseForUser(oldOwner.id, oldSid, { signedTransactionInfo });
+  const deletion = await api(oldOwner, "/api/v1/account", "DELETE", undefined, 200);
+  restoreDigest = createHash("sha256").update(deletion.deletionReceipt).digest("hex");
+  await run("UPDATE bodytrace_user SET deletion_requested_at=DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 8 DAY) WHERE id=?", [oldOwner.id]);
+  const { archiveExpiredAccountById } = requireTs("../src/services/account.ts", import.meta.url);
+  assert.equal(await archiveExpiredAccountById(oldOwner.id), true);
+  const [chain] = await run("SELECT detached_at,user_id FROM bodytrace_apple_subscription WHERE original_transaction_id=?", [restoreOrder]);
+  assert.equal(chain.user_id, null);
+  assert.ok(chain.detached_at);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(Date.now() > new Date(chain.detached_at).getTime(), "数据库须以 UTC 毫秒回读删除时间");
+  const signedAppTransaction = sign({
+    receiptType: "Production", bundleId: purchase.bundleId, receiptCreationDate: Date.now(),
+    appTransactionId: purchase.appTransactionId,
+  });
+  const compete = (id, sessionId) => service.verifyApplePurchaseForUser(id, sessionId, {
+    signedTransactionInfo, restoreAfterDeletion: true, signedAppTransaction,
+  });
+  const race = await Promise.allSettled([compete(b.id, sidB), compete(other.id, sidOther)]);
+  assert.equal(race.filter(result => result.status === "fulfilled").length, 1);
+  const winner = race.find(result => result.status === "fulfilled").value;
+  assert.equal(winner.appleTransaction.recorded, true);
+  assert.deepEqual([...winner.restoredOriginalTransactionIds], [restoreOrder]);
+  assert.equal(race.find(result => result.status === "rejected").reason.httpStatus, 409);
+  console.log("账号删除后双会话竞争恢复只有一个持有人");
+
 } finally {
   try { await stop(); } finally {
     try {
       await concurrent.end();
+      if (globalThis.bodytraceMySqlPool) await globalThis.bodytraceMySqlPool.end();
+      if (restoreDigest) await run("DELETE FROM bodytrace_deletion_receipt WHERE digest=?", [restoreDigest]);
+      await run("DELETE FROM bodytrace_subscription_event WHERE external_event_id=?", ["apple_tx:" + restoreOrder]);
+      await run("DELETE FROM bodytrace_apple_subscription WHERE original_transaction_id=?", [restoreOrder]);
       // 清理只匹配本轮随机编号与合成邮箱，避免外键置空后残留样本账本。
       for (const email of emails) {
         const [owner] = await run("SELECT id FROM bodytrace_user WHERE email=?", [email]);

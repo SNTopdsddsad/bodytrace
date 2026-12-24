@@ -1822,7 +1822,7 @@ registry.registerPath({
   tags: ["数据管理"],
   summary: "申请注销当前账号（7 天冷静期）",
   description:
-    "支持网页 Cookie（需可信 Origin）与移动 App Authorization: Bearer <token>（无需 Origin）。在用户行锁事务内记录 deletionRequestedAt、清除 deletionRestoredAt，解除饭搭子关系、撤销关联设备的推送和小组件令牌，并立即删除该用户全部 session 会话，所有旧令牌立刻失效返回 401；不删除饮食记录、餐次照片/COS 对象、食物库、身体指标、补剂或力量训练历史数据。提交后立即向 Apple 申请吊销已保存的刷新令牌，成功后仅清空令牌并保留 Apple 身份绑定，期满封存时对残留令牌再尝试一次。仅注销申请后 7 天内重新发起的 Apple、手机号或邮箱登录可恢复账号。恢复与新会话在同一事务内提交，成功后记录 deletionRestoredAt。满 7 天未登录将正式封存旧账号、释放原手机号与邮箱，后续再用同一 Apple 账号或号码登录将创建全新独立账号。",
+    "支持网页 Cookie（需可信 Origin）与移动 App Bearer 会话。所有会话失效，解除饭搭子绑定并向 Apple 申请吊销授权。冷静期内重新登录可在同一事务恢复账号。满 168 小时后删除账号和个人记录，清理所有照片和缩略图，失败的外部清理将重试。30 天内凭回执查询进度。注销不会取消 App Store 自动续订。",
   responses: {
     "200": {
       description: "已受理注销申请并进入 7 天冷静期",
@@ -1833,6 +1833,8 @@ registry.registerPath({
             graceDays: z.literal(7),
             deletionRequestedAt: dateTime,
             effectiveAt: dateTime,
+            deletionReceipt: z.string().regex(/^[a-zA-Z0-9_-]{43}$/),
+            receiptExpiresAt: dateTime,
           }),
         },
       },
@@ -1883,6 +1885,24 @@ const privateHeaders = {
 function privateReply(description: string, schema: z.ZodType) {
   return { ...jsonReply(description, schema), headers: privateHeaders };
 }
+
+registry.registerPath({
+  method: "get",
+  path: "/api/v1/account/deletion-status",
+  operationId: "getDeletionStatus",
+  tags: ["数据管理"],
+  summary: "凭注销回执查询处理进度",
+  description: "仅凭 Authorization: Bearer <deletionReceipt> 查询。有效期为提交后 30 天，禁止通过 URL 或 Cookie 传递。",
+  security: [{ deletionReceipt: [] }],
+  responses: {
+    "200": privateReply("注销进度，不含个人信息", z.object({
+      status: z.enum(["pending", "processing", "cancelled", "completed"]),
+      effectiveAt: dateTime, receiptExpiresAt: dateTime,
+    })),
+    "404": privateReply("回执缺失、无效或已过期", ApiError),
+    "503": privateReply("查询服务不可用", ApiError),
+  },
+});
 
 const serviceError = registry.register(
   "ServiceError",
@@ -1947,6 +1967,7 @@ const storeHeaders = z.object({
 });
 const entitlementSnapshot = registry.register("EntitlementSnapshot", z.object({
   storeEnvironment: z.enum(appleStoreEnvironments),
+  restoredOriginalTransactionIds: z.array(z.string()).describe("仅本人本账本注销后已恢复的原始交易号，退款后也保留以核对回收。"),
   entitlement: z.object({
     isPro: z.boolean(),
     plan: z.enum(entitlementPlans),
@@ -2019,12 +2040,12 @@ registry.registerPath({
   operationId: "verifyApplePurchase",
   tags: ["会员权益与订阅"],
   summary: "核验 StoreKit 2 购买或恢复交易",
-  description: "提交 Apple 签名的交易 JWS。交易内 appAccountToken 必须属于当前用户。可附签名续订信息及用于核对的商品编号。事务内复核账号与会话。仅当 appleTransaction 与本次待处理交易一致且 recorded=true 时才可调用 finish()，不能只依据 200 或当前权益。",
+  description: "提交 Apple 签名的交易 JWS。普通订单的 appAccountToken 须属于当前用户。原账号删除后，仅用户主动恢复时提供 restoreAfterDeletion=true 与 15 分钟内新签发的 signedAppTransaction，校验同一 appTransactionId 与有效订单。已恢复链允许本人凭原令牌补单。正文上限 400 KiB。可附签名续订信息及用于核对的商品编号。事务内复核账号与会话。仅当 appleTransaction 与本次待处理交易一致且 recorded=true 时才可调用 finish()，不能只依据 200 或当前权益。",
   request: { headers: storeHeaders, body: jsonBody(appleVerifyInputSchema) },
   responses: {
     "200": privateReply("权益快照和已确认入账的交易回执", appleVerification),
     "422": privateReply("已验签的交易未确认入账，保留待处理订单", z.object({
-      code: z.literal("APPLE_TRANSACTION_NOT_RECORDED"), error: z.string(),
+      code: z.enum(["APPLE_TRANSACTION_NOT_RECORDED", "APPLE_RESTORE_PROOF_REQUIRED", "APPLE_RESTORE_NOT_ACTIVE"]), error: z.string(),
     })),
     "401": jsonReply("未登录或身份无效。事务内发现退出、会话过期或已申请注销时返回 SESSION_EXPIRED。", serviceError),
     ...appleErrors,
@@ -2615,6 +2636,9 @@ registry.registerComponent("securitySchemes", "widgetToken", {
   name: "X-Widget-Token",
   description: "仅用于搭子小组件接口。须与有效的原登记会话、账号和设备一致。",
 });
+registry.registerComponent("securitySchemes", "deletionReceipt", {
+  type: "http", scheme: "bearer", description: "仅查询注销进度的随机回执，不能用于登录。",
+});
 registry.registerComponent("securitySchemes", "bearerAuth", {
   type: "http",
   scheme: "bearer",
@@ -2634,7 +2658,7 @@ const doc = generator.generateDocument({
       "## 通用约定",
       "",
       "- 业务接口前缀 /api/v1，认证接口前缀 /api/auth（better-auth 托管）。",
-      "- 除公开接口、Apple 签名通知和受限小组件接口外，业务接口需登录：网页走 cookie 会话（写请求还需携带可信 Origin）；App 登录后携带 Authorization: Bearer <token>（登录响应中的 token）。",
+      "- 除公开接口、注销回执查询、Apple 签名通知和受限小组件接口外，业务接口需登录：网页走 cookie 会话（写请求还需携带可信 Origin）；App 登录后携带 Authorization: Bearer <token>（登录响应中的 token）。",
       "- 响应 JSON 为 camelCase，业务数据包在语义键里（{ foods }、{ entry } 等）。",
       "- /api/v1 业务错误包含 { error: 说明 }，部分接口附 code，状态码见各接口；404 表示不存在或不属于当前用户，不泄露其存在。",
       "- /api/auth 错误为 { code, message }。",

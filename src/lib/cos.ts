@@ -181,11 +181,11 @@ export async function putMealPhotoObjects(
   }
 }
 
-/** 删除是尽力而为：调用方在数据库事务提交后调用，失败只记录日志由清理脚本兜底。 */
-export async function deleteMealPhotoObjects(keys: string[]): Promise<void> {
+/** 注销清理须逐个确认，普通照片操作仍由调用方决定失败后的处理。 */
+export async function deleteMealPhotoObjects(keys: string[], requireConfirmation = false): Promise<void> {
   const unique = [...new Set(keys.filter(Boolean))];
   if (unique.length === 0) return;
-  if (!isPhotoStorageConfigured()) return;
+  if (!requireConfirmation && !isPhotoStorageConfigured()) return;
 
   const { bucket, region } = getOptions();
   const cos = getClient();
@@ -195,9 +195,14 @@ export async function deleteMealPhotoObjects(keys: string[]): Promise<void> {
       Bucket: bucket,
       Region: region,
       Objects: chunk.map((Key) => ({ Key })),
+      Quiet: false,
     });
     if (result.Error?.length) {
       throw new PhotoStorageError(`有 ${result.Error.length} 个照片对象删除失败`);
+    }
+    if (requireConfirmation) {
+      const deleted = new Set(result.Deleted?.map(item => item.Key));
+      if (chunk.some(key => !deleted.has(key))) throw new PhotoStorageError("部分照片对象缺少删除回执");
     }
   }
 }

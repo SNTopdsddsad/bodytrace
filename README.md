@@ -82,7 +82,7 @@ npm run dev         # 打开 http://localhost:3000
 
 原生客户端向 `POST /api/auth/apple/native` 提交 Apple 凭据和原始随机数，详见 [API 参考](docs/BodyTrace_API_Reference.md#post-apiauthapplenative)。按 Apple 用户标识独立建号，同邮箱不合并。上线前按 `.env.example` 配置 `APPLE_BUNDLE_ID`、`APPLE_SIGNIN_KEY_ID`、`APPLE_SIGNIN_TEAM_ID`（可回退 `APNS_TEAM_ID`）和 Sign in with Apple 专用私钥（`APPLE_SIGNIN_PRIVATE_KEY` 或 `APPLE_SIGNIN_PRIVATE_KEY_PATH`）。生产环境缺少换码配置或私钥文件不可读时，Apple 登录返回 503。仅开发和测试环境可在未配置换码时只验签登录，此时无法获取及吊销刷新令牌。
 
-刷新令牌用 `AI_CONFIG_ENCRYPTION_KEY` 或回退的 `BETTER_AUTH_SECRET` 加密保存，主密钥变更前需迁移已有密文。注销提交后立即向 Apple 申请吊销，保留绑定供 7 天内重新授权恢复。手机号、邮箱和 Apple 登录均须在注销申请后重新发起，只有新会话写入成功才会恢复账号。期满封存时对残留令牌再尝试一次并释放绑定。无需新增数据库迁移。
+刷新令牌用 `AI_CONFIG_ENCRYPTION_KEY` 或回退的 `BETTER_AUTH_SECRET` 加密保存，主密钥变更前需迁移已有密文。注销提交后立即向 Apple 申请吊销，保留绑定供 7 天内重新授权恢复。手机号、邮箱和 Apple 登录均须在注销申请后重新发起，只有新会话写入成功才会恢复账号。期满删除时释放绑定，对残留令牌建立持久化吊销任务。请先应用 0029 迁移。
 
 ### 阿里云短信登录配置
 
@@ -132,11 +132,24 @@ RAM 最小发送权限为 `dysms:SendSms`（资源 `*`）；使用 STS 临时凭
 
 通过 `GET /api/v1/energy?from=YYYY-MM-DD&to=YYYY-MM-DD` 查询个人逐日收支和区间汇总。详见 [API 参考](docs/BodyTrace_API_Reference.md)。运行 `npm run test:energy` 验证校准与缺失值规则，`npm run test:mysql` 在隔离库中验证授权、跨账号隔离、重放、改餐、暂停、删除与清空。
 
-### 注销到期清理
+### 注销到期删除与恢复购买（0029）
 
-上线时在一台常驻的 Node.js 生产实例上配置 `BODYTRACE_ARCHIVE_EXPIRED=1` 并重启。务必先备份目标库并应用 0021 迁移。该实例启动后立即检查，此后每轮结束一小时后再次检查。任务复用注销事务，只封存申请已满 168 小时且未恢复的账号，删除其能量汇总与授权记录，释放手机号和邮箱。单个账号清理失败会记录不含个人信息的错误，下一轮重试。多实例部署只在一台开启，确保该实例持续运行并监控失败日志。
+1. 部署前核对目标库、访问控制和可恢复备份，暂停旧版写入，按序运行 `npm run db:migrate` 至 [0029](drizzle/mysql/0029_account_purge_restore.sql)。迁移仅新增表和可空字段，不回填或删除历史账号。核对所有用户外键已按历史迁移建好，新建表为 InnoDB 和 utf8mb4_bin，日期按 UTC 毫秒存储。再发布后端、协议与 iOS 客户端。更新反向代理，允许 Apple 验签接口 400 KiB 正文，禁止记录授权头、回执、请求体和签名。
+2. 一台常驻 Node.js 生产实例需配置 `BODYTRACE_ARCHIVE_EXPIRED=1`，并具备正确的 COS 删除权限、Apple 登录签名配置与原令牌加密密钥。该实例启动时检查，之后每轮结束一小时再检查。开发、构建或未启用时只有认证入口触发数据库删除，不能代替无人登录时的删除与外部重试。
+3. 申请后立即退出全部设备，7 天内重新登录可撤销。到期后每个账号独立事务，删除用户、密码重置凭据和所有关联业务数据，保留去关联的 Apple 交易链及退款审计。COS 所有原图、缩略图（含旧身材照和软删除行）及残留的加密 Apple 刷新令牌先写入清理队列，事务提交后异步处理。每轮最多 20 批，每批 500 个任务。领取后进程中断、缺少配置、远端部分失败均不会提前结案，30 分钟后可再领取。按下方查询监控积压，连续失败时核对桶、权限、加密密钥与网络，禁止手动清空任务。确认对象存储的版本管理、备份过期和 CDN 缓存设置与删除政策相符。
+4. 回执在申请后 30 天失效，用户重登取消或删除完成后移除用户关联。后续以原 App Store 账号在新账号主动“恢复购买”，仅验证仍有效的订阅或未撤销的终身买断，详见 [API 参考](docs/BodyTrace_API_Reference.md#删除原账号后恢复购买)。保留原 Apple 交易令牌以核对后续续订和退款。系统不主动改写 Apple 令牌；同一原始订单出现不同令牌时拒绝自动认领。旧系统缺少可比对的 Apple 应用交易标识时请刷新凭证，仍无法核验则转人工支持。不得只凭订单号、截图或手机号改绑。
+5. 上线前运行 `npm run test:compliance`、`node --test scripts/apple-signin.test.mjs`、`npm run test:apple-store` 和 `npm run test:openapi`。在隔离 MySQL 另跑 `npm run test:account-integration` 与 `npm run test:store-consent-integration`，复核真实外键、回执、事务回滚和并发认领。再用独立测试桶和 Apple 沙盒验证部分删除失败、重启、重装、同人恢复、退款与通知重投。服务端离线核对 Apple 签名和本地账本，务必监控漏送的退款通知。
 
-未配置此开关时仅在认证等操作触发时检查过期账号，长期不再登录的账号可能无法及时清理。开发服务器和构建阶段不启动定时任务。
+```sql
+SELECT kind, COUNT(*) AS pending, MIN(next_attempt_at) AS earliest_due
+FROM bodytrace_account_cleanup GROUP BY kind;
+SELECT COUNT(*) AS overdue FROM bodytrace_user
+WHERE deleted_at IS NULL AND deletion_requested_at <= UTC_TIMESTAMP(3) - INTERVAL 7 DAY;
+```
+
+#### 历史封存账号的显式回填
+
+旧版本 `deleted_at IS NOT NULL` 的账号不会被自动删除。上线前先审核历史范围和备份策略；在受控维护环境核对目标与执行权限，运行 `npm run db:purge-archived` 仅预览最早的 100 个已封存账号。脚本显示库名、封存时间范围、数量和本批摘要，不输出用户资料。审核通过后运行 `npm run db:purge-archived -- --apply=<本批摘要>`（替换含尖括号的占位符）。摘要绑定目标实例、库名、用户与封存时间。目标或批次变化时停止；每个账号在锁内再次核对，逐个提交。发生中断时重新预览余下批次。逐批核验至无剩余，最后核对外部任务清空。该操作不可撤销，不在迁移、启动或普通登录时自动执行。旧版仅存 Apple 权益快照的，保留去关联的原始单号、令牌标记和必要账期信息，直到双签名核验后建立完整交易链。
 
 ### 饭搭子餐照与纸条（0024）
 
@@ -313,7 +326,7 @@ npm run db:migrate     # 应用已审查的 MySQL 迁移
 
 # 用 pm2 守护进程（或写个 systemd unit / Dockerfile 都行）
 npm i -g pm2
-# 完成 0021 迁移后在指定的一台常驻实例上启用到期封存
+# 完成 0029 迁移后在指定的一台常驻实例上启用到期删除和外部重试
 BODYTRACE_ARCHIVE_EXPIRED=1 pm2 start "npm run start" --name bodytrace
 ```
 

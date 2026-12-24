@@ -44,6 +44,7 @@
     "db:migrate": "drizzle-kit migrate",
     "db:push": "drizzle-kit push",
     "db:import-reference": "node scripts/import-food-reference.mjs",
+    "db:purge-archived": "tsx --env-file-if-exists=.env scripts/purge-archived-accounts.ts",
     "db:cleanup-photos": "node scripts/cleanup-meal-photos.mjs",
     "docs:api": "tsx --env-file-if-exists=.env scripts/generate-openapi.ts"
   },

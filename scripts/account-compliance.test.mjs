@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { createFakeAccountDb, loadTs } from "./lib/account-test-db.mjs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import * as accountDeletionLib from "../src/lib/account-deletion.ts";
 import * as legalLib from "../src/lib/legal.ts";
 import { normalizeMainlandPhoneNumber } from "../src/lib/phone-number.ts";
 
-test("7 天冷静期时间边界、手机号与邮箱脱敏释放满足列长度与唯一性约束", () => {
+test("7 天冷静期精确到毫秒，期满立即停止恢复", () => {
   const t0 = new Date("2026-12-09T14:00:00.000Z");
   const effective = accountDeletionLib.computeAccountDeletionEffectiveAt(t0);
   assert.equal(effective.toISOString(), "2026-12-16T14:00:00.000Z");
@@ -24,18 +24,6 @@ test("7 天冷静期时间边界、手机号与邮箱脱敏释放满足列长度
   assert.equal(accountDeletionLib.isAccountDeletionExpired(t0, exact7Days), true);
   assert.equal(accountDeletionLib.isAccountDeletionWithinGrace(t0, exact7Days, almost7Days), false);
 
-  const archivedPhoneA = accountDeletionLib.buildArchivedPhoneNumber("+8613800138000", "user_alpha_123456", exact7Days);
-  const archivedPhoneB = accountDeletionLib.buildArchivedPhoneNumber("+8613800138000", "user_bravo_654321", exact7Days);
-  assert.ok(archivedPhoneA.startsWith("+8613800138000__deleted_"));
-  assert.ok(archivedPhoneA.length <= 64, "脱敏手机号必须适配 varchar(64)");
-  assert.notEqual(archivedPhoneA, archivedPhoneB, "同秒封存不同 userId 不得发生唯一索引冲突");
-  assert.equal(normalizeMainlandPhoneNumber(archivedPhoneA), null, "脱敏后的号码不再占用合法大陆手机号");
-
-  const longId = "u".repeat(250);
-  const archivedEmail = accountDeletionLib.buildArchivedEmail(longId);
-  assert.ok(archivedEmail.startsWith("deleted+"));
-  assert.ok(archivedEmail.endsWith("@deleted.bodytrace.invalid"));
-  assert.ok(archivedEmail.length <= 255, "脱敏邮箱必须适配 varchar(255)");
 });
 
 test("申请注销立即锁用户、吊销全部会话并保留所有业务记录；7 天内重新登录自动撤销注销并记录 deletionRestoredAt", async () => {
@@ -78,7 +66,10 @@ test("申请注销立即锁用户、吊销全部会话并保留所有业务记�
   });
 
   const result = await accountService.requestAccountDeletion("user-1", tRequest);
+  assert.match(result.deletionReceipt, /^[a-zA-Z0-9_-]{43}$/);
   assert.deepEqual({ ...result }, {
+    deletionReceipt: result.deletionReceipt,
+    receiptExpiresAt: "2027-01-08T10:00:00.000Z",
     ok: true,
     graceDays: 7,
     deletionRequestedAt: "2026-12-09T10:00:00.000Z",
@@ -138,7 +129,7 @@ test("申请注销立即锁用户、吊销全部会话并保留所有业务记�
   assert.equal(await accountService.createLoginSession("user-1", { startedAt: tRequest }, assert.fail), null);
 });
 
-test("满 7 天未登录惰性封存：释放手机号与邮箱、清除认证凭据、调用社交解绑钩子，并拒绝过期会话", async () => {
+test("满 7 天未登录惰性删除：释放手机号与邮箱、清除认证凭据、调用社交解绑钩子，并拒绝过期会话", async () => {
   const tRequest = new Date("2026-12-01T08:00:00.000Z");
   const tDay8 = new Date("2026-12-09T08:00:01.000Z");
   const unboundUsers = [];
@@ -192,7 +183,7 @@ test("满 7 天未登录惰性封存：释放手机号与邮箱、清除认证�
     mealEntries: [{ id: "archived-meal", userId: "old-phone-user", name: "历史燕麦" }],
   });
 
-  // 手机号入口惰性封存（支持 11 位与 +86 输入）
+  // 手机号入口惰性删除（支持 11 位与 +86 输入）
   const archivedByPhone = await accountService.archiveExpiredAccountByPhone(" 13900139000 ", tDay8, spyUnbind);
   assert.equal(archivedByPhone, true);
   assert.deepEqual(store.dailyEnergy, [{ userId: "other" }]);
@@ -200,20 +191,13 @@ test("满 7 天未登录惰性封存：释放手机号与邮箱、清除认证�
   assert.deepEqual(store.periodEntry.map((r) => r.userId), ["other"]);
   assert.deepEqual(store.periodLog.map((r) => r.userId), ["other"]);
 
-  const archivedPhoneUser = store.user.find((u) => u.id === "old-phone-user");
-  assert.equal(archivedPhoneUser.deletedAt.toISOString(), tDay8.toISOString());
-  assert.ok(archivedPhoneUser.phoneNumber.startsWith("+8613900139000__deleted_"));
-  assert.equal(archivedPhoneUser.phoneNumberVerified, false);
-  assert.equal(archivedPhoneUser.email, "deleted+old-phone-user@deleted.bodytrace.invalid");
-  assert.equal(store.user.some((u) => u.phoneNumber === "+8613900139000"), false, "原手机号已释放供新账号注册");
-  assert.equal(store.business.mealEntries.length, 1, "封存账号保留历史快照记录但已与原号码隔离");
+  assert.equal(store.user.some(u => u.id === "old-phone-user"), false);
+  assert.equal(store.business.mealEntries.length, 0, "原账号历史快照随账号删除");
 
-  // 过期会话守卫拒绝访问并顺带惰性封存邮箱账号
+  // 过期会话守卫拒绝访问并顺带惰性删除邮箱账号
   const sessionActive = await accountService.isSessionUserActive("old-email-user", tDay8, spyUnbind);
   assert.equal(sessionActive, false);
-  const archivedEmailUser = store.user.find((u) => u.id === "old-email-user");
-  assert.equal(archivedEmailUser.deletedAt.toISOString(), tDay8.toISOString());
-  assert.equal(archivedEmailUser.email, "deleted+old-email-user@deleted.bodytrace.invalid");
+  assert.equal(store.user.length, 0);
   assert.equal(store.session.length, 0, "所有过期会话均已清除");
   assert.equal(store.account.length, 0, "所有旧认证凭据均已清除");
   assert.deepEqual(store.verification.map((v) => v.id), ["sms-login:active"], "仅清理密码重置令牌，不误删新发送的登录验证码");
@@ -481,7 +465,7 @@ test("密码重置跨 7 天边界封存、受保护 /api/auth/* 会话拦截及�
     async (_tx, uid) => unbound.push(uid),
   );
   assert.equal(archived, true);
-  assert.equal(store.user[0].deletedAt.toISOString(), tAfter7Days.toISOString());
+  assert.equal(store.user.some(row => row.id === "reset-expired-user"), false);
   assert.equal(store.account.length, 0, "过期账号密码凭据已清除，后续 /reset-password 无法改密");
   assert.equal(store.verification.length, 0, "对应的 reset-password 令牌已同步清除");
   assert.deepEqual(unbound, ["reset-expired-user"]);
@@ -661,8 +645,10 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
     "xuwudi404@outlook.com",
     "通过 Apple 登录",
     "隐藏邮件地址",
-    "吊销授权令牌",
-    "重新授权登录",
+    "向 Apple 申请撤销授权",
+    "注销回执",
+    "云端照片及缩略图",
+    "无法恢复已删除的个人记录",
     "腾讯云对象存储（COS）",
     "U²-Netp",
     "Apple Vision",
@@ -689,6 +675,7 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
     "App Group",
     "BodyTrace Pro",
     "自动续订",
+    "本机会清除回执",
   ]) {
     assert.ok(fullPrivacyText.includes(keyword), `隐私政策必须准确披露: ${keyword}`);
   }
@@ -713,7 +700,7 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
 
   const privacyHtml = legalLib.renderStandaloneLegalHtml("privacy");
   const termsHtml = legalLib.renderStandaloneLegalHtml("terms");
-  assert.ok(privacyHtml.includes("隐藏邮件地址") && privacyHtml.includes("吊销授权令牌"));
+  assert.ok(privacyHtml.includes("隐藏邮件地址") && privacyHtml.includes("向 Apple 申请撤销授权"));
   assert.ok(termsHtml.includes("通过 Apple 登录"));
   assert.ok(privacyHtml.includes("云端 AI 营养估算与食品标签识别隐私说明"), "独立 privacy.html 须与单一数据源同步");
   assert.ok(termsHtml.includes("BodyTrace Pro 会员订阅规则"), "独立 terms.html 须与单一数据源同步");
@@ -770,7 +757,7 @@ test("无需再次登录，到期批处理只清除已满七天的账号授权�
   assert.equal(await accountService.archiveAllExpiredAccounts(now), 0);
 });
 
-test("封存任务启动时立即检查，失败后定时重试并且不重叠", async () => {
+test("删除任务启动时立即检查，失败后定时重试并且不重叠", async () => {
   const pending = [];
   const schedule = loadTs("../src/lib/account-archive-schedule.ts", {}, {
     setTimeout: (run, delay) => {
@@ -792,4 +779,196 @@ test("封存任务启动时立即检查，失败后定时重试并且不重叠",
   await pending.shift().run();
   assert.equal(calls, 2);
   assert.equal(pending.length, 1);
+});
+
+test("注销回执只按摘要查询，撤销、凭据丢失和到期后不泄露账号信息", async () => {
+  const { store, accountService, purge } = createFakeAccountDb({
+    users: [{ id: "receipt-owner", deletedAt: null, deletionRequestedAt: null }],
+  });
+  const when = new Date(Date.now() - 1000);
+  const result = await accountService.requestAccountDeletion("receipt-owner", when);
+  const { deletionReceipt, receiptExpiresAt, effectiveAt } = result;
+  assert.ok(!JSON.stringify(store).includes(deletionReceipt));
+  const route = loadTs("../src/app/api/v1/account/deletion-status/route.ts", { "@/services/account-purge": purge });
+  const query = headers => route.GET(new Request("https://example.test/api/v1/account/deletion-status", { headers }));
+  for (const headers of [{}, { cookie: deletionReceipt }, { authorization: "Bearer " + "x".repeat(43) }]) {
+    assert.equal((await query(headers)).status, 404);
+  }
+  const headers = { authorization: "Bearer " + deletionReceipt };
+  const res = await query(headers);
+  assert.equal(res.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await res.json(), { status: "pending", effectiveAt, receiptExpiresAt });
+  assert.equal((await purge.getDeletionStatus(deletionReceipt, new Date(effectiveAt))).status, "processing");
+  await accountService.createLoginSession("receipt-owner", { startedAt: new Date() }, async () => "ok");
+  assert.equal((await (await query(headers)).json()).status, "cancelled");
+  assert.equal(store.deletionReceipt[0].userId, null);
+  assert.equal(await purge.getDeletionStatus(deletionReceipt, new Date(receiptExpiresAt)), null);
+  await purge.runAccountCleanup(new Date(receiptExpiresAt));
+  assert.equal(store.deletionReceipt.length, 0);
+});
+
+test("登录触发期满删除，保留待重试原图、缩略图和授权任务，全部成功后回执才确认", async () => {
+  let configured = false;
+  let fail = true;
+  const removed = [];
+  let revocations = 0;
+  const { store, accountService, purge, inTransaction } = createFakeAccountDb({
+    users: [{ id: "old", deletedAt: null, deletionRequestedAt: null }, { id: "other", deletedAt: null }],
+    mealPhotos: [
+      { userId: "old", mealType: "body", objectKey: "original", thumbKey: "thumb" },
+      { userId: "old", deletedAt: new Date(), objectKey: "soft", thumbKey: "soft-thumb" },
+      { userId: "other", objectKey: "other", thumbKey: "other-thumb" },
+    ],
+    accounts: [{ id: "a", userId: "old", providerId: "apple", refreshToken: "cipher" }],
+    aiRuntimeConfig: [{ updatedBy: "old" }],
+    appleSubscription: [{ userId: "old", status: "active", purchaseDate: new Date(100) }],
+    sandboxAppleSubscription: [{ userId: "old", status: "active", purchaseDate: new Date(100) }],
+    subscriptionEvent: [
+      { userId: "old", source: "admin_grant", eventType: "ADMIN_REVOKE", createdAt: new Date(200) },
+      { userId: "old", source: "promo_code", externalEventId: "promo:EXAMPLE:old" },
+      { userId: "old", source: "app_store" },
+    ],
+  }, {
+    appleSignIn: { isConfigured: () => configured },
+    decryptAppleRefreshToken: cipher => { assert.equal(cipher, "cipher"); return "refresh"; },
+    revokeAppleRefreshToken: async () => { assert.equal(inTransaction(), false); revocations++; return !fail; },
+  }, {
+    isPhotoStorageConfigured: () => configured,
+    deleteMealPhotoObjects: async keys => {
+      assert.equal(inTransaction(), false);
+      if (fail) throw new Error("部分失败");
+      removed.push(...keys);
+    },
+  });
+  const { deletionReceipt, effectiveAt } = await accountService.requestAccountDeletion("old");
+  const expires = new Date(effectiveAt);
+  assert.equal(await accountService.archiveExpiredAccountById("old", expires), true);
+  assert.deepEqual(store.user.map(u => u.id), ["other"]);
+  assert.equal(store.account.length, 0);
+  assert.equal(store.deletionReceipt[0].userId, null);
+  assert.equal(store.aiRuntimeConfig[0].updatedBy, null);
+  assert.equal(store.appleSubscription[0].status, "revoked");
+  assert.equal(store.sandboxAppleSubscription[0].status, "active");
+  for (const chain of [store.appleSubscription[0], store.sandboxAppleSubscription[0]]) {
+    assert.equal(chain.userId, null);
+    assert.equal(chain.detachedAt.getTime(), expires.getTime());
+  }
+  assert.deepEqual(store.subscriptionEvent, [{ userId: null, source: "app_store" }]);
+  assert.equal(store.accountCleanup.length, 5);
+  assert.equal((await purge.getDeletionStatus(deletionReceipt, expires)).status, "processing");
+  await accountService.archiveAllExpiredAccounts(expires);
+  assert.equal(store.accountCleanup.length, 5);
+  configured = true;
+  await accountService.archiveAllExpiredAccounts(new Date(+expires + 3600_000));
+  assert.equal(store.accountCleanup.length, 5);
+  assert.equal(revocations, 1);
+  fail = false;
+  await accountService.archiveAllExpiredAccounts(new Date(+expires + 7200_000));
+  assert.equal(store.accountCleanup.length, 0);
+  assert.equal(revocations, 2);
+  assert.deepEqual(removed.sort(), ["original", "soft", "soft-thumb", "thumb"]);
+  assert.equal((await purge.getDeletionStatus(deletionReceipt, expires)).status, "completed");
+});
+
+test("外部删除入队或账号删除失败时事务整体回滚，历史封存仅经明确选择处理", async () => {
+  const archivedAt = new Date(1000);
+  const when = new Date();
+  const { store, accountService, schema } = createFakeAccountDb({
+    users: [
+      { id: "legacy", deletedAt: archivedAt, deletionRequestedAt: new Date(0) },
+      { id: "grace", deletedAt: null, deletionRequestedAt: when },
+      { id: "expired", deletedAt: null, deletionRequestedAt: new Date(0) },
+    ],
+    mealPhotos: [{ userId: "expired", objectKey: "key", thumbKey: "thumb" }],
+  });
+  await assert.rejects(accountService.archiveExpiredAccountById("expired", when, async tx => {
+    await tx.delete(schema.user).where(row => row.id === "expired");
+  }), /账号删除未完成/);
+  assert.equal(store.accountCleanup.length, 0);
+  assert.equal(store.mealPhoto.length, 1);
+  assert.equal(store.user.length, 3);
+  assert.equal(await accountService.archiveAllExpiredAccounts(when), 1);
+  assert.deepEqual(store.user.map(row => row.id), ["legacy", "grace"]);
+  assert.equal(await accountService.purgeLegacyAccount("grace", archivedAt), false);
+  assert.equal(await accountService.purgeLegacyAccount("legacy", new Date(2000)), false);
+  assert.equal(await accountService.purgeLegacyAccount("legacy", archivedAt), true);
+  assert.equal(await accountService.purgeLegacyAccount("legacy", archivedAt), false);
+  assert.deepEqual(store.user.map(row => row.id), ["grace"]);
+});
+
+test("COS 严格删除必须逐项收到确认，HTTP 成功但存在错误或缺失回执不能结案", async () => {
+  const env = {};
+  let result;
+  const { deleteMealPhotoObjects } = loadTs("../src/lib/cos.ts", {
+    "node:crypto": { randomUUID },
+    "cos-nodejs-sdk-v5": { default: class {
+      async deleteMultipleObject(input) {
+        assert.equal(input.Quiet, false);
+        return result;
+      }
+    } },
+  }, { process: { env } });
+  const remove = () => deleteMealPhotoObjects(["a", "b"], true);
+  await assert.rejects(remove(), /未配置/);
+  Object.assign(env, { COS_SECRET_ID: "id", COS_SECRET_KEY: "key", COS_BUCKET: "bucket", COS_REGION: "region" });
+  result = { Error: [{ Key: "b" }], Deleted: [{ Key: "a" }] };
+  await assert.rejects(remove(), /删除失败/);
+  result = { Deleted: [{ Key: "a" }, { Key: "a" }] };
+  await assert.rejects(remove(), /缺少删除回执/);
+  result = { Deleted: [{ Key: "b" }, { Key: "a" }] };
+  await remove();
+});
+
+test("只有旧版权益快照的账号删除后仅保留交易核验字段，不保留用户 ID", async () => {
+  const snapshot = {
+    userId: "legacy-owner", source: "app_store", status: "active", plan: "pro_lifetime",
+    externalSubId: "789", currentPeriodEnd: null, updatedAt: new Date(2000),
+  };
+  const { store, accountService } = createFakeAccountDb({
+    users: [{ id: "legacy-owner", deletedAt: new Date(5000) }],
+    userEntitlement: [{ ...snapshot }], sandboxUserEntitlement: [{ ...snapshot }],
+  });
+  assert.equal(await accountService.purgeLegacyAccount("legacy-owner", new Date(5000)), true);
+  assert.equal(store.userEntitlement.length + store.sandboxUserEntitlement.length, 0);
+  assert.deepEqual(store.detachedApplePurchase.map(row => row.ledger), ["primary", "sandbox"]);
+  assert.equal(JSON.stringify(store.detachedApplePurchase).includes("legacy-owner"), false);
+  assert.ok(store.detachedApplePurchase.every(row => row.originalTransactionId === "789" && row.detachedAt instanceof Date));
+});
+
+test("历史回填预览只读，目标或批次变化拒绝执行，显式核对后仅删除已封存账号", async () => {
+  const { db, store, schema, drizzleStubs, accountService } = createFakeAccountDb({
+    users: [
+      { id: "legacy-private", deletedAt: new Date(1000) },
+      { id: "other", deletedAt: null, deletionRequestedAt: new Date() },
+    ],
+  });
+  async function run(args = [], database = "synthetic_test") {
+    const ended = Promise.withResolvers();
+    const output = [];
+    const process = { argv: ["node", "script", ...args], exitCode: 0 };
+    loadTs("purge-archived-accounts.ts", {
+      "node:crypto": { createHash },
+      "drizzle-orm": drizzleStubs,
+      "@/db": { db: { ...db, $client: { end: ended.resolve } } },
+      "@/db/schema": schema,
+      "@/db/connection": { getMySqlConfig: () => ({ host: "test.invalid", port: 3307, database }) },
+      "@/services/account": accountService,
+    }, {
+      process,
+      console: { info: (...values) => output.push(values), error: (...values) => output.push(values) },
+    });
+    await ended.promise;
+    assert.ok(!JSON.stringify(output).includes("legacy-private"));
+    return { code: process.exitCode, digest: output[0]?.[1]?.digest };
+  }
+  const preview = await run();
+  assert.match(preview.digest, /^[a-f0-9]{64}$/);
+  const apply = ["--apply=" + preview.digest];
+  assert.equal((await run(["--apply"])).code, 1);
+  assert.equal((await run(apply, "different_test")).code, 1);
+  store.user[0].deletedAt = new Date(1001);
+  assert.equal((await run(apply)).code, 1);
+  assert.equal(store.user.length, 2);
+  assert.equal((await run(["--apply=" + (await run()).digest])).code, 0);
+  assert.deepEqual(store.user.map(row => row.id), ["other"]);
 });

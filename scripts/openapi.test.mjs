@@ -96,7 +96,7 @@ test("移动客户端契约保留号码约束、密码重置响应和可空字�
   assert.ok(document.components.schemas.Profile.properties.deletionRestoredAt.type.includes("null"));
   assert.deepEqual(
     new Set(responseSchema("/api/v1/account", "delete").required),
-    new Set(["ok", "graceDays", "deletionRequestedAt", "effectiveAt"]),
+    new Set(["ok", "graceDays", "deletionRequestedAt", "effectiveAt", "deletionReceipt", "receiptExpiresAt"]),
   );
   assert.deepEqual(
     new Set(responseSchema("/api/v1/legal", "get").required),
@@ -221,7 +221,13 @@ test("Apple 通知免用户会话，只有客户端验签在权益快照之外�
   assert.equal(transaction.properties.revoked.type, "boolean");
   assert.equal(transaction.properties.recorded.type, "boolean");
   assert.deepEqual(transaction.properties.recorded.enum, [true]);
-  assert.deepEqual(jsonResponse(verify, 422).properties.code.enum, ["APPLE_TRANSACTION_NOT_RECORDED"]);
+  assert.deepEqual(jsonResponse(verify, 422).properties.code.enum, [
+    "APPLE_TRANSACTION_NOT_RECORDED", "APPLE_RESTORE_PROOF_REQUIRED", "APPLE_RESTORE_NOT_ACTIVE",
+  ]);
+  const proof = verify.requestBody.content["application/json"].schema.properties;
+  assert.equal(proof.signedAppTransaction.type, "string");
+  assert.deepEqual(proof.restoreAfterDeletion.enum, [true]);
+  assert.deepEqual(document.paths["/api/v1/account/deletion-status"].get.security, [{ deletionReceipt: [] }]);
   assert.equal(webhook.responses[422], undefined);
   assert.match(verify.description, /recorded=true.*finish/);
   assert.deepEqual(verify.responses[200].headers["Cache-Control"].schema.enum, ["private, no-store"]);
@@ -231,7 +237,7 @@ test("Apple 通知免用户会话，只有客户端验签在权益快照之外�
   assert.equal(jsonResponse(verify, 401).$ref, "#/components/schemas/ServiceError");
   assert.equal(jsonResponse(webhook).properties.appleTransaction, undefined);
   assert.equal(webhook.responses[401], undefined);
-  assert.deepEqual(snapshot.required, ["storeEnvironment", "entitlement", "quotas", "limits", "aiConsentGranted"]);
+  assert.deepEqual(snapshot.required, ["storeEnvironment", "restoredOriginalTransactionIds", "entitlement", "quotas", "limits", "aiConsentGranted"]);
   assert.deepEqual(snapshot.properties.storeEnvironment.enum, ["Production", "Sandbox"]);
   for (const operation of [entitlement, verify]) {
     const header = operation.parameters.find(item => item.name === "X-BodyTrace-App-Transaction");

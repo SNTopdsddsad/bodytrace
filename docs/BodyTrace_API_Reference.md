@@ -590,7 +590,7 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 - 写入成功返回 `{saved, syncedAt}`，saved 为收到的日期数。无效输入返回 400，未登录返回 401，授权过期返回 409，写入失败返回 503。
 - `GET ?from=2026-12-01&to=2026-12-07` 按闭区间返回 `{from,to,days,summary}`，最多 366 天。起止相同为单日。每天返回 date、intakeKcal、activeKcal、basalKcal、basalSource（healthkit / estimated / null）、totalBurnedKcal、balanceKcal、steps、syncedAt（最近同步）、lastCompleteAt（最近完整跨日校准）、pending 和 included。摄入按已保存的饮食快照现算，删餐和补记立即生效。热量差为摄入减静息和活动消耗之和。今日静息取估算与实测较大值，往日优先实测。缺项用 null 表示。
 - 过午夜后，未校准的历史记录返回 pending 为 true，静息、总消耗和热量差为 null。summary 含 validDays、estimatedDays、intakeKcal、totalBurnedKcal、balanceKcal、averageBalanceKcal。只计跨日校准、有饮食记录且消耗可计算的日期（included），不保证三餐全部记完。零个有效日时能量值均为 null。今日仅预览。
-- `DELETE` 撤销授权并永久删除本人的全部云端能量汇总，返回空 syncId 和新 revision，保留饮食与其他记录。清空全部记录也会关闭同步并删除这些汇总。申请注销立即停传，冷静期内恢复后需重新同意，期满执行封存时删除汇总和授权版本。
+- `DELETE` 撤销授权并永久删除本人的全部云端能量汇总，返回空 syncId 和新 revision，保留饮食与其他记录。清空全部记录也会关闭同步并删除这些汇总。申请注销立即停传，冷静期内恢复后需重新同意，期满执行账号删除时清除汇总和授权版本。
 
 ## 每日目标（goals）
 
@@ -1129,6 +1129,7 @@ AI 处理前及后续关键步骤复核会话、授权和修订号。会话失�
 ```json
 {
   "storeEnvironment": "Production",
+  "restoredOriginalTransactionIds": [],
   "entitlement": {
     "isPro": false,
     "plan": "free",
@@ -1159,13 +1160,15 @@ AI 处理前及后续关键步骤复核会话、授权和修订号。会话失�
 
 ### POST /api/v1/entitlement/apple-verify
 
-iOS 客户端购买或恢复时提交 StoreKit 2 原始签名凭证。请求体为 JSON，凭证以原始 JWS 字符串提交。此接口与通知接口请求体上限为 272 KiB，超过返回 `413`。
+iOS 客户端购买或恢复时提交 StoreKit 2 原始签名凭证。请求体为 JSON，凭证以原始 JWS 字符串提交。此接口请求体上限为 400 KiB，通知接口为 272 KiB，超过返回 `413`。
 
 | 字段 | 必填 | 校验 |
 | --- | --- | --- |
 | `signedTransactionInfo` | 是 | Apple 签名交易，去除首尾空白后 10–131072 字符 |
 | `signedRenewalInfo` | 否 | 签名续订信息，长度同上，仅适用于周期方案 |
 | `productId` | 否 | 1–128 字符，须与已签名交易一致，仅用于核对 |
+| `restoreAfterDeletion` | 否 | 仅主动恢复已注销账号的有效购买时提交 `true` |
+| `signedAppTransaction` | 条件必填 | 仅与上述标记一起提交。用户主动恢复时用 `AppTransaction.refresh()` 取得的 Apple 原始 JWS，10–131072 字符 |
 
 - 服务端校验 ES256 签名、`x5c` 证书链、证书用途、受信任根及签发时刻的证书有效期。交易内 `bundleId` 必须匹配 `APPLE_BUNDLE_ID`（默认 `com.aigcwe.bodytrace`），交易及续订环境须与本次请求核实的商店环境一致，数据库主账本标记须与服务配置一致。
 - 服务端按 `APPLE_PRODUCT_*` 映射商品。默认月、年、终身依次为 `com.aigcwe.bodytrace.pro.monthly`、`com.aigcwe.bodytrace.pro.yearly`、`com.aigcwe.bodytrace.pro.lifetime`。周期交易类型为 `Auto-Renewable Subscription`，要求到期时间晚于购买时间。终身交易为 `Non-Consumable`，无到期时间。试用按已签名的 `FREE_TRIAL` 判断。
@@ -1173,6 +1176,13 @@ iOS 客户端购买或恢复时提交 StoreKit 2 原始签名凭证。请求体�
 - 提交续订 JWS 时，额外校验签名、原始交易号、商店环境、商品、签署时间及其中可能携带的账号令牌。`autoRenewStatus` 仅接受 `0` 或 `1`。重复提交旧交易不能覆盖较新的续订状态。未提供续订凭证不能推断自动续订已开启。
 - 客户端验签事务内复核账号与原会话。已退出、会话过期或已申请注销时返回 `401 SESSION_EXPIRED`。入口未通过登录校验时也会返回 `401`，可能仅有 `error`。
 - 请求体、签名、商品、应用标识或商店环境不符返回 `400`。商店配置、账本或服务暂时不可用返回 `503`。遇到 `503 APPLE_RENEWAL_PENDING` 或 `503 APPLE_REPLACEMENT_PENDING` 表示旧账期或改购退款仍待核对，保留待完成的交易并稍后重试。业务错误可附带 `code`，参数错误或服务故障可能仅有 `error`。
+
+#### 删除原账号后恢复购买
+
+1. 只在用户主动恢复、当前 StoreKit 本人有效交易仍带旧账号令牌时，提交上述两项附加字段。沙盒照常另带环境请求头。独立核验两份签名、包名、环境和一致的 [appTransactionId](https://developer.apple.com/documentation/storekit/apptransaction/apptransactionid)，要求 `inAppOwnershipType=PURCHASED`。新应用凭证的 `receiptCreationDate` 必须晚于最近一次删除，且在服务端当前时间前 15 分钟内。禁止记录或转发原始 JWS。
+2. 必须已完成原账号的数据库删除，所属账本能查到解绑的旧订单，原始交易号和交易令牌均须一致。有效账号、冷静期、历史封存未回填、未认领通知、已由其他账号恢复的订单均不得转移。兼容仅有原始单号和权益快照的旧账本，核对原账期或后续新购的有效凭证。交易必须仍有效，退款、撤销、被升级替代或已过期的订单不可恢复。原有人工授权和兑换码不转移。
+3. 服务端按当前持有人处理后续补单、续订和退款。已恢复的订单后续核验可只提交原交易凭证，无需再次提供应用凭证。查询和核验成功响应中的 `restoredOriginalTransactionIds` 仅含本人在当前账本已恢复的原始交易号。即使退款也保留，以识别旧令牌的回收交易。不得以该列表判断权益或跨账号、跨账本缓存。
+4. 凭证缺失、过旧或缺少可比对的应用交易标识返回 `422 APPLE_RESTORE_PROOF_REQUIRED`，提示重新连接原 App Store 账号并刷新有效购买。仍无法提供时联系支持核对，不接受截图、订单号或自报账号直接改绑。已失效交易返回 `422 APPLE_RESTORE_NOT_ACTIVE`。签名验证失败、商店环境不匹配返回 `400`，归属冲突返回 `409`。恢复不会关联或恢复历史业务数据，也不会替用户取消订阅。
 
 同一交易可重放。`200` 响应带 `Cache-Control: private, no-store`。响应体除 `GET /api/v1/entitlement` 的快照字段外，还必须包含顶层 `appleTransaction`。它描述本次请求内经服务端验签的交易，可能与当前提供权益的交易不同。权益查询与兑换接口不提供这一回执。
 
@@ -1268,7 +1278,9 @@ App Store Server Notifications V2 接收端点，不依赖用户登录会话，�
   "ok": true,
   "graceDays": 7,
   "deletionRequestedAt": "2026-12-09T14:00:00.000Z",
-  "effectiveAt": "2026-12-16T14:00:00.000Z"
+  "effectiveAt": "2026-12-16T14:00:00.000Z",
+  "deletionReceipt": "<43 位随机 base64url 凭据>",
+  "receiptExpiresAt": "2027-01-08T14:00:00.000Z"
 }
 ```
 
@@ -1276,9 +1288,25 @@ App Store Server Notifications V2 接收端点，不依赖用户登录会话，�
 
 - **立即登出与令牌吊销**：在 `bodytrace_user` 行锁事务内写入 `deletionRequestedAt = deletionRequestedAt ?? now`、清空 `deletionRestoredAt = null`，并硬删除该用户的全部 `bodytrace_session` 行，使所有设备上的 Bearer token 与 Cookie 立即返回 `401`；期间**不删除**饮食记录、餐次照片及 COS 对象、个人食物库、身体指标、补剂或力量训练历史记录。
 - **饭搭子和推送**：申请注销时在同一事务内解除配对，撤销本人及已绑定搭子的推送和小组件令牌。恢复登录不会恢复原配对，也不会自动恢复已撤销的设备令牌。
-- **Apple 授权吊销**：注销事务提交后立即使用已加密保存的刷新令牌向 Apple 申请吊销，超时 5 秒，不阻塞注销响应。成功仅清除该令牌，保留 `sub` 绑定。期满封存时对残留令牌在事务外再尝试一次。注销响应表示申请已受理，不能据此推断 Apple 侧吊销结果。
-- **7 天内重新登录自动恢复**。手机号、邮箱和 Apple 登录均以服务端收到登录请求的时间为准。仅当 `0 < startedAt - deletionRequestedAt < 7 天` 且账号尚未封存时允许恢复。注销前或同一毫秒发起的登录返回 401，须重新登录。会话写入、账号恢复及已有 Apple 绑定的令牌更新在同一事务内提交，写入失败时保留注销申请。恢复成功后清空 `deletionRequestedAt` 并写入 `deletionRestoredAt`。
-- **满 7 天惰性封存与号码/邮箱释放**：若 `now - deletionRequestedAt >= 7 天` 且 `deletedAt == null`，`requireSession` / `getSession` 直接拒绝访问（`401`），并在 Apple 登录、手机号发送/校验验证码、邮箱登录/注册/密码找回前先原子执行封存事务（`deletedAt = now`、将 `phoneNumber` 改写为脱敏封存标识并置 `phoneNumberVerified = false`、将 `email` 改写为 `deleted+<userId>@deleted.bodytrace.invalid`、清除 `session` 与 `account` 认证凭据、调用 `unbindUserSocialRelations` 解除关联绑定）。此后以同一 Apple 账号、手机号或邮箱再次登录时，将注册为全新的独立 `userId`，与已封存账号数据完全隔离。
+- **Apple 授权吊销**：注销事务提交后立即使用已加密保存的刷新令牌向 Apple 申请吊销，超时 5 秒，不阻塞注销响应。成功仅清除该令牌，保留 `sub` 绑定。期满删除时，对残留密文建立独立重试任务，成功后清除。注销响应表示申请已受理，不能据此推断 Apple 侧吊销结果。
+- **7 天内重新登录自动恢复**。手机号、邮箱和 Apple 登录均以服务端收到登录请求的时间为准。仅当 `0 < startedAt - deletionRequestedAt < 7 天` 且账号仍存在时允许恢复。注销前或同一毫秒发起的登录返回 401，须重新登录。会话写入、账号恢复及已有 Apple 绑定的令牌更新在同一事务内提交，写入失败时保留注销申请。恢复成功后清空 `deletionRequestedAt` 并写入 `deletionRestoredAt`。
+- **期满删除**。满 168 小时即停止恢复，认证入口或常驻定时任务按用户行锁删除账号、凭据和全部关联个人记录，释放手机号、邮箱和 Apple 登录绑定。主图、缩略图和失败的 Apple 授权吊销由持久任务重试。必要的交易和退款信息与原账号解除关联，再注册使用新账号。注销不会取消 App Store 自动续订。
+
+部署前完成 [0029 迁移](../drizzle/mysql/0029_account_purge_restore.sql)，在一台常驻生产实例配置 `BODYTRACE_ARCHIVE_EXPIRED=1` 并监控清理队列。历史已封存账号需使用 `npm run db:purge-archived` 审核批次后显式回填，详见 [部署和回填说明](../README.md#历史封存账号的显式回填)。
+
+### GET /api/v1/account/deletion-status
+
+只接受 `Authorization: Bearer <deletionReceipt>`，无需登录会话。注销回执是 32 字节随机值的 base64url 编码，服务端仅持久化摘要。并发申请保留首次截止时间，仅最后签发的回执有效。有效期为首次申请后 30 天，禁止放入 URL、Cookie、日志或分析事件。注销及进度响应均禁止缓存。
+
+```json
+{
+  "status": "processing",
+  "effectiveAt": "2026-12-16T14:00:00.000Z",
+  "receiptExpiresAt": "2027-01-08T14:00:00.000Z"
+}
+```
+
+`pending` 表示尚在冷静期，`processing` 表示已到期等待删除，或尚有外部删除任务，`cancelled` 表示重登撤销，`completed` 表示数据库删除和外部清理全部完成。回执缺失、无效或已过期统一返回 `404`。查询故障返回 `503`，不得视为删除成功。
 
 ## 合规与协议（legal）
 

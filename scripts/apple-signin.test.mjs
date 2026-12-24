@@ -446,7 +446,7 @@ test("并发邮箱唯一键冲突回滚后使用占位地址重建，预置食�
   assert.deepEqual(seeded, [res.body.user.id]);
 });
 
-test("注销提交后吊销且保留 sub，冷静期内重登恢复，满七天封存后同 sub 重建", async () => {
+test("注销提交后吊销且保留 sub，冷静期内重登恢复，满七天删除后同 sub 重建", async () => {
   const { login, store, accountService, revoked, remote, seeded } = makeApp();
   const claims = { email: "a@example.org", email_verified: true };
   const first = await login(claims);
@@ -468,15 +468,14 @@ test("注销提交后吊销且保留 sub，冷静期内重登恢复，满七天�
   const fresh = await login(claims);
   assert.notEqual(fresh.body.user.id, id);
   assert.equal(fresh.body.user.email, "a@example.org");
-  assert.ok(store.user[0].deletedAt instanceof Date);
-  assert.match(store.user[0].email, /@deleted\.bodytrace\.invalid$/);
+  assert.deepEqual(store.user.map(row => row.id), [fresh.body.user.id]);
   assert.equal(store.account.length, 1);
   assert.equal(store.account[0].userId, fresh.body.user.id);
   assert.deepEqual(seeded, [id, fresh.body.user.id]);
   assert.ok(remote.every(call => !call.locked));
 });
 
-test("吊销超时不阻塞注销，封存时对残留密文再尝试一次，所有网络调用均在事务外", async () => {
+test("吊销超时不阻塞注销，删除后重试残留密文，所有网络调用均在事务外", async () => {
   let timeout;
   const { login, store, accountService, revoked, remote } = makeApp({
     revoke: signal => new Promise((resolve, reject) => {
@@ -618,14 +617,15 @@ test("Apple 登录独立处理无邮箱的过期 sub、已封存的残留绑定�
   );
   const fresh = await login({ sub: "no-email" });
   assert.notEqual(fresh.body.user.id, "old-apple");
-  assert.ok(store.user[0].deletedAt instanceof Date);
+  assert.equal(store.user.some(row => row.id === "old-apple"), false);
   const restored = await login({ sub: "stale", email: "archived@example.org", email_verified: true });
   assert.notEqual(restored.body.user.id, "archived");
   assert.equal(restored.body.user.email, "archived@example.org");
   const independent = await login({ sub: "new", email: "Released@example.org", email_verified: true });
   assert.notEqual(independent.body.user.id, "old-email");
   assert.equal(independent.body.user.email, "released@example.org");
-  assert.ok(store.user[2].deletedAt instanceof Date);
+  assert.equal(store.user.some(row => row.id === "old-email"), false);
+  assert.ok(store.user.some(row => row.id === "archived"));
   assert.equal(store.account.length, 3);
   assert.ok(store.account.every(row => row.providerId === "apple" && row.id.startsWith("apple:")));
 });

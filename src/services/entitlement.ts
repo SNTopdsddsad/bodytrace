@@ -7,7 +7,7 @@
  * 3. 完整支持兑换码事务核销、试用期、账单宽限期（grace_period）、退款吊销（revoked）及跨账号防刷保护。
  */
 import { randomUUID, verify as cryptoVerify, X509Certificate } from "node:crypto";
-import { and, desc, eq, gt, isNull, like, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, like, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
@@ -15,6 +15,7 @@ import {
   session,
   appleSubscription,
   appleStoreLedger,
+  detachedApplePurchase,
   sandboxAppleSubscription,
   sandboxSubscriptionEvent,
   sandboxUserEntitlement,
@@ -52,6 +53,7 @@ export type EntitlementLimitsView = {
 
 export type EntitlementFullResponse = {
   storeEnvironment: StoreEnvironment;
+  restoredOriginalTransactionIds: string[];
   entitlement: EntitlementView;
   quotas: AiQuotasSnapshot;
   limits: EntitlementLimitsView;
@@ -286,14 +288,19 @@ export async function resolveUserEntitlement(
 export async function getEntitlementSnapshotForUser(
   userId: string, environment: StoreEnvironment = storeEnvironment(),
 ): Promise<EntitlementFullResponse> {
-  const [entitlement, consent] = await Promise.all([
+  const { appleSubscription: ledger } = appleTables(environment);
+  const [entitlement, consent, restored] = await Promise.all([
     resolveUserEntitlement(userId, environment),
     getAiConsentStatus(userId),
+    db.select({ id: ledger.originalTransactionId }).from(ledger)
+      .where(and(eq(ledger.userId, userId), eq(ledger.environment, environment), isNotNull(ledger.detachedAt))),
   ]);
   const quotas = await getAiQuotaSnapshot(userId, entitlement.isPro, { environment });
 
   return {
     storeEnvironment: environment,
+    // 退款后仍需识别旧 appAccountToken 的补单；此列表本身不代表会员有效。
+    restoredOriginalTransactionIds: restored.map(row => row.id).sort(),
     entitlement,
     quotas,
     limits: {
@@ -660,6 +667,10 @@ export const appleVerifyInputSchema = z.object({
   signedTransactionInfo: jws,
   signedRenewalInfo: jws.optional(),
   productId: product.optional(),
+  restoreAfterDeletion: z.literal(true).optional(),
+  signedAppTransaction: jws.optional(),
+}).refine(input => !input.signedAppTransaction || input.restoreAfterDeletion, {
+  message: "仅显式恢复购买时允许提供应用凭证",
 });
 
 export const appleWebhookBodySchema = z.object({ signedPayload: jws });
@@ -670,6 +681,8 @@ const storeKitTxSchema = z.object({
   productId: product,
   bundleId: z.string().optional(),
   appAccountToken: token,
+  appTransactionId: z.string().optional(),
+  isUpgraded: z.boolean().optional(),
   signedDate: appleTime,
   purchaseDate: appleTime,
   expiresDate: appleTime.optional(),
@@ -739,10 +752,47 @@ function validateRenewal(signed: string | undefined, tx: z.infer<typeof storeKit
   return renewal;
 }
 
+const restoreProofSchema = z.object({
+  receiptType: z.enum(["Sandbox", "Production"]),
+  receiptCreationDate: appleTime,
+  bundleId: z.string().min(1),
+  appTransactionId: z.string().min(1).max(191),
+});
+
+function rejectRestoreProof(): never {
+  throw new EntitlementError(
+    "无法确认购买归属，请重新连接购买时的 App Store 账号后恢复购买，或联系支持。",
+    "APPLE_RESTORE_PROOF_REQUIRED", 422,
+  );
+}
+
+function readRestoreProof(
+  input: VerificationInput, tx: z.infer<typeof storeKitTxSchema>, environment: StoreEnvironment,
+) {
+  if (!input.restoreAfterDeletion) return undefined;
+  if (!input.signedAppTransaction || tx.inAppOwnershipType !== "PURCHASED" || !tx.appTransactionId?.trim()) {
+    rejectRestoreProof();
+  }
+  const parsed = restoreProofSchema.safeParse(verifyStoreKitJws(input.signedAppTransaction, { appTransaction: true }));
+  if (!parsed.success) rejectRestoreProof();
+  const proof = parsed.data;
+  assertEnvironment(proof.receiptType, environment);
+  assertAppleBundleIdMatch({ actualBundleId: proof.bundleId, expectedBundleId: process.env.APPLE_BUNDLE_ID });
+  if (proof.appTransactionId !== tx.appTransactionId) rejectRestoreProof();
+  if (tx.isUpgraded || tx.revocationDate || (tx.expiresDate && tx.expiresDate <= Date.now())) {
+    rejectInactivePurchase();
+  }
+  return proof.receiptCreationDate;
+}
+
+function rejectInactivePurchase(): never {
+  throw new EntitlementError("该笔购买已失效或已被撤销，无法恢复。", "APPLE_RESTORE_NOT_ACTIVE", 422);
+}
+
 /** 客户端补单与通知共用证据解析。所有计费字段来自已验证的 Apple 凭证。 */
 function readAppleChain(
   input: VerificationInput, environment: StoreEnvironment, userId: string | null, notification?: Notification,
-): { chain: AppleChain; productId: string } {
+): { chain: AppleChain; productId: string; proofIssuedAt?: number } {
   const parsed = storeKitTxSchema.safeParse(verifyStoreKitJws(input.signedTransactionInfo));
   if (!parsed.success) {
     throw new EntitlementError("交易凭证字段不完整或缺少购买账号", "INVALID_TX_PAYLOAD", 400);
@@ -750,7 +800,9 @@ function readAppleChain(
   const tx = parsed.data;
   assertEnvironment(tx.environment, environment);
   assertAppleBundleIdMatch({ actualBundleId: tx.bundleId, expectedBundleId: process.env.APPLE_BUNDLE_ID });
-  if (userId !== null && (!userId.trim() || tx.appAccountToken !== appleAccountToken(userId))) rejectOwnership();
+  // 是否允许旧 appAccountToken 只能在锁定交易归属后判断。
+  if (userId !== null && !userId.trim()) rejectOwnership();
+  const proofIssuedAt = readRestoreProof(input, tx, environment);
   if (input.productId && input.productId !== tx.productId) {
     throw new EntitlementError("提交的商品标识与交易凭证不一致", "PRODUCT_ID_MISMATCH", 400);
   }
@@ -788,6 +840,7 @@ function readAppleChain(
   }
   const chain: AppleChain = {
     userId,
+    detachedAt: null,
     environment,
     appAccountToken: tx.appAccountToken,
     transactionId: tx.transactionId,
@@ -802,7 +855,7 @@ function readAppleChain(
     revocationDate: tx.revocationDate ? new Date(tx.revocationDate) : null,
     autoRenew: !lifetime && ACTIVE_ENTITLEMENT_STATUSES.has(status) && renewal?.autoRenewStatus === 1,
   };
-  return { chain, productId: tx.productId };
+  return { chain, productId: tx.productId, proofIssuedAt };
 }
 
 const supportedNotifications = new Set([
@@ -820,8 +873,26 @@ function retryable(error: unknown): boolean {
     ["ER_LOCK_DEADLOCK", "ER_LOCK_WAIT_TIMEOUT", "ER_DUP_ENTRY"].includes(String(cause.code));
 }
 
+function detachedPurchaseKey(chain: AppleChain) {
+  return and(
+    eq(detachedApplePurchase.ledger, chain.environment === storeEnvironment() ? "primary" : "sandbox"),
+    eq(detachedApplePurchase.originalTransactionId, chain.originalTransactionId),
+  );
+}
+
+/** 对没有已签名交易链的老快照，要求账期一致，或确认为同一原始订单的后续新购。 */
+function matchesDetachedSnapshot(row: typeof detachedApplePurchase.$inferSelect, incoming: AppleChain) {
+  const samePeriod = row.plan === incoming.plan &&
+    row.currentPeriodEnd?.getTime() === incoming.expiresDate?.getTime();
+  if (samePeriod && ACTIVE_ENTITLEMENT_STATUSES.has(row.status)) return true;
+  return row.plan !== "pro_lifetime" && incoming.plan !== "pro_lifetime" && row.currentPeriodEnd &&
+    incoming.expiresDate && incoming.expiresDate > row.currentPeriodEnd && incoming.purchaseDate > row.updatedAt;
+}
+
 /** 先找用户再加用户行锁，与兑换码、账号注销的顺序一致。加锁前后发生首次绑定则重试。 */
-async function lockAppleOwner(tx: AppleTransaction, incoming: AppleChain, sessionId?: string) {
+async function lockAppleOwner(
+  tx: AppleTransaction, incoming: AppleChain, sessionId?: string, proofIssuedAt?: number,
+) {
   const { appleSubscription, userEntitlement } = appleTables(incoming.environment);
   const { originalTransactionId: original, appAccountToken: account } = incoming;
   const onChain = eq(appleSubscription.originalTransactionId, original);
@@ -830,7 +901,6 @@ async function lockAppleOwner(tx: AppleTransaction, incoming: AppleChain, sessio
   const [legacyHint] = await tx.select({ userId: userEntitlement.userId }).from(userEntitlement).where(onLegacy);
   const userId = incoming.userId ?? hint?.userId ?? legacyHint?.userId ?? null;
   if (userId) {
-    if (account !== appleAccountToken(userId)) rejectOwnership();
     const [owner] = await tx.select({ deletedAt: user.deletedAt, deletionRequestedAt: user.deletionRequestedAt })
       .from(user).where(eq(user.id, userId)).for("update");
     // 客户端提交期间可能退出或申请注销。Apple 独立通知仍须在冷静期处理退款。
@@ -840,7 +910,10 @@ async function lockAppleOwner(tx: AppleTransaction, incoming: AppleChain, sessio
           .where(activeSessionForUser(userId, sessionId)).for("update")
         : [];
       if (!active) throw new EntitlementError("登录已失效，请重新登录", "SESSION_EXPIRED", 401);
-    } else if (!owner || owner.deletedAt) {
+    } else if (!owner) {
+      // 锁前看到旧持有人，等待用户行锁期间他可能刚完成删除。按最新链重读。
+      throw new OwnerChanged();
+    } else if (owner.deletedAt) {
       throw new EntitlementError("账号不存在", "USER_NOT_FOUND", 404);
     }
   }
@@ -851,6 +924,24 @@ async function lockAppleOwner(tx: AppleTransaction, incoming: AppleChain, sessio
   if ((legacy && legacy.userId !== userId) || (previous && (
       previous.environment !== incoming.environment || previous.appAccountToken !== account ||
       (previous.userId && previous.userId !== userId)))) rejectOwnership();
+  const [detached] = previous?.userId ? [] : await tx.select().from(detachedApplePurchase)
+    .where(detachedPurchaseKey(incoming)).for("update");
+  if (detached && detached.appAccountToken !== account) rejectOwnership();
+  const detachedAt = previous?.detachedAt ?? detached?.detachedAt ?? null;
+  if (userId) {
+    const alreadyRestored = previous?.detachedAt && previous.userId === userId;
+    if (detachedAt && !previous?.userId) {
+      // 从未绑定的通知、普通账号及冷静期账号不会进入此路径。再次注销会刷新时间下界。
+      if (!incoming.userId || !proofIssuedAt) rejectOwnership();
+      const now = Date.now();
+      if (detached && !matchesDetachedSnapshot(detached, incoming)) rejectInactivePurchase();
+      if (proofIssuedAt <= detachedAt.getTime() || proofIssuedAt > now || now - proofIssuedAt > 15 * 60_000) {
+        rejectRestoreProof();
+      }
+    } else if (!alreadyRestored && account !== appleAccountToken(userId)) {
+      rejectOwnership();
+    }
+  }
   const [existing] = await tx.select({ original: appleSubscription.originalTransactionId })
     .from(appleSubscription).where(eq(appleSubscription.transactionId, incoming.transactionId)).for("update");
   if (existing && existing.original !== original) rejectOwnership();
@@ -859,7 +950,7 @@ async function lockAppleOwner(tx: AppleTransaction, incoming: AppleChain, sessio
        previous.expiresDate?.getTime() !== incoming.expiresDate?.getTime())) {
     throw new EntitlementError("同一交易的静态字段不一致", "APPLE_TRANSACTION_MISMATCH", 400);
   }
-  return { previous, userId };
+  return { previous, userId, detachedAt, detached };
 }
 
 /** 历史库只有权益快照，无法从原始订单号推断当前交易号。只采信匹配账期或确证的新购。 */
@@ -922,7 +1013,7 @@ async function applyAppleChain(tx: AppleTransaction, incoming: AppleChain, previ
       ACTIVE_ENTITLEMENT_STATUSES.has(incoming.status)) {
     incoming.autoRenew = current.autoRenew;
   }
-  const next = { ...advanceAppleChain(previous, incoming, now), userId };
+  const next = { ...advanceAppleChain(previous, incoming, now), userId, detachedAt: previous?.detachedAt ?? incoming.detachedAt };
   // 先到通知可能比认领它的客户端票据更晚，以实际候选交易核对旧退款。
   if (next.status !== "revoked" && (previous?.transactionId !== next.transactionId || !previous.userId) &&
       await hadLegacyRefund(tx, next)) return;
@@ -987,11 +1078,12 @@ async function applyAppleChain(tx: AppleTransaction, incoming: AppleChain, previ
 }
 
 async function saveAppleEvent(
-  environment: StoreEnvironment, chain: AppleChain | null, source: { sessionId: string } | { notification: Notification },
+  environment: StoreEnvironment, chain: AppleChain | null, source: { sessionId: string; proofIssuedAt?: number } | { notification: Notification },
 ) {
   const { appleSubscription, subscriptionEvent } = appleTables(environment);
   const notification = "notification" in source ? source.notification : undefined;
   const sessionId = "sessionId" in source ? source.sessionId : undefined;
+  const proofIssuedAt = "sessionId" in source ? source.proofIssuedAt : undefined;
   const key = notification ? `apple_notif:${notification.notificationUUID}` :
     `apple_${chain?.status === "revoked" ? "refund" : "tx"}:${chain?.transactionId}`;
   const kind = notification ? [notification.notificationType, notification.subtype].filter(Boolean).join(":") :
@@ -1005,7 +1097,9 @@ async function saveAppleEvent(
         } catch {
           throw new EntitlementError("当前商店账本不可用，请稍后重试", "STORE_LEDGER_UNAVAILABLE", 503);
         }
-        const { previous, userId } = chain ? await lockAppleOwner(tx, chain, sessionId) : { previous: undefined, userId: null };
+        const { previous, userId, detachedAt, detached } = chain
+          ? await lockAppleOwner(tx, chain, sessionId, proofIssuedAt)
+          : { previous: undefined, userId: null, detachedAt: null, detached: undefined };
         const [prior] = await tx.select().from(subscriptionEvent)
           .where(eq(subscriptionEvent.externalEventId, key)).for("update");
         if (prior) {
@@ -1028,7 +1122,7 @@ async function saveAppleEvent(
           });
         }
         if (chain && prior?.eventType !== "REFUND" && (!notification || supportedNotifications.has(notification.notificationType))) {
-          await applyAppleChain(tx, { ...chain, userId }, previous);
+          await applyAppleChain(tx, { ...chain, userId, detachedAt }, previous);
         }
         // 审计流水和当前展示方案都不能证明这笔订单已入账。锁内回读避免用别的订单完结本单。
         let recorded = false;
@@ -1041,6 +1135,14 @@ async function saveAppleEvent(
               eq(appleSubscription.appAccountToken, chain.appAccountToken),
               eq(appleSubscription.plan, chain.plan))).for("share");
           recorded = !!entry && (entry.status === "revoked") === (chain.status === "revoked");
+          if (detachedAt && !previous?.userId && (
+            !recorded || !entry || !ACTIVE_ENTITLEMENT_STATUSES.has(entry.status) ||
+            (chain.expiresDate && chain.expiresDate.getTime() <= Date.now())
+          )) {
+            // 必须连同事件写入、改绑和快照一起回滚，不能用曾经有效的票据抢占已退款或过期的链。
+            rejectInactivePurchase();
+          }
+          if (detached) await tx.delete(detachedApplePurchase).where(detachedPurchaseKey(chain));
         }
         return { duplicate: Boolean(prior), recorded };
       });
@@ -1054,8 +1156,8 @@ export async function verifyApplePurchaseForUser(
   userId: string, sessionId: string, input: VerificationInput,
   environment: StoreEnvironment = storeEnvironment(),
 ) {
-  const { chain, productId } = readAppleChain(input, environment, userId);
-  const { recorded } = await saveAppleEvent(environment, chain, { sessionId });
+  const { chain, productId, proofIssuedAt } = readAppleChain(input, environment, userId);
+  const { recorded } = await saveAppleEvent(environment, chain, { sessionId, proofIssuedAt });
   return {
     ...await getEntitlementSnapshotForUser(userId, environment),
     appleTransaction: {

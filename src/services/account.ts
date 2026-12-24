@@ -1,5 +1,5 @@
 /**
- * 账号注销（7 天冷静期）、期满惰性封存/释放手机号、邮箱与 Apple 绑定、冷静期内登录自动恢复服务。
+ * 账号注销（7 天冷静期）、期满惰性删除/释放手机号、邮箱与 Apple 绑定、冷静期内登录自动恢复服务。
  *
  * 设计要点：
  * 1. DELETE /api/v1/account 在用户行锁事务内记录 deletionRequestedAt、清空 deletionRestoredAt，
@@ -10,18 +10,13 @@
  *    任何携带非空 deletionRequestedAt 的并发残留会话均被 isSessionUserActive 拒绝并清理，
  *    杜绝“带注销倒计时继续读写数据”的竞态窗口。
  * 3. 满 7 天未登录：在 Apple 登录、手机号发送/校验验证码、邮箱登录/注册/密码找回与重置、受保护认证路由、
- *    过期会话守卫或维护脚本中，原子封存旧账号（deletedAt = now，释放手机号与邮箱，
+ *    过期会话守卫或维护脚本中，原子删除旧账号（释放手机号与邮箱，
  *    清理 session/account 凭据，解除社交关联），此后同手机号或邮箱再次登录将注册为全新独立 user.id。
  */
 import { and, eq, isNotNull, isNull, like, lte, or } from "drizzle-orm";
 import { db } from "@/db";
 import {
   account,
-  dailyEnergy,
-  energyConsent,
-  periodEntry,
-  periodLog,
-  periodProfile,
   session,
   user,
   verification,
@@ -29,12 +24,13 @@ import {
 import {
   ACCOUNT_DELETION_GRACE_DAYS,
   ACCOUNT_DELETION_GRACE_MS,
-  buildArchivedEmail,
-  buildArchivedPhoneNumber,
   computeAccountDeletionEffectiveAt,
   isAccountDeletionExpired,
 } from "@/lib/account-deletion";
 import { appleSignIn, decryptAppleRefreshToken, revokeAppleRefreshToken } from "@/lib/apple-signin";
+import {
+  cancelDeletionReceipt, issueDeletionReceipt, purgeUserInTx, releaseArchivedLogin, runAccountCleanup,
+} from "./account-purge";
 import { unbindBuddyAndRevokeDevicesInTx } from "./buddy";
 import { setEnergyConsentInTx } from "./energy-consent";
 import { normalizeMainlandPhoneNumber } from "@/lib/phone-number";
@@ -42,8 +38,6 @@ import { normalizeMainlandPhoneNumber } from "@/lib/phone-number";
 export {
   ACCOUNT_DELETION_GRACE_DAYS,
   ACCOUNT_DELETION_GRACE_MS,
-  buildArchivedEmail,
-  buildArchivedPhoneNumber,
   computeAccountDeletionEffectiveAt,
   isAccountDeletionExpired,
 };
@@ -53,14 +47,14 @@ export type AccountDeletionResponse = {
   graceDays: number;
   deletionRequestedAt: string;
   effectiveAt: string;
+  deletionReceipt: string;
+  receiptExpiresAt: string;
 };
 
 type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 type LockedUserForLifecycle = {
   id: string;
-  phoneNumber: string | null;
-  email: string;
   deletionRequestedAt: Date | null;
   deletedAt: Date | null;
 };
@@ -113,11 +107,11 @@ async function revokeStoredAppleToken({ id, userId, refreshToken }: AppleToken) 
       eq(account.refreshToken, refreshToken),
     ));
   } catch {
-    // 密钥变更、网络或回写失败均不影响注销。正式封存会对剩余密文再尝试一次。
+    // 密钥变更、网络或回写失败均不影响注销。正式删除时剩余密文交由持久任务重试。
   }
 }
 
-/** 统一在提交后吊销，涵盖登录、会话守卫和定时清理触发的所有封存路径。 */
+/** 申请提交后立即尝试吊销；期满删除时，仍未成功的密文由持久化任务接管。 */
 async function lifecycleTransaction<T>(
   work: (tx: DbTransaction, tokens: AppleToken[]) => Promise<T>,
   waitUntil?: (task: Promise<void>) => void,
@@ -132,64 +126,39 @@ async function lifecycleTransaction<T>(
   return result;
 }
 
+async function purgeLockedUserInTx(
+  tx: DbTransaction, userId: string, now: Date, unbindSocial: SocialRelationsUnbinder,
+) {
+  await unbindSocial(tx, userId);
+  // 密码重置记录通过 value 引用账号，没有用户外键。手机号登录验证码与新注册共用，不能误删。
+  await tx.delete(verification)
+    .where(and(like(verification.identifier, "reset-password:%"), eq(verification.value, userId)));
+  await purgeUserInTx(tx, userId, now);
+}
+
 async function archiveLockedUserInTx(
-  tx: DbTransaction,
-  row: LockedUserForLifecycle,
-  now: Date,
-  unbindSocial: SocialRelationsUnbinder,
-  tokens: AppleToken[],
+  tx: DbTransaction, row: LockedUserForLifecycle, now: Date, unbindSocial: SocialRelationsUnbinder,
 ): Promise<boolean> {
-  if (row.deletedAt !== null) {
-    // 已封存账号若仍有残留凭据，释放绑定，绝不能重新签发会话。
-    const archivedEmail = buildArchivedEmail(row.id);
-    if (row.email !== archivedEmail) {
-      await tx.update(user).set({ email: archivedEmail, emailVerified: false, updatedAt: now })
-        .where(eq(user.id, row.id));
-    }
-    await collectAppleTokens(tx, row.id, tokens);
-    await tx.delete(account).where(eq(account.userId, row.id));
-    return false;
-  }
-  if (!isAccountDeletionExpired(row.deletionRequestedAt, now)) {
-    return false;
-  }
-  const archivedPhone = row.phoneNumber
-    ? buildArchivedPhoneNumber(row.phoneNumber, row.id, now)
-    : null;
-  const archivedEmail = buildArchivedEmail(row.id);
-
-  await tx
-    .update(user)
-    .set({
-      deletedAt: now,
-      phoneNumber: archivedPhone,
-      phoneNumberVerified: false,
-      email: archivedEmail,
-      emailVerified: false,
-      updatedAt: now,
-    })
-    .where(eq(user.id, row.id));
-
-  await unbindSocial(tx, row.id);
-  await tx.delete(session).where(eq(session.userId, row.id));
-  await tx.delete(energyConsent).where(eq(energyConsent.userId, row.id));
-  await tx.delete(dailyEnergy).where(eq(dailyEnergy.userId, row.id));
-  await tx.delete(periodLog).where(eq(periodLog.userId, row.id));
-  await tx.delete(periodEntry).where(eq(periodEntry.userId, row.id));
-  await tx.delete(periodProfile).where(eq(periodProfile.userId, row.id));
-  await collectAppleTokens(tx, row.id, tokens);
-  await tx.delete(account).where(eq(account.userId, row.id));
-  // identifier 上建有 verification_identifier_idx，前缀范围扫描不会锁住 sms-login:* 验证码行。
-  await tx
-    .delete(verification)
-    .where(and(like(verification.identifier, "reset-password:%"), eq(verification.value, row.id)));
-
+  // 历史封存账号需要单独核对后回填，绝不在上线或普通登录时批量处理。
+  if (row.deletedAt !== null || !isAccountDeletionExpired(row.deletionRequestedAt, now)) return false;
+  await purgeLockedUserInTx(tx, row.id, now, unbindSocial);
   return true;
+}
+
+/** 仅供显式维护脚本调用。锁内核对所审核的封存时间，防止误删其他状态的账号。 */
+export async function purgeLegacyAccount(userId: string, archivedAt: Date) {
+  return db.transaction(async tx => {
+    const [row] = await tx.select({ deletedAt: user.deletedAt }).from(user)
+      .where(eq(user.id, userId)).for("update");
+    if (row?.deletedAt?.getTime() !== archivedAt.getTime()) return false;
+    await purgeLockedUserInTx(tx, userId, new Date(), unbindUserSocialRelations);
+    return true;
+  });
 }
 
 /**
  * 提交账号注销申请（7 天冷静期）。路由通过 Next.js after 托管已启动的吊销任务，响应不等待 Apple。
- * 若用户不存在、已正式封存或冷静期已届满（顺带完成封存），返回 null 由路由层响应 401。
+ * 若用户不存在、已正式删除或冷静期已届满（顺带完成删除），返回 null 由路由层响应 401。
  */
 export async function requestAccountDeletion(
   userId: string,
@@ -202,8 +171,6 @@ export async function requestAccountDeletion(
     const [row] = await tx
       .select({
         id: user.id,
-        phoneNumber: user.phoneNumber,
-        email: user.email,
         deletionRequestedAt: user.deletionRequestedAt,
         deletedAt: user.deletedAt,
       })
@@ -215,7 +182,7 @@ export async function requestAccountDeletion(
       return null;
     }
     if (isAccountDeletionExpired(row.deletionRequestedAt, now)) {
-      await archiveLockedUserInTx(tx, row, now, unbindSocial, tokens);
+      await archiveLockedUserInTx(tx, row, now, unbindSocial);
       return null;
     }
 
@@ -240,6 +207,7 @@ export async function requestAccountDeletion(
 
     const effectiveAt = computeAccountDeletionEffectiveAt(deletionRequestedAt);
     return {
+      ...await issueDeletionReceipt(tx, userId, deletionRequestedAt, effectiveAt),
       ok: true as const,
       graceDays: ACCOUNT_DELETION_GRACE_DAYS,
       deletionRequestedAt: deletionRequestedAt.toISOString(),
@@ -252,18 +220,16 @@ export async function requestAccountDeletion(
   return response;
 }
 
-/** 按主键惰性封存冷静期已届满的账号。 */
+/** 按主键惰性删除冷静期已届满的账号。 */
 export async function archiveExpiredAccountById(
   userId: string,
   now: Date = new Date(),
   unbindSocial: SocialRelationsUnbinder = unbindUserSocialRelations,
 ): Promise<boolean> {
-  return lifecycleTransaction(async (tx, tokens) => {
+  return db.transaction(async tx => {
     const [locked] = await tx
       .select({
         id: user.id,
-        phoneNumber: user.phoneNumber,
-        email: user.email,
         deletionRequestedAt: user.deletionRequestedAt,
         deletedAt: user.deletedAt,
       })
@@ -272,11 +238,15 @@ export async function archiveExpiredAccountById(
       .for("update");
 
     if (!locked) return false;
-    return archiveLockedUserInTx(tx, locked, now, unbindSocial, tokens);
+    if (locked.deletedAt) {
+      await releaseArchivedLogin(tx, locked.id, now);
+      return false;
+    }
+    return archiveLockedUserInTx(tx, locked, now, unbindSocial);
   });
 }
 
-/** Apple 登录按 sub 独立查找。与正式封存共用用户行锁，在锁内再次判断冷静期。 */
+/** Apple 登录按 sub 独立查找。与正式删除共用用户行锁，在锁内再次判断冷静期。 */
 export async function archiveExpiredAccountByAppleSub(
   appleSub: string,
   now: Date = new Date(),
@@ -291,7 +261,7 @@ export async function archiveExpiredAccountByAppleSub(
 
 /**
  * 手机号发送/校验验证码前调用：若该手机号关联的旧账号已满 7 天冷静期，
- * 先原子封存并释放 phone_number，以便 Better Auth 后续按全新手机号注册新账号。
+ * 先原子删除并释放 phone_number，以便 Better Auth 后续按全新手机号注册新账号。
  */
 export async function archiveExpiredAccountByPhone(
   phoneNumber: string,
@@ -318,7 +288,7 @@ export async function archiveExpiredAccountByPhone(
 
 /**
  * 邮箱登录/注册/密码找回前调用：若该邮箱关联的旧账号已满 7 天冷静期，
- * 先原子封存并释放 email 及认证凭据。
+ * 先原子删除并释放 email 及认证凭据。
  */
 export async function archiveExpiredAccountByEmail(
   rawEmail: string,
@@ -350,8 +320,8 @@ export async function archiveExpiredAccountByEmail(
 }
 
 /**
- * 密码重置令牌校验/提交前调用：若令牌关联的账号已满 7 天冷静期或已封存，
- * 先完成封存并清理重置令牌，阻止对已过期注销账号改写密码。
+ * 密码重置令牌校验/提交前调用：若令牌关联的账号已满 7 天冷静期或已删除，
+ * 先完成删除并清理重置令牌，阻止对已过期注销账号改写密码。
  */
 export async function archiveExpiredAccountByResetToken(
   rawToken: string,
@@ -389,7 +359,7 @@ export async function archiveExpiredAccountByResetToken(
 }
 
 /**
- * 批量封存所有已过 7 天冷静期但尚未封存的账号（供维护/清理脚本调用）。
+ * 批量删除所有已过 7 天冷静期但尚未删除的账号（供维护/清理脚本调用）。
  */
 export async function archiveAllExpiredAccounts(
   now: Date = new Date(),
@@ -411,7 +381,8 @@ export async function archiveAllExpiredAccounts(
       failures++;
     }
   }
-  if (failures) throw new Error(`有 ${failures} 个到期账号未完成封存`);
+  await runAccountCleanup(now);
+  if (failures) throw new Error(`有 ${failures} 个到期账号未完成删除`);
   return count;
 }
 
@@ -426,12 +397,10 @@ export async function createLoginSession<T>(
   { startedAt, apple }: LoginRequest,
   writeSession: (tx: DbTransaction) => Promise<T>,
 ): Promise<T | null> {
-  return lifecycleTransaction(async (tx, tokens) => {
+  return db.transaction(async tx => {
     const [locked] = await tx
       .select({
         id: user.id,
-        phoneNumber: user.phoneNumber,
-        email: user.email,
         deletionRequestedAt: user.deletionRequestedAt,
         deletionRestoredAt: user.deletionRestoredAt,
         deletedAt: user.deletedAt,
@@ -446,7 +415,7 @@ export async function createLoginSession<T>(
     // 另一设备已完成恢复时，注销前的旧请求也不能再签发会话或覆盖新令牌。
     if (locked.deletionRestoredAt && startedAt < locked.deletionRestoredAt) return null;
     if (isAccountDeletionExpired(locked.deletionRequestedAt, startedAt)) {
-      await archiveLockedUserInTx(tx, locked, startedAt, unbindUserSocialRelations, tokens);
+      await archiveLockedUserInTx(tx, locked, startedAt, unbindUserSocialRelations);
       return null;
     }
 
@@ -463,6 +432,7 @@ export async function createLoginSession<T>(
     const created = await writeSession(tx);
     if (created == null) throw new Error("登录会话写入失败");
     if (locked.deletionRequestedAt) {
+      await cancelDeletionReceipt(tx, userId);
       await tx.update(user).set({
         deletionRequestedAt: null, deletionRestoredAt: startedAt, updatedAt: startedAt,
       }).where(eq(user.id, userId));
@@ -475,7 +445,7 @@ export async function createLoginSession<T>(
  * 会话守卫辅助检查：
  * - 拒绝已封存（deletedAt != null）账号；
  * - 拒绝任何处于注销状态（deletionRequestedAt != null）的存活会话：
- *   若已满 7 天则顺带惰性封存，若未满 7 天（如并发登录与注销竞态残留会话）则清理残留 session 行并返回 false，
+ *   若已满 7 天则顺带惰性删除，若未满 7 天（如并发登录与注销竞态残留会话）则清理残留 session 行并返回 false，
  *   确保只有经过重新登录恢复事务（清空 deletionRequestedAt）后的新会话才可访问业务或认证受保护路由。
  */
 export async function isSessionUserActive(
@@ -546,7 +516,7 @@ export function extractRawSessionTokensFromHeaders(headers: Headers | null | und
 
 /**
  * 校验请求头关联的会话用户是否仍处于正常活跃状态；
- * 若关联用户处于注销冷静期、冷静期届满或已封存，立即执行封存/清理并返回 false。
+ * 若关联用户处于注销冷静期、冷静期届满或已删除，立即执行删除/清理并返回 false。
  */
 export async function purgeInactiveSessionsForHeaders(
   headers: Headers | null | undefined,

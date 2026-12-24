@@ -11,5 +11,5 @@ export async function DELETE(request: Request) {
 
   const result = await requestAccountDeletion(session.user.id, new Date(), undefined, after);
   if (!result) return unauthorized();
-  return Response.json(result);
+  return Response.json(result, { headers: { "Cache-Control": "private, no-store" } });
 }

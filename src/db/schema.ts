@@ -55,6 +55,30 @@ export const user = mysqlTable(
   (t) => [index("user_deletion_lifecycle_idx").on(t.deletedAt, t.deletionRequestedAt)],
 );
 
+/** 只有冷静期内以用户 ID 定位回执。注销或撤销完成后仅凭随机令牌的摘要查询。 */
+export const deletionReceipt = mysqlTable("bodytrace_deletion_receipt", {
+  digest: varchar("digest", { length: 64 }).primaryKey(),
+  userId: varchar("user_id", { length: 255 }),
+  status: mysqlEnum("status", ["pending", "processing", "cancelled"]).notNull(),
+  effectiveAt: datetime("effective_at", { mode: "date", fsp: 3 }).notNull(),
+  expiresAt: datetime("expires_at", { mode: "date", fsp: 3 }).notNull(),
+}, (t) => [
+  unique("deletion_receipt_user_unique").on(t.userId),
+  index("deletion_receipt_expiry_idx").on(t.expiresAt),
+]);
+
+/** 独立于用户外键。删除事务中写入，外部服务确认处理后才删除任务。 */
+export const accountCleanup = mysqlTable("bodytrace_account_cleanup", {
+  id: varchar("id", { length: 36 }).primaryKey().$defaultFn(randomUUID),
+  receiptDigest: varchar("receipt_digest", { length: 64 }),
+  kind: mysqlEnum("kind", ["cos", "apple"]).notNull(),
+  payload: text("payload").notNull(),
+  nextAttemptAt: datetime("next_attempt_at", { mode: "date", fsp: 3 }).notNull(),
+}, (t) => [
+  index("account_cleanup_due_idx").on(t.nextAttemptAt),
+  index("account_cleanup_receipt_idx").on(t.receiptDigest),
+]);
+
 export const session = mysqlTable("bodytrace_session", {
   id: varchar("id", { length: 255 }).primaryKey().notNull(),
   expiresAt: datetime("expires_at", { mode: "date", fsp: 3 }).notNull(),
@@ -941,12 +965,26 @@ export const appleStoreLedger = mysqlTable(
   ],
 );
 
+/** 旧版仅有权益快照，没有可迁移的 Apple 签名交易。只保存核验所需的去关联字段。 */
+export const detachedApplePurchase = mysqlTable("bodytrace_detached_apple_purchase", {
+  ledger: mysqlEnum("ledger", ["primary", "sandbox"]).notNull(),
+  originalTransactionId: varchar("original_transaction_id", { length: 191 }).notNull(),
+  appAccountToken: varchar("app_account_token", { length: 36 }).notNull(),
+  detachedAt: datetime("detached_at", { mode: "date", fsp: 3 }).notNull(),
+  plan: mysqlEnum("plan", entitlementPlans).notNull(),
+  status: mysqlEnum("status", entitlementStatuses).notNull(),
+  currentPeriodEnd: datetime("current_period_end", { mode: "date", fsp: 3 }),
+  updatedAt: datetime("updated_at", { mode: "date", fsp: 3 }).notNull(),
+}, t => [primaryKey({ name: "detached_apple_pk", columns: [t.ledger, t.originalTransactionId] })]);
+
 /** 独立保存每条原始交易链，切换计划或收到尚未认领的通知时仍保留归属及事件顺序。 */
 function appleSubscriptionColumns() {
   return {
     originalTransactionId: varchar("original_transaction_id", { length: 191 }).primaryKey(),
     userId: varchar("user_id", { length: 255 }).references(() => user.id, { onDelete: "set null" }),
     environment: mysqlEnum("environment", appleStoreEnvironments).notNull(),
+    /** 仅在原用户彻底删除时设置，区分从未认领的通知。后续续费、退款不覆盖。 */
+    detachedAt: datetime("detached_at", { mode: "date", fsp: 3 }),
     appAccountToken: varchar("app_account_token", { length: 36 }).notNull(),
     transactionId: varchar("transaction_id", { length: 191 }).notNull(),
     plan: mysqlEnum("plan", entitlementPlans).notNull(),

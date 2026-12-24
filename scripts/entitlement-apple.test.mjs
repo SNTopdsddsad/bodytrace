@@ -33,7 +33,7 @@ function createEntitlementServiceHarness(t, envOverrides = {}) {
   t.after(() => sqlite.close());
 
   for (const key of ["user", "session", "userEntitlement", "subscriptionEvent", "promoCode", "aiConsent", "appleSubscription", "appleStoreLedger",
-    "sandboxAppleSubscription", "sandboxSubscriptionEvent", "sandboxUserEntitlement"]) {
+    "detachedApplePurchase", "sandboxAppleSubscription", "sandboxSubscriptionEvent", "sandboxUserEntitlement"]) {
     const table = schema[key];
     const cols = Object.values(orm.getTableColumns(table)).map((col) => `"${col.name}"`);
     sqlite.exec(`CREATE TABLE "${orm.getTableName(table)}" (${cols.join(", ")})`);
@@ -897,4 +897,124 @@ test("沙盒通知先到再由用户认领，后续续期与终身交易均留�
   assert.equal((await (await get(headers)).json()).entitlement.plan, "pro_lifetime");
   assert.equal((await (await get()).json()).entitlement.isPro, false);
   assert.equal(count("apple_subscription"), 0);
+});
+
+function recoveryScenario(t, ledger = "primary") {
+  const base = scenario(t);
+  const { sign, service, sqlite } = base;
+  const environment = ledger === "primary" ? "Production" : "Sandbox";
+  const prefix = ledger === "primary" ? "bodytrace_" : "bodytrace_sandbox_";
+  const appTransactionId = "712345678910001";
+  const proof = { receiptType: environment, receiptCreationDate: now, bundleId: bundle, appTransactionId };
+  const owned = item => ({ ...item, appTransactionId, environment, inAppOwnershipType: "PURCHASED" });
+  const claim = (item, user = "user-b", app = proof) => service.verifyApplePurchaseForUser(
+    user, "sid-" + user,
+    { signedTransactionInfo: sign(item), ...app && { restoreAfterDeletion: true, signedAppTransaction: sign(app) } },
+    environment,
+  );
+  const send = (kind, item) => service.handleAppleWebhookNotification(sign({
+    notificationUUID: crypto.randomUUID(), notificationType: kind, signedDate: now,
+    data: { bundleId: bundle, environment, signedTransactionInfo: sign(item) },
+  }));
+  const detach = (user = "user-a", at = now - 60_000) => {
+    // 模拟注销事务已提交，独立 MySQL 测试另覆盖服务层与外键联动。
+    sqlite.prepare("UPDATE " + prefix + "apple_subscription SET user_id=NULL, detached_at=? WHERE user_id=?")
+      .run(databaseTime(at), user);
+    sqlite.prepare("UPDATE " + prefix + "subscription_event SET user_id=NULL WHERE user_id=?").run(user);
+    sqlite.prepare("DELETE FROM " + prefix + "user_entitlement WHERE user_id=?").run(user);
+  };
+  const snapshot = user => service.getEntitlementSnapshotForUser(user, environment);
+  return { ...base, claim, proof, owned, send, detach, snapshot, prefix };
+}
+
+test("只有已删除的账号才允许凭 Apple 双签名恢复，未认领、冷静期、跨商店和失效凭证均被拒绝", async t => {
+  const { owned, tx, claim, proof, detach, snapshot, sqlite, send, service, sign } = recoveryScenario(t);
+  const item = owned(tx);
+  await send("SUBSCRIBED", item);
+  await assert.rejects(claim(item), { httpStatus: 409 });
+  await claim(item, "user-a", null);
+  await assert.rejects(claim(item), { httpStatus: 409 });
+  sqlite.exec("UPDATE bodytrace_user SET deletion_requested_at='2026-01-01' WHERE id='user-a'");
+  await assert.rejects(claim(item), { httpStatus: 409 });
+  detach();
+  await assert.rejects(claim(item, "user-b", null), { httpStatus: 409 });
+  for (const change of [
+    { appTransactionId: undefined }, { appTransactionId: "other" }, { receiptCreationDate: now - 60_000 },
+    { receiptCreationDate: now - day }, { receiptCreationDate: Date.now() + 120_000 },
+  ]) {
+    await assert.rejects(claim(item, "user-b", { ...proof, ...change }), { code: "APPLE_RESTORE_PROOF_REQUIRED" });
+  }
+  await assert.rejects(claim({ ...item, appTransactionId: undefined }), { code: "APPLE_RESTORE_PROOF_REQUIRED" });
+  await assert.rejects(claim({ ...item, inAppOwnershipType: "FAMILY_SHARED" }), { code: "INVALID_TX_PAYLOAD" });
+  await assert.rejects(claim({ ...item, isUpgraded: true }), { code: "APPLE_RESTORE_NOT_ACTIVE" });
+  await assert.rejects(claim({ ...item, expiresDate: now - day }), { code: "APPLE_RESTORE_NOT_ACTIVE" });
+  await assert.rejects(claim(item, "user-b", { ...proof, receiptType: "Sandbox" }), { code: "STORE_ENVIRONMENT_MISMATCH" });
+  await assert.rejects(claim(item, "user-b", { ...proof, bundleId: "other" }), { code: "BUNDLE_ID_MISMATCH" });
+  await assert.rejects(service.verifyApplePurchaseForUser("user-b", "sid-user-b", {
+    restoreAfterDeletion: true, signedTransactionInfo: sign(item), signedAppTransaction: sign(proof).slice(0, -2) + "xx",
+  }), { httpStatus: 400 });
+  assert.equal((await snapshot("user-b")).entitlement.isPro, false);
+  assert.equal(sqlite.prepare("SELECT user_id FROM bodytrace_apple_subscription").get().user_id, null);
+});
+
+for (const ledger of ["primary", "sandbox"]) {
+  test(ledger + " 解绑后续订、终身买断、退款、重装补单及第二次注销互相隔离", async t => {
+    const { claim, owned, tx, newTx, lifetimeTx, detach, snapshot, send, proof, service, sqlite } = recoveryScenario(t, ledger);
+    const initial = owned(tx);
+    const latest = owned(newTx);
+    const lifetime = owned(lifetimeTx);
+    for (const item of [initial, lifetime]) await claim(item, "user-a", null);
+    detach();
+    await send("DID_RENEW", latest);
+    await assert.rejects(claim(initial), { code: "APPLE_RESTORE_NOT_ACTIVE" });
+    const result = await claim(latest);
+    assert.equal(result.appleTransaction.recorded, true);
+    assert.equal(result.entitlement.isPro, true);
+    assert.deepEqual([...result.restoredOriginalTransactionIds], [tx.originalTransactionId]);
+    assert.equal((await claim(latest, "user-b", null)).appleTransaction.recorded, true);
+    assert.equal((await claim(lifetime)).entitlement.plan, "pro_lifetime");
+    await assert.rejects(claim(lifetime, "user-a"), { httpStatus: 409 });
+    assert.deepEqual([...(await snapshot("user-a")).restoredOriginalTransactionIds], []);
+    const other = await service.getEntitlementSnapshotForUser("user-b", ledger === "primary" ? "Sandbox" : "Production");
+    assert.equal(other.entitlement.isPro, false);
+    assert.deepEqual([...other.restoredOriginalTransactionIds], []);
+    const refunded = { ...lifetime, signedDate: now, revocationDate: now };
+    await send("REFUND", refunded);
+    assert.equal((await snapshot("user-b")).entitlement.plan, "pro_yearly");
+    const refundReceipt = await claim(refunded, "user-b", null);
+    assert.equal(refundReceipt.appleTransaction.recorded, true);
+    assert.equal(refundReceipt.appleTransaction.revoked, true);
+    assert.equal(refundReceipt.restoredOriginalTransactionIds.length, 2);
+    const renewed = { ...latest, transactionId: "9977777", purchaseDate: now, expiresDate: now + 400 * day };
+    await send("DID_RENEW", renewed);
+    assert.equal((await snapshot("user-b")).entitlement.expiresAt, new Date(renewed.expiresDate).toISOString());
+    detach("user-b", now);
+    sqlite.exec("INSERT INTO bodytrace_user (id) VALUES ('user-c');" +
+      "INSERT INTO bodytrace_session(id,user_id,expires_at) VALUES ('sid-user-c','user-c','2099-12-31');");
+    await assert.rejects(claim(renewed, "user-c"), { code: "APPLE_RESTORE_PROOF_REQUIRED" });
+    const fresh = { ...proof, receiptCreationDate: Date.now() };
+    await assert.rejects(claim(lifetime, "user-c", fresh), { code: "APPLE_RESTORE_NOT_ACTIVE" });
+    assert.equal((await claim(renewed, "user-c", fresh)).entitlement.isPro, true);
+    await send("REFUND", { ...renewed, revocationDate: now });
+    assert.equal((await snapshot("user-c")).entitlement.isPro, false);
+    assert.deepEqual([...(await snapshot("user-b")).restoredOriginalTransactionIds], []);
+  });
+}
+
+test("旧账本只有注销前快照时核对原始单、交易令牌、账期与撤销状态，成功后清除临时快照", async t => {
+  const { owned, lifetimeTx, claim, sqlite, send } = recoveryScenario(t);
+  const item = owned(lifetimeTx);
+  sqlite.prepare(`INSERT INTO bodytrace_detached_apple_purchase
+    (ledger,original_transaction_id,app_account_token,detached_at,plan,status,updated_at)
+    VALUES ('primary',?,?,?,'pro_lifetime','revoked',?)`).run(
+    item.originalTransactionId, account, databaseTime(now - 60_000), databaseTime(now - day),
+  );
+  await send("ONE_TIME_CHARGE", item);
+  await assert.rejects(claim(item), { code: "APPLE_RESTORE_NOT_ACTIVE" });
+  sqlite.exec("UPDATE bodytrace_detached_apple_purchase SET status='active'");
+  await assert.rejects(claim({ ...item, appAccountToken: crypto.randomUUID() }), { httpStatus: 409 });
+  const result = await claim(item);
+  assert.equal(result.entitlement.isPro, true);
+  assert.deepEqual([...result.restoredOriginalTransactionIds], [item.originalTransactionId]);
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM bodytrace_detached_apple_purchase").get().n, 0);
 });
