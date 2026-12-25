@@ -708,12 +708,14 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
   assert.doesNotMatch(fullPrivacyText, /默认开启能量云同步|只读访问两类数据|HealthKit 只读健康数据接入/);
   assert.doesNotMatch(fullPrivacyText, /仅当您在饮食手账中主动选择“上传餐次照片”|纯匿名的食品包装图像字节/);
 
+  const exportScope = "导出饮食、身体指标、补剂打卡和力量训练四类记录的全部历史";
   for (const keyword of [
     "xuwudi404@outlook.com",
     "云端 AI 营养估算与食品标签识别服务约定",
     "AI 网关仅在处理请求期间使用识别图片",
     "您确认保存到云端手账的餐照将按《隐私政策》第二章另行存储",
     "BodyTrace Pro 会员订阅规则",
+    exportScope,
     "自动续订",
     "免费试用",
     "24 小时",
@@ -726,12 +728,14 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
     assert.ok(fullTermsText.includes(keyword), `用户协议必须准确包含: ${keyword}`);
   }
   assert.ok(!fullTermsText.includes("BYOK"), "用户协议不得残留旧版客户端 BYOK 条款");
+  assert.doesNotMatch(fullTermsText, /全量数据导出/);
 
   const privacyHtml = legalLib.renderStandaloneLegalHtml("privacy");
   assert.ok(privacyHtml.includes("能量云同步默认关闭") && privacyHtml.includes("饮水写入权限"));
   const termsHtml = legalLib.renderStandaloneLegalHtml("terms");
   assert.ok(privacyHtml.includes("「同时保存餐照到手账」首次默认勾选"));
   assert.ok(termsHtml.includes("您确认保存到云端手账的餐照将按《隐私政策》第二章另行存储"));
+  assert.ok(termsHtml.includes(exportScope));
   const termsPage = readFileSync(new URL("../src/app/terms/page.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(termsPage, /自带密钥|BYOK/, "用户协议网页摘要应与云端托管方式一致");
   assert.ok(privacyHtml.includes("隐藏邮件地址") && privacyHtml.includes("向 Apple 申请撤销授权"));
