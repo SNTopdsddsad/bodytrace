@@ -695,6 +695,12 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
     "通过 Apple HealthKit 读取的所有健康与运动数据绝不用于广告宣传、精准营销或数据挖掘，绝不发送给第三方 AI 模型，也绝不出售或共享给任何第三方广告商及数据经纪商",
     "WidgetKit",
     "锁屏小组件可显示热量和补剂打卡进度，不显示体重",
+    "双方默认共享餐照缩略图和热量，范围包括绑定前已保存的当日记录",
+    "每餐热量、当日总摄入、目标和剩余热量",
+    "对方的桌面小组件每个用餐时段最多可看到 3 张餐照缩略图",
+    "即使未指定封面，系统也会自动选图",
+    "设置封面只决定哪张照片优先展示，其他餐照仍可能共享",
+    "「同桌设置」中分别关闭餐照或热量共享",
     "关闭餐照共享或解除绑定后，我们不再向对方签发新的餐照链接",
     "已签发的链接自签发起最长 15 分钟有效",
     "App Group",
@@ -734,6 +740,8 @@ test("GET /api/v1/legal、单一数据源常量与独立静态 HTML 完整对齐
   assert.ok(privacyHtml.includes("能量云同步默认关闭") && privacyHtml.includes("饮水写入权限"));
   const termsHtml = legalLib.renderStandaloneLegalHtml("terms");
   assert.ok(privacyHtml.includes("「同时保存餐照到手账」首次默认勾选"));
+  assert.ok(privacyHtml.includes("每个用餐时段最多可看到 3 张餐照缩略图"));
+  assert.ok(privacyHtml.includes("其他餐照仍可能共享"));
   assert.ok(termsHtml.includes("您确认保存到云端手账的餐照将按《隐私政策》第二章另行存储"));
   assert.ok(termsHtml.includes(exportScope));
   const termsPage = readFileSync(new URL("../src/app/terms/page.tsx", import.meta.url), "utf8");
