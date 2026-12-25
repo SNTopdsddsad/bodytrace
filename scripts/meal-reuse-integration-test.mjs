@@ -1,4 +1,4 @@
-// 历史餐次复用隔离集成测试；只创建合成账号，结束后按记录清理。
+// 历史餐次复用与原地移动隔离集成测试；只创建合成账号，结束后按记录清理。
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { startLocalTestApp } from "./lib/local-test-app.mjs";
@@ -182,6 +182,7 @@ try {
     await api(a, "/api/v1/meals", "POST", {
       date: yesterday,
       mealType: "breakfast",
+      mealTime: "08:17",
       foodId: foodA.id,
       grams: 200,
     })
@@ -446,6 +447,51 @@ try {
   assert.equal(bReuseSameUuid.status, 201);
   check("不同账号的 requestId 命名空间相互隔离", true);
 
+  // foodA 已从 120 改为 999 kcal。移动必须保留原记录及隐藏的营养基准，不能按食物库重新记餐。
+  const entryPath = `/api/v1/meals/${entryA.id}`;
+  const move = { expectedMealType: "breakfast", mealType: "dinner" };
+  const readRows = async () => (await pool.execute(
+    "SELECT * FROM bodytrace_meal_entry WHERE user_id = ? AND date = ? ORDER BY id",
+    [a.id, yesterday],
+  ))[0];
+  async function readSummary() {
+    const result = await api(a, `/api/v1/summary?date=${yesterday}`);
+    assert.equal(result.status, 200);
+    const { totals, byMeal } = result.json;
+    return { totals, ...Object.fromEntries(byMeal.map(meal => [meal.mealType, meal])) };
+  }
+  const beforeRows = await readRows();
+  const expectedRows = mealType => beforeRows.map(row => row.id === entryA.id ? { ...row, meal_type: mealType } : row);
+  const before = await readSummary();
+  assert.equal((await api(b, entryPath, "PATCH", move)).status, 404);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const moved = await api(a, entryPath, "PATCH", move);
+    assert.equal(moved.status, 200);
+    assert.deepEqual(moved.json.entry, { ...entryA, mealType: "dinner" });
+    assert.deepEqual(await readRows(), expectedRows("dinner"));
+  }
+  check("移动和重试只改变原行餐次，保留记录编号、餐食时间、营养快照及食物关联", true);
+
+  const after = await readSummary();
+  assert.deepEqual(after.totals, before.totals);
+  assert.notEqual(after.breakfast.version, before.breakfast.version);
+  assert.notEqual(after.dinner.version, before.dinner.version);
+  assert.deepEqual(after.breakfast.entries, before.breakfast.entries.filter(entry => entry.id !== entryA.id));
+  assert.deepEqual(after.dinner.entries, [{ ...entryA, mealType: "dinner" }]);
+  assert.equal(before.breakfast.photos.length, 1);
+  assert.deepEqual(after.breakfast.photos.map(photo => photo.id), before.breakfast.photos.map(photo => photo.id));
+  assert.deepEqual(after.dinner.photos, []);
+  check("移动更新来源和目标餐次版本，全天营养合计不变，原餐照留在原餐次", true);
+
+  const competing = await Promise.all(["lunch", "snack"].map(mealType =>
+    api(a, entryPath, "PATCH", { expectedMealType: "dinner", mealType }),
+  ));
+  assert.deepEqual(competing.map(result => result.status).sort(), [200, 409]);
+  const winner = competing.find(result => result.status === 200).json.entry;
+  assert.ok(["lunch", "snack"].includes(winner.mealType));
+  assert.deepEqual(await readRows(), expectedRows(winner.mealType));
+  check("两台设备并发移往不同餐次时只有一方成功，另一方收到冲突，记录不丢失或重复", true);
+
   // 一键清空释放当前用户的复用幂等记录，不影响其他账号
   assert.equal((await api(a, "/api/v1/records", "DELETE")).status, 200);
   const [[aCopyReqs]] = await pool.execute(
@@ -458,7 +504,7 @@ try {
   );
   check("一键清空同步清理当前用户的复用幂等记录且不影响他人", aCopyReqs.count === 0 && bCopyReqs.count === 1);
 
-  console.log(`\n${passed} 项餐次复用集成检查通过。`);
+  console.log(`\n${passed} 项餐次复用与移动集成检查通过。`);
 } finally {
   try {
     await stop();

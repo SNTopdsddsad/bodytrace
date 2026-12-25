@@ -9,7 +9,7 @@ import { and, asc, desc, eq, getTableColumns, gte, inArray, isNull, lte, sql } f
 import { z } from "zod";
 import { db } from "@/db";
 import { food, foodReference, mealCopyRequest, mealEntry, mealPhoto, user } from "@/db/schema";
-import { shiftDate } from "@/lib/date";
+import { shiftDate, todayStr } from "@/lib/date";
 import {
   RECENT_MEALS_DEFAULT_DAYS,
   RECENT_MEALS_MAX_DAYS,
@@ -61,9 +61,19 @@ export const mealCreateSchema = z.union([
   mealCreateSnapshotSchema,
 ]);
 
-export const mealPatchSchema = z.object({
-  grams: z.number().min(1).max(5000),
+const mealMoveSchema = z.strictObject({
+  mealType: mealSlotSchema.shape.mealType,
+  expectedMealType: mealSlotSchema.shape.mealType,
 });
+
+/** 改份量与移餐互斥，移动不接收客户端传入的营养、日期或时间。 */
+export const mealPatchSchema = z.union([
+  z.strictObject({ grams: z.number().min(1).max(5000) }),
+  mealMoveSchema,
+], { error: "请单独提交 1–5000 克的份量，或同时指定原餐次与目标餐次。" });
+
+export class MealMoveConflict extends Error {}
+export class MealMoveFutureDate extends Error {}
 
 export const mealClearSchema = mealSlotSchema.extend({
   version: z.string().regex(/^[0-9a-f]{64}$/),
@@ -195,6 +205,31 @@ export async function updateEntryGrams(
     return row ?? null;
   });
   return row;
+}
+
+/** 只更新原记录的餐次，保留当时的食物、营养基准及时间。餐照仍归原餐次。 */
+export async function moveEntry(
+  userId: string,
+  id: string,
+  { mealType, expectedMealType }: z.infer<typeof mealMoveSchema>,
+): Promise<MealEntry | null> {
+  return db.transaction(async (tx) => {
+    // 与整餐清空及复用保持相同的加锁顺序，避免移动时漏掉来源或目标餐次的版本变化。
+    await tx.select({ id: user.id }).from(user).where(eq(user.id, userId)).for("update");
+    const owned = and(eq(mealEntry.id, id), eq(mealEntry.userId, userId));
+    const [entry] = await tx.select(entryColumns).from(mealEntry).where(owned).for("update");
+    if (!entry) return null;
+    if (entry.date > todayStr()) throw new MealMoveFutureDate("不能移动未来日期的记录。");
+    // 请求成功但回执丢失时，重试同一目标可直接确认；其他设备移到第三餐则需重新核对。
+    if (entry.mealType === mealType) return entry;
+    if (entry.mealType !== expectedMealType) {
+      throw new MealMoveConflict("记录所属餐次已变化，请刷新后重试。");
+    }
+
+    await tx.update(mealEntry).set({ mealType }).where(owned);
+    const [moved] = await tx.select(entryColumns).from(mealEntry).where(owned);
+    return moved ?? null;
+  });
 }
 
 export async function deleteEntry(userId: string, id: string) {

@@ -811,16 +811,18 @@ registry.registerPath({
   path: "/api/v1/meals/{id}",
   operationId: "updateMealEntry",
   tags: ["饮食记录"],
-  summary: "修改克数",
-  description: "营养值从记录的固定基准按克数折算。支持小数克数及原食物已删除的记录。",
+  summary: "修改克数或移动单条饮食记录",
+  description: "两种操作互斥。单独提交 grams 时从记录的固定基准折算营养，支持小数克数及原食物已删除的记录。移动时提交原餐次 expectedMealType 和目标餐次 mealType，只修改该记录的餐次，保留 ID、日期、时间、食物来源与营养快照，餐照留在原餐次。已在目标餐次时重复请求返回原记录，已移至其他餐次时返回 409。",
   request: {
     params: z.object({ id: uuid }),
     body: { required: true, content: { "application/json": { schema: mealPatchSchema } } },
   },
   responses: {
     "200": { description: "更新成功", content: { "application/json": { schema: z.object({ entry: MealEntry }) } } },
+    "400": { description: "参数非法、混用两种操作或移动未来日期的记录", content: { "application/json": { schema: ApiError } } },
     "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
     "404": { description: "不存在", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "记录已移到其他餐次，请刷新后核对", content: { "application/json": { schema: ApiError } } },
   },
 });
 

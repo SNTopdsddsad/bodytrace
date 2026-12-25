@@ -103,6 +103,21 @@ test("移动客户端契约保留号码约束、密码重置响应和可空字�
   );
 });
 
+test("单条饮食记录的改克数与移动请求互斥，移动须核对原餐次", () => {
+  const patch = document.paths["/api/v1/meals/{id}"].patch;
+  const variants = patch.requestBody.content["application/json"].schema.anyOf;
+  assert.equal(variants.length, 2);
+  const grams = variants.find(schema => schema.properties.grams);
+  const move = variants.find(schema => schema.properties.mealType);
+  for (const [schema, keys] of [[grams, ["grams"]], [move, ["mealType", "expectedMealType"]]]) {
+    assert.equal(schema.additionalProperties, false);
+    assert.deepEqual(new Set(Object.keys(schema.properties)), new Set(keys));
+    assert.deepEqual(new Set(schema.required), new Set(keys));
+  }
+  assert.deepEqual(move.properties.expectedMealType.enum, move.properties.mealType.enum);
+  for (const status of [200, 400, 401, 404, 409]) assert.ok(patch.responses[status]);
+});
+
 test("桌面未绑定快照可返回空搭子，邀请必须携带绑定、日期和时段", () => {
   const { BuddyWidgetSnapshot, BuddyTodayResponse } = document.components.schemas;
   for (const schema of [BuddyWidgetSnapshot, BuddyTodayResponse]) {

@@ -214,14 +214,14 @@ Server Actions 可用于网页特定交互；核心业务仍有稳定 HTTP API�
 | GET /api/v1/foods/recents | 最近吃过的食物 | 全部记录先去重，再取最近 12 种 |
 | GET /api/v1/foods/reference | 搜索共享参考库 | 需登录，只读，最多 20 条 |
 | GET 与 POST /api/v1/meals | 按日查询与新增饮食记录 | 真实日历日期，新增不能为未来，营养快照 |
-| PATCH 与 DELETE /api/v1/meals/{id} | 改克数或删除记录 | 用原记录快照缩放 |
+| PATCH /api/v1/meals/{id} | 改克数或移动单条记录 | 改克数按原快照折算，移动只改所属餐次并核对原餐次，餐照归属不变 |
 | GET /api/v1/summary | 某天汇总 | 四餐、合计、当前每日目标 |
 | GET /api/v1/trends | 营养趋势 | 7–180 天，非法参数回落 30 |
 | GET 与 PUT /api/v1/goals | 每日目标 | 整体保存，返回 `{goals}` |
 | GET 与 PUT /api/v1/profile | 获取与保存本人资料 | PUT 必须提交性别、身高、目标体重，可用 null 表示未填 |
 | GET 与 POST /api/v1/measurements | 查询与新增指标 | `range=7/30/90/all`，JSON 请求体 `requestId` 幂等 |
 | GET、PATCH 与 DELETE /api/v1/measurements/{id} | 指标详情、修改与软删除 | 归属校验、`version` 冲突与幂等重试 |
-| PATCH 与 DELETE /api/v1/meals/{id} | 改克数或删除记录 | 删除食物时保留餐次照片 |
+| DELETE /api/v1/meals/{id} | 删除单条记录 | 删除食物时保留餐次照片 |
 | DELETE /api/v1/meals | 清空某天某餐的食物与照片 | 提交 summary.byMeal 对应版本，事务内核对并删除食物、标记照片，版本冲突返回 409 |
 | GET、POST /api/v1/meal-photos | 核对上传结果、添加照片 | POST 为 multipart `date`、`mealType`、`file` + 可选 UUID `requestId`；同编号同文件返回原照片；最多 6 张、8 MB、服务端转 WebP 去 EXIF |
 | DELETE /api/v1/meal-photos/{photoId} | 删除餐次照片 | 校验照片归属，保留删除标记 |
