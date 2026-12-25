@@ -52,7 +52,7 @@ function createExportHarness(t, options = {}) {
     return value;
   };
 
-  const db = drizzle(async (query, params, method) => {
+  const tx = drizzle(async (query, params, method) => {
     const plain = query
       .replace(/\s+for (?:update|share)$/i, "")
       .replace(/\s+on duplicate key update[\s\S]*$/i, " on conflict do nothing")
@@ -68,10 +68,11 @@ function createExportHarness(t, options = {}) {
   });
 
   let queue = Promise.resolve();
+  const transactionOptions = [];
   const transaction = async (run) => {
     sqlite.exec("BEGIN");
     try {
-      const res = await run(db);
+      const res = await run(tx);
       sqlite.exec("COMMIT");
       return res;
     } catch (err) {
@@ -79,10 +80,14 @@ function createExportHarness(t, options = {}) {
       throw err;
     }
   };
-  db.transaction = (run) => {
-    const next = queue.then(() => transaction(run));
-    queue = next.catch(() => {});
-    return next;
+  // 只在事务回调中提供查询能力，避免各模块绕过同一个快照读取数据。
+  const db = {
+    transaction(run, config) {
+      transactionOptions.push(config);
+      const next = queue.then(() => transaction(run));
+      queue = next.catch(() => {});
+      return next;
+    },
   };
 
   const state = {
@@ -185,8 +190,20 @@ function createExportHarness(t, options = {}) {
     { process, URLSearchParams },
   );
 
-  return { sqlite, state, exportService, exportRoute };
+  return { sqlite, state, exportService, exportRoute, transactionOptions };
 }
+
+test("每次导出都在同一个可重复读的只读事务中查询四类记录", async (t) => {
+  const { exportService, transactionOptions } = createExportHarness(t);
+  for (const scope of exportLib.EXPORT_SCOPES) {
+    const payload = await exportService.getJournalExportData("user-pro", { scope }, "Production");
+    assert.equal(payload.scope, scope);
+    assert.equal(transactionOptions.length, 1);
+    const config = transactionOptions.pop();
+    assert.equal(config?.isolationLevel, "repeatable read");
+    assert.equal(config?.accessMode, "read only");
+  }
+});
 
 test("导出查询参数校验：支持 all / 90d / 30d / day，拦截未来日期、多余参数、重复参数及非 day 传 date", () => {
   const today = "2026-12-25";

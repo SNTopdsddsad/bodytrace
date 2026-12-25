@@ -113,6 +113,7 @@ export async function getJournalExportData(
   const timeZone =
     (typeof process !== "undefined" ? process.env?.APP_TIMEZONE : undefined) ?? "Asia/Shanghai";
 
+  // 显式指定可重复读，防止其他设备在分表查询之间写入，使同一份导出混入不同时点的数据。
   return db.transaction(async (tx) => {
     const [goalRow] = await tx
       .select()
@@ -314,5 +315,8 @@ export async function getJournalExportData(
       supplementIntakes,
       workoutLogs,
     };
+  }, {
+    isolationLevel: "repeatable read",
+    accessMode: "read only",
   });
 }
