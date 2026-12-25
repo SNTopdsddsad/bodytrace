@@ -206,8 +206,8 @@ WHERE deleted_at IS NULL AND deletion_requested_at <= UTC_TIMESTAMP(3) - INTERVA
 | `npm run test:ai` | 无需数据库或真实密钥，验证 DeepSeek 连接探测、每轮搜索及失败取消、个人食物范围、本地密钥隔离、草稿修订与记餐数据 |
 | `npm run test:meal-photo` | 无需数据库和 COS，验证真实 AVIF、WebP 转码、响应丢失核对、固定编号重试、餐次切换取消和保存结果未知 |
 | `npm run test:meal-photo-integration` | 隔离 MySQL 应用，只替换 COS，验证旧表迁移、空餐、并发幂等与配额、账号隔离、删除重放与清空 |
-| `npm run test:meal-reuse` | 无需数据库，验证历史餐次分组筛选、日期文案、参数校验、防重复提交、同编号重试，以及单条记录移动时的快照保留和冲突处理 |
-| `npm run test:meal-reuse-integration` | 隔离 MySQL 应用，验证历史餐次查询、整餐事务复制、营养基准与快照保留、幂等重放、并发移动、餐照归属、版本变化、账号隔离与清空 |
+| `npm run test:meal-reuse` | 无需数据库，验证历史餐次分组筛选、日期文案、参数校验、防重复提交、同编号重试，以及单条记录编辑和移动时的快照保留与冲突处理 |
+| `npm run test:meal-reuse-integration` | 隔离 MySQL 应用，验证历史餐次查询、整餐事务复制、营养基准与快照保留、幂等重放、并发移动和编辑、餐照归属、版本变化、账号隔离与清空 |
 | `npm run test:measurement-integration` | 独立本地 MySQL 测试应用，验证记录、重试、编辑冲突、删除与账号隔离 |
 | `npm run test:supplement-integration` | 独立本地 MySQL 测试应用，验证补剂库、多时段打卡、批量全服、快照保护、乐观锁冲突、清空与账号隔离 |
 | `npm run test:workouts` | 无需数据库，验证逐组容量与最大重量计算、首次基准与历史新高判定、自然周边界及参数校验 |
@@ -284,7 +284,7 @@ src/
 | GET | `/api/v1/meals/recent?date=&days=14&mealType=` | 近 N 天可复用历史餐次摘要 |
 | POST | `/api/v1/meals` | 记一笔（按 `foodId` 或一次性每 100g 营养快照 `{date, mealType, name, grams, calories, ...}`） |
 | POST | `/api/v1/meals/copy` | 单事务复用历史餐次（按 `requestId` 幂等，沿用原营养基准，不复制照片） |
-| PATCH | `/api/v1/meals/:id` | 改克数时按固定基准折算营养，移动时只改所属餐次并保留原记录 |
+| PATCH | `/api/v1/meals/:id` | 按版本编辑单条记录的名称、克数和指定营养值，兼容单独改克数或移动餐次 |
 | DELETE | `/api/v1/meals/:id` | 删除 |
 | POST | `/api/v1/meal-photos` | 上传单张照片；multipart `date`、`mealType`、`file` + 可选 `requestId` |
 | GET | `/api/v1/meal-photos?requestId=` | 核对一次上传结果；不用于获取照片列表 |

@@ -214,7 +214,7 @@ Server Actions 可用于网页特定交互；核心业务仍有稳定 HTTP API�
 | GET /api/v1/foods/recents | 最近吃过的食物 | 全部记录先去重，再取最近 12 种 |
 | GET /api/v1/foods/reference | 搜索共享参考库 | 需登录，只读，最多 20 条 |
 | GET 与 POST /api/v1/meals | 按日查询与新增饮食记录 | 真实日历日期，新增不能为未来，营养快照 |
-| PATCH /api/v1/meals/{id} | 改克数或移动单条记录 | 改克数按原快照折算，移动只改所属餐次并核对原餐次，餐照归属不变 |
+| PATCH /api/v1/meals/{id} | 按字段编辑或移动单条记录 | 编辑核对原版本并保留未修改的营养基准，改克数按基准折算，移动核对原餐次，餐照归属不变 |
 | GET /api/v1/summary | 某天汇总 | 四餐、合计、当前每日目标 |
 | GET /api/v1/trends | 营养趋势 | 7–180 天，非法参数回落 30 |
 | GET 与 PUT /api/v1/goals | 每日目标 | 整体保存，返回 `{goals}` |

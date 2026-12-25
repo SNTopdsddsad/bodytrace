@@ -5,7 +5,7 @@
  * 这里的函数，保证两边行为完全一致，规则只写一遍。
  */
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, desc, eq, getTableColumns, gte, inArray, isNull, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import { food, foodReference, mealCopyRequest, mealEntry, mealPhoto, user } from "@/db/schema";
@@ -25,33 +25,72 @@ import type { MealPhotoDto } from "@/lib/meal-photo";
 import { deletePhotoObjectsBestEffort, getPhotosForDay } from "./meal-photos";
 import { mealSlotSchema, mealWriteSlotSchema } from "./meal-slot";
 
-const { nutritionBasis, ...entryColumns } = getTableColumns(mealEntry);
+type EntryRow = typeof mealEntry.$inferSelect;
+type MealEntryDto = MealEntry & { editVersion: string; per100g: MacroLike };
 
 function snapshot({ calories, protein, carbs, fat }: MacroLike, grams: number) {
   return { calories, protein, carbs, fat, grams };
 }
 
+/** 固定字段顺序，不依赖 MySQL JSON 的键序。即使整份营养舍入后相同，基准变化仍使旧版本失效。 */
+function entryVersion(row: EntryRow) {
+  const basis = row.nutritionBasis;
+  return createHash("sha256").update(JSON.stringify([
+    row.userId, row.id, row.date, row.mealType, row.mealTime, row.createdAt,
+    row.foodId, row.referenceCode, row.name, snapshot(row, row.grams),
+    basis && snapshot(basis, basis.grams),
+  ])).digest("hex");
+}
+
+function per100g(value: number, grams: number) {
+  return grams === 100 ? value : value * 100 / grams;
+}
+
+/** 返回本人编辑所需的每 100g 原始精度，隐藏内部基准的存储结构。 */
+export function mealEntryDto(row: EntryRow): MealEntryDto {
+  const { nutritionBasis, ...entry } = row;
+  const basis = nutritionBasis ?? entry;
+  return {
+    ...entry,
+    editVersion: entryVersion(row),
+    per100g: {
+      calories: per100g(basis.calories, basis.grams), protein: per100g(basis.protein, basis.grams),
+      carbs: per100g(basis.carbs, basis.grams), fat: per100g(basis.fat, basis.grams),
+    },
+  };
+}
+
+const gramsSchema = z.number().min(1).max(5000);
+const nutrientSchema = z.number().min(0).max(200);
+const versionSchema = z.string().regex(/^[0-9a-f]{64}$/);
+const editableFields = {
+  name: z.string().trim().min(1).max(100),
+  grams: gramsSchema,
+  calories: z.number().min(0).max(2000),
+  protein: nutrientSchema,
+  carbs: nutrientSchema,
+  fat: nutrientSchema,
+};
+
 const mealCreateByFoodSchema = mealWriteSlotSchema.extend({
   foodId: z.string().uuid(),
-  grams: z.number().min(1).max(5000),
+  grams: gramsSchema,
 });
 
 /** 公共食物参考库直记（模式 3）：按 referenceCode 读取公共库营养基准并保存快照，绝不往个人库克隆副本。 */
 const mealCreateByReferenceSchema = mealWriteSlotSchema.extend({
   referenceCode: z.string().trim().min(1).max(32),
-  grams: z.number().min(1).max(5000),
+  grams: gramsSchema,
 });
 
 /** 一次性快照记餐：不先写入个人食物库，按每 100g 营养基准折算并保存快照。 */
 const mealCreateSnapshotSchema = mealWriteSlotSchema.extend({
   foodId: z.null().optional(),
   referenceCode: z.null().optional(),
-  name: z.string().trim().min(1).max(100),
-  grams: z.number().min(1).max(5000),
-  calories: z.number().min(0).max(2000),
-  protein: z.number().min(0).max(200).default(0),
-  carbs: z.number().min(0).max(200).default(0),
-  fat: z.number().min(0).max(200).default(0),
+  ...editableFields,
+  protein: nutrientSchema.default(0),
+  carbs: nutrientSchema.default(0),
+  fat: nutrientSchema.default(0),
 });
 
 /** API 入参校验：支持按个人食物库 foodId、公共参考库 referenceCode 或一次性每 100g 营养快照记餐。 */
@@ -66,17 +105,25 @@ const mealMoveSchema = z.strictObject({
   expectedMealType: mealSlotSchema.shape.mealType,
 });
 
-/** 改份量与移餐互斥，移动不接收客户端传入的营养、日期或时间。 */
-export const mealPatchSchema = z.union([
-  z.strictObject({ grams: z.number().min(1).max(5000) }),
-  mealMoveSchema,
-], { error: "请单独提交 1–5000 克的份量，或同时指定原餐次与目标餐次。" });
+const mealEditSchema = z.strictObject({
+  expectedVersion: versionSchema,
+  changes: z.strictObject(editableFields).partial()
+    .refine(fields => Object.values(fields).some(value => value !== undefined), "请至少修改一个字段。")
+    .meta({ minProperties: 1 }),
+});
 
-export class MealMoveConflict extends Error {}
-export class MealMoveFutureDate extends Error {}
+/** 旧版克数、移餐和带版本的单条编辑互斥。未传入的营养字段没有默认值。 */
+export const mealPatchSchema = z.union([
+  z.strictObject({ grams: gramsSchema }),
+  mealMoveSchema,
+  mealEditSchema,
+], { error: "请单独提交份量、餐次变更，或带原记录版本的修改内容。" });
+
+export class MealEntryConflict extends Error {}
+export class MealEntryFutureDate extends Error {}
 
 export const mealClearSchema = mealSlotSchema.extend({
-  version: z.string().regex(/^[0-9a-f]{64}$/),
+  version: versionSchema,
 }).strict();
 
 export { mealCopySchema };
@@ -102,7 +149,7 @@ function mealCopyPayloadHash(input: z.infer<typeof mealCopySchema>): string {
 export async function addEntry(
   userId: string,
   input: z.infer<typeof mealCreateSchema>,
-): Promise<MealEntry | null> {
+): Promise<MealEntryDto | null> {
   let foodId: string | null = null;
   let referenceCode: string | null = null;
   let name: string;
@@ -171,64 +218,67 @@ export async function addEntry(
         fat: macro.fat,
       })
       .$returningId();
-    const [row] = await tx.select(entryColumns).from(mealEntry).where(and(eq(mealEntry.id, id), eq(mealEntry.userId, userId)));
+    const [row] = await tx.select().from(mealEntry).where(and(eq(mealEntry.id, id), eq(mealEntry.userId, userId)));
     return row;
   });
-  return row ?? null;
+  return row ? mealEntryDto(row) : null;
 }
 
-/** 修改某条记录的克数：营养值从固定基准折算（对已删食物的记录同样有效）。 */
-export async function updateEntryGrams(
-  userId: string,
-  id: string,
-  grams: number,
-): Promise<MealEntry | null> {
-  const row = await db.transaction(async (tx) => {
-    const [entry] = await tx
-      .select({ ...entryColumns, nutritionBasis })
-      .from(mealEntry)
-      .where(and(eq(mealEntry.id, id), eq(mealEntry.userId, userId)))
-      .for("update");
-    if (!entry) return null;
+type EntryChanges = z.infer<typeof mealEditSchema>["changes"];
+type EntryPatch = Partial<Pick<EntryRow, keyof EntryChanges | "nutritionBasis" | "mealType">>;
 
-    // 旧记录首次修改时固定已有的克数和营养值，食物可能早已变更或删除。
-    const basis = entry.nutritionBasis ?? snapshot(entry, entry.grams);
-    await tx
-      .update(mealEntry)
-      .set({
-        grams,
-        nutritionBasis: basis,
-        ...scaleMacro(basis, grams, basis.grams),
-      })
-      .where(and(eq(mealEntry.id, id), eq(mealEntry.userId, userId)));
-    const [row] = await tx.select(entryColumns).from(mealEntry).where(and(eq(mealEntry.id, id), eq(mealEntry.userId, userId)));
-    return row ?? null;
-  });
-  return row;
+/** 不从舍入后的总量反推已有营养基准。旧记录首次改份量或营养时，以原始份量为基准。 */
+function changedFields(row: EntryRow, input: z.infer<typeof mealPatchSchema>): EntryPatch {
+  if ("mealType" in input) {
+    if (row.mealType === input.mealType) return {};
+    if (row.mealType !== input.expectedMealType) {
+      throw new MealEntryConflict("记录所属餐次已变化，请刷新后重试。");
+    }
+    return { mealType: input.mealType };
+  }
+  if ("changes" in input && entryVersion(row) !== input.expectedVersion) {
+    throw new MealEntryConflict("记录已被修改，请核对最新内容后再编辑。");
+  }
+  const changes: EntryChanges = "changes" in input ? input.changes : input;
+  const patch: EntryPatch = {};
+  if (changes.name !== undefined && changes.name !== row.name) patch.name = changes.name;
+  if (changes.grams !== undefined && changes.grams !== row.grams) patch.grams = changes.grams;
+
+  const nutrients = ["calories", "protein", "carbs", "fat"] as const;
+  const edited: (keyof MacroLike)[] = [];
+  const original = row.nutritionBasis ?? row;
+  const basis = snapshot(original, original.grams);
+  for (const key of nutrients) {
+    const value = changes[key];
+    if (value === undefined || value === per100g(original[key], original.grams)) continue;
+    basis[key] = basis.grams === 100 ? value : value * basis.grams / 100;
+    edited.push(key);
+  }
+  if (patch.grams === undefined && !edited.length) return patch;
+  if (edited.length || !row.nutritionBasis) patch.nutritionBasis = basis;
+  // 份量变化时整份重新折算，否则连未编辑分量的历史舍入结果都保持原样。
+  const totals = scaleMacro(basis, patch.grams ?? row.grams, basis.grams);
+  for (const key of patch.grams === undefined ? edited : nutrients) patch[key] = totals[key];
+  return patch;
 }
 
-/** 只更新原记录的餐次，保留当时的食物、营养基准及时间。餐照仍归原餐次。 */
-export async function moveEntry(
+/** 所有编辑只写原记录。与整餐清空、复用保持相同加锁顺序，锁内核对本人记录及版本。 */
+export async function editEntry(
   userId: string,
   id: string,
-  { mealType, expectedMealType }: z.infer<typeof mealMoveSchema>,
-): Promise<MealEntry | null> {
+  input: z.infer<typeof mealPatchSchema>,
+): Promise<MealEntryDto | null> {
   return db.transaction(async (tx) => {
-    // 与整餐清空及复用保持相同的加锁顺序，避免移动时漏掉来源或目标餐次的版本变化。
     await tx.select({ id: user.id }).from(user).where(eq(user.id, userId)).for("update");
     const owned = and(eq(mealEntry.id, id), eq(mealEntry.userId, userId));
-    const [entry] = await tx.select(entryColumns).from(mealEntry).where(owned).for("update");
+    const [entry] = await tx.select().from(mealEntry).where(owned).for("update");
     if (!entry) return null;
-    if (entry.date > todayStr()) throw new MealMoveFutureDate("不能移动未来日期的记录。");
-    // 请求成功但回执丢失时，重试同一目标可直接确认；其他设备移到第三餐则需重新核对。
-    if (entry.mealType === mealType) return entry;
-    if (entry.mealType !== expectedMealType) {
-      throw new MealMoveConflict("记录所属餐次已变化，请刷新后重试。");
-    }
-
-    await tx.update(mealEntry).set({ mealType }).where(owned);
-    const [moved] = await tx.select(entryColumns).from(mealEntry).where(owned);
-    return moved ?? null;
+    if (entry.date > todayStr()) throw new MealEntryFutureDate("不能修改未来日期的记录。");
+    const patch = changedFields(entry, input);
+    if (!Object.keys(patch).length) return mealEntryDto(entry);
+    await tx.update(mealEntry).set(patch).where(owned);
+    const [updated] = await tx.select().from(mealEntry).where(owned);
+    return mealEntryDto(updated);
   });
 }
 
@@ -241,12 +291,10 @@ export async function deleteEntry(userId: string, id: string) {
 /** 仅使用已保存的内容生成版本，签名图片地址刷新或查询顺序变化均不影响确认。 */
 function mealVersion(
   userId: string, date: string, mealType: MealType,
-  entries: Pick<MealEntry, "id" | "grams">[], photos: { id: string }[],
+  versions: string[], photos: { id: string }[],
 ) {
-  const portions = entries.map(({ id, grams }) => [id, grams] as const)
-    .sort(([a], [b]) => a.localeCompare(b));
   const photoIds = photos.map(({ id }) => id).sort();
-  return createHash("sha256").update(JSON.stringify([userId, date, mealType, portions, photoIds])).digest("hex");
+  return createHash("sha256").update(JSON.stringify([userId, date, mealType, versions.sort(), photoIds])).digest("hex");
 }
 
 export async function clearMeal(userId: string, { date, mealType, version }: z.infer<typeof mealClearSchema>) {
@@ -254,11 +302,11 @@ export async function clearMeal(userId: string, { date, mealType, version }: z.i
     await tx.select({ id: user.id }).from(user).where(eq(user.id, userId)).for("update");
     const entryFilter = and(eq(mealEntry.userId, userId), eq(mealEntry.date, date), eq(mealEntry.mealType, mealType));
     const photoFilter = and(eq(mealPhoto.userId, userId), eq(mealPhoto.date, date), eq(mealPhoto.mealType, mealType), isNull(mealPhoto.deletedAt));
-    const entries = await tx.select({ id: mealEntry.id, grams: mealEntry.grams }).from(mealEntry)
+    const entries = await tx.select().from(mealEntry)
       .where(entryFilter).for("update");
     const photos = await tx.select({ id: mealPhoto.id, objectKey: mealPhoto.objectKey, thumbKey: mealPhoto.thumbKey })
       .from(mealPhoto).where(photoFilter).for("update");
-    if (mealVersion(userId, date, mealType, entries, photos) !== version) return null;
+    if (mealVersion(userId, date, mealType, entries.map(entryVersion), photos) !== version) return null;
 
     if (entries.length) await tx.delete(mealEntry).where(entryFilter);
     if (photos.length) await tx.update(mealPhoto).set({ deletedAt: new Date() }).where(photoFilter);
@@ -276,13 +324,13 @@ export async function clearMeal(userId: string, { date, mealType, version }: z.i
 export async function getDayEntries(
   userId: string,
   date: string,
-): Promise<MealEntry[]> {
+): Promise<MealEntryDto[]> {
   const entries = await db
-    .select(entryColumns)
+    .select()
     .from(mealEntry)
     .where(and(eq(mealEntry.userId, userId), eq(mealEntry.date, date)))
     .orderBy(asc(mealEntry.createdAt), asc(mealEntry.id));
-  return entries;
+  return entries.map(mealEntryDto);
 }
 
 /**
@@ -340,7 +388,7 @@ export async function getRecentMeals(
 export async function copyMealEntries(
   userId: string,
   input: z.infer<typeof mealCopySchema>,
-): Promise<{ entries: MealEntry[]; created: boolean }> {
+): Promise<{ entries: MealEntryDto[]; created: boolean }> {
   const payloadHash = mealCopyPayloadHash(input);
 
   return db.transaction(async (tx) => {
@@ -372,7 +420,7 @@ export async function copyMealEntries(
         throw new MealCopyConflict("这次复用的记录已删除，请重新操作。");
       }
       const existingRows = await tx
-        .select(entryColumns)
+        .select()
         .from(mealEntry)
         .where(and(eq(mealEntry.userId, userId), inArray(mealEntry.id, savedIds)));
       if (existingRows.length === 0) {
@@ -381,12 +429,13 @@ export async function copyMealEntries(
       const byId = new Map(existingRows.map((row) => [row.id, row]));
       const ordered = savedIds
         .map((id) => byId.get(id))
-        .filter((row): row is MealEntry => row !== undefined);
+        .filter(row => row !== undefined)
+        .map(mealEntryDto);
       return { entries: ordered, created: false };
     }
 
     const sourceRows = await tx
-      .select({ ...entryColumns, nutritionBasis })
+      .select()
       .from(mealEntry)
       .where(
         and(
@@ -451,13 +500,14 @@ export async function copyMealEntries(
     });
 
     const insertedRows = await tx
-      .select(entryColumns)
+      .select()
       .from(mealEntry)
       .where(and(eq(mealEntry.userId, userId), inArray(mealEntry.id, entryIds)));
     const byId = new Map(insertedRows.map((row) => [row.id, row]));
     const ordered = entryIds
       .map((id) => byId.get(id))
-      .filter((row): row is MealEntry => row !== undefined);
+      .filter(row => row !== undefined)
+      .map(mealEntryDto);
     return { entries: ordered, created: true };
   });
 }
@@ -465,7 +515,7 @@ export async function copyMealEntries(
 export type DaySummary = {
   date: string;
   /** 按餐次分组的记录 */
-  byMeal: { mealType: MealType; label: string; version: string; entries: MealEntry[]; photos: MealPhotoDto[] }[];
+  byMeal: { mealType: MealType; label: string; version: string; entries: MealEntryDto[]; photos: MealPhotoDto[] }[];
   /** 全天合计 */
   totals: MacroLike;
   goals: { calories: number; protein: number; carbs: number; fat: number };
@@ -488,7 +538,7 @@ export async function getDaySummary(userId: string, date: string): Promise<DaySu
     const mealPhotos = photos.get(mealType) ?? [];
     return {
       mealType, label: MEAL_LABELS[mealType], entries: mealEntries, photos: mealPhotos,
-      version: mealVersion(userId, date, mealType, mealEntries, mealPhotos),
+      version: mealVersion(userId, date, mealType, mealEntries.map(entry => entry.editVersion), mealPhotos),
     };
   });
 

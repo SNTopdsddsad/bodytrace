@@ -1,4 +1,4 @@
-// 历史餐次复用与原地移动隔离集成测试；只创建合成账号，结束后按记录清理。
+// 历史餐次复用、移动与编辑隔离集成测试。只创建合成账号，结束后按记录清理。
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { startLocalTestApp } from "./lib/local-test-app.mjs";
@@ -336,6 +336,8 @@ try {
     [entryA.name, entryB.name, entryAi.name, entryLegacy.name],
   );
   assert(entries.every((entry) => !("nutritionBasis" in entry) && entry.date === today && entry.mealType === "breakfast"));
+  assert(entries.every(entry => /^[0-9a-f]{64}$/.test(entry.editVersion)));
+  assert.deepEqual(entries[0].per100g, { calories: 120, protein: 24, carbs: 1, fat: 2 });
   // entryA 沿用原 120 kcal/100g 基准（200g = 240 kcal），不是修改后的 999，并保留 foodId
   assert.equal(entries[0].foodId, foodA.id);
   assert.equal(entries[0].calories, 240);
@@ -463,11 +465,16 @@ try {
   const beforeRows = await readRows();
   const expectedRows = mealType => beforeRows.map(row => row.id === entryA.id ? { ...row, meal_type: mealType } : row);
   const before = await readSummary();
+  assert.deepEqual(before.breakfast.entries.find(row => row.id === entryA.id), entryA);
   assert.equal((await api(b, entryPath, "PATCH", move)).status, 404);
+  let movedVersion;
   for (let attempt = 0; attempt < 2; attempt++) {
     const moved = await api(a, entryPath, "PATCH", move);
     assert.equal(moved.status, 200);
-    assert.deepEqual(moved.json.entry, { ...entryA, mealType: "dinner" });
+    movedVersion ??= moved.json.entry.editVersion;
+    assert.match(movedVersion, /^[0-9a-f]{64}$/);
+    assert.notEqual(movedVersion, entryA.editVersion);
+    assert.deepEqual(moved.json.entry, { ...entryA, mealType: "dinner", editVersion: movedVersion });
     assert.deepEqual(await readRows(), expectedRows("dinner"));
   }
   check("移动和重试只改变原行餐次，保留记录编号、餐食时间、营养快照及食物关联", true);
@@ -477,7 +484,7 @@ try {
   assert.notEqual(after.breakfast.version, before.breakfast.version);
   assert.notEqual(after.dinner.version, before.dinner.version);
   assert.deepEqual(after.breakfast.entries, before.breakfast.entries.filter(entry => entry.id !== entryA.id));
-  assert.deepEqual(after.dinner.entries, [{ ...entryA, mealType: "dinner" }]);
+  assert.deepEqual(after.dinner.entries, [{ ...entryA, mealType: "dinner", editVersion: movedVersion }]);
   assert.equal(before.breakfast.photos.length, 1);
   assert.deepEqual(after.breakfast.photos.map(photo => photo.id), before.breakfast.photos.map(photo => photo.id));
   assert.deepEqual(after.dinner.photos, []);
@@ -492,6 +499,37 @@ try {
   assert.deepEqual(await readRows(), expectedRows(winner.mealType));
   check("两台设备并发移往不同餐次时只有一方成功，另一方收到冲突，记录不丢失或重复", true);
 
+  const current = (await readSummary())[winner.mealType];
+  assert.deepEqual(current.entries, [winner]);
+  const edit = name => ({ expectedVersion: winner.editVersion, changes: { name } });
+  assert.equal((await api(b, entryPath, "PATCH", edit("越权修改"))).status, 404);
+  const names = ["第一台设备修改", "第二台设备修改"];
+  const edits = await Promise.all(names.map(name => api(a, entryPath, "PATCH", edit(name))));
+  assert.deepEqual(edits.map(result => result.status).sort(), [200, 409]);
+  const index = edits.findIndex(result => result.status === 200);
+  const renamed = edits[index].json.entry;
+  assert.notEqual(renamed.editVersion, winner.editVersion);
+  assert.deepEqual(renamed, { ...winner, name: names[index], editVersion: renamed.editVersion });
+  const renamedRows = expectedRows(winner.mealType).map(row => row.id === entryA.id ? { ...row, name: names[index] } : row);
+  assert.deepEqual(await readRows(), renamedRows);
+  const library = (await api(a, "/api/v1/foods")).json.foods.find(food => food.id === foodA.id);
+  assert.equal(library.name, foodA.name);
+  assert.equal(library.calories, 999);
+  check("两台设备同时改名只有一方成功，仅改当前记录名称，食物库和原始营养基准不变", true);
+
+  const latest = (await readSummary())[winner.mealType];
+  assert.deepEqual(latest.entries, [renamed]);
+  assert.notEqual(latest.version, current.version);
+  const clear = version => api(a, "/api/v1/meals", "DELETE", { date: yesterday, mealType: winner.mealType, version });
+  assert.equal((await clear(current.version)).status, 409);
+  assert.deepEqual(await readRows(), renamedRows);
+  const cleared = await clear(latest.version);
+  assert.equal(cleared.status, 200);
+  assert.deepEqual(cleared.json.cleared, { mealEntries: 1, mealPhotos: 0 });
+  assert.equal((await api(a, entryPath, "PATCH", edit("已删除"))).status, 404);
+  assert.deepEqual(await readRows(), beforeRows.filter(row => row.id !== entryA.id));
+  check("改名使整餐旧清空版本失效，用新版本清空后编辑旧记录不能复活条目", true);
+
   // 一键清空释放当前用户的复用幂等记录，不影响其他账号
   assert.equal((await api(a, "/api/v1/records", "DELETE")).status, 200);
   const [[aCopyReqs]] = await pool.execute(
@@ -504,7 +542,7 @@ try {
   );
   check("一键清空同步清理当前用户的复用幂等记录且不影响他人", aCopyReqs.count === 0 && bCopyReqs.count === 1);
 
-  console.log(`\n${passed} 项餐次复用与移动集成检查通过。`);
+  console.log(`\n${passed} 项餐次复用、移动与编辑集成检查通过。`);
 } finally {
   try {
     await stop();

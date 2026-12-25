@@ -152,24 +152,26 @@ const ReferenceFood = registry.register(
   }),
 );
 
-const MealEntry = registry.register(
-  "MealEntry",
-  z.object({
-    id: uuid,
-    userId: z.string(),
-    date: z.string(),
-    mealType: z.enum(MEAL_ORDER),
-    mealTime: mealWriteSlotSchema.shape.mealTime.unwrap().nullable(),
-    foodId: uuid.nullable().describe("一次性快照记餐或原食物删除后为 null，记录仍可改克数、可删除"),
-    name: z.string(),
-    grams: z.number(),
-    calories: z.number(),
-    protein: z.number(),
-    carbs: z.number(),
-    fat: z.number(),
-    createdAt: dateTime,
-  }),
-);
+const mealEntryFields = z.object({
+  id: uuid,
+  userId: z.string(),
+  date: z.string(),
+  mealType: z.enum(MEAL_ORDER),
+  mealTime: mealWriteSlotSchema.shape.mealTime.unwrap().nullable(),
+  foodId: uuid.nullable().describe("一次性快照记餐或原食物删除后为 null，记录仍可改克数、可删除"),
+  name: z.string(),
+  grams: z.number(),
+  calories: z.number(),
+  protein: z.number(),
+  carbs: z.number(),
+  fat: z.number(),
+  createdAt: dateTime,
+  referenceCode: z.string().nullable().describe("命中公共食物参考库直记时的 foodCode；个人库或快照记餐为 null"),
+});
+const MealEntry = registry.register("MealEntry", mealEntryFields.extend({
+  editVersion: z.string().regex(/^[0-9a-f]{64}$/).describe("编辑单条记录时原样回传为 expectedVersion"),
+  per100g: Macro.describe("该记录当前的每 100g 营养值，编辑和预览应使用此精度"),
+}));
 const RecentMealItem = registry.register(
   "RecentMealItem",
   z.object({
@@ -811,18 +813,18 @@ registry.registerPath({
   path: "/api/v1/meals/{id}",
   operationId: "updateMealEntry",
   tags: ["饮食记录"],
-  summary: "修改克数或移动单条饮食记录",
-  description: "两种操作互斥。单独提交 grams 时从记录的固定基准折算营养，支持小数克数及原食物已删除的记录。移动时提交原餐次 expectedMealType 和目标餐次 mealType，只修改该记录的餐次，保留 ID、日期、时间、食物来源与营养快照，餐照留在原餐次。已在目标餐次时重复请求返回原记录，已移至其他餐次时返回 409。",
+  summary: "按字段编辑或移动单条饮食记录",
+  description: "编辑时用打开记录时的 editVersion 作为 expectedVersion，changes 只传改过的字段，营养按每 100g 传值，0 表示清零。仅改名保留原营养和基准，改份量按基准折算，食物库及餐照不变。版本过期返回 409。仍兼容单独提交 grams。移餐单独提交 expectedMealType 和 mealType，已在目标餐次时返回原记录，已在第三餐次时返回 409。",
   request: {
     params: z.object({ id: uuid }),
     body: { required: true, content: { "application/json": { schema: mealPatchSchema } } },
   },
   responses: {
     "200": { description: "更新成功", content: { "application/json": { schema: z.object({ entry: MealEntry }) } } },
-    "400": { description: "参数非法、混用两种操作或移动未来日期的记录", content: { "application/json": { schema: ApiError } } },
+    "400": { description: "参数非法、空修改、混用操作或修改未来日期的记录", content: { "application/json": { schema: ApiError } } },
     "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
     "404": { description: "不存在", content: { "application/json": { schema: ApiError } } },
-    "409": { description: "记录已移到其他餐次，请刷新后核对", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "原记录版本或所属餐次发生变化，请刷新后核对", content: { "application/json": { schema: ApiError } } },
   },
 });
 
@@ -2076,12 +2078,7 @@ registry.registerPath({
   },
 });
 
-const ExportMealEntry = registry.register(
-  "ExportMealEntry",
-  MealEntry.extend({
-    referenceCode: z.string().nullable().describe("命中公共食物参考库直记时的 foodCode；个人库或快照记餐为 null"),
-  }),
-);
+const ExportMealEntry = registry.register("ExportMealEntry", mealEntryFields);
 
 const ExportWorkoutLog = registry.register(
   "ExportWorkoutLog",

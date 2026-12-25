@@ -103,18 +103,29 @@ test("移动客户端契约保留号码约束、密码重置响应和可空字�
   );
 });
 
-test("单条饮食记录的改克数与移动请求互斥，移动须核对原餐次", () => {
+test("单条编辑、旧版改克数与移动请求互斥，编辑校验版本且至少传一个改动", () => {
   const patch = document.paths["/api/v1/meals/{id}"].patch;
   const variants = patch.requestBody.content["application/json"].schema.anyOf;
-  assert.equal(variants.length, 2);
+  assert.equal(variants.length, 3);
   const grams = variants.find(schema => schema.properties.grams);
   const move = variants.find(schema => schema.properties.mealType);
-  for (const [schema, keys] of [[grams, ["grams"]], [move, ["mealType", "expectedMealType"]]]) {
+  const edit = variants.find(schema => schema.properties.changes);
+  for (const [schema, keys] of [[grams, ["grams"]], [move, ["mealType", "expectedMealType"]], [edit, ["expectedVersion", "changes"]]]) {
     assert.equal(schema.additionalProperties, false);
     assert.deepEqual(new Set(Object.keys(schema.properties)), new Set(keys));
     assert.deepEqual(new Set(schema.required), new Set(keys));
   }
   assert.deepEqual(move.properties.expectedMealType.enum, move.properties.mealType.enum);
+  const { changes, expectedVersion } = edit.properties;
+  assert.equal(changes.minProperties, 1);
+  assert.equal(changes.additionalProperties, false);
+  assert.deepEqual(new Set(Object.keys(changes.properties)), new Set(["name", "grams", "calories", "protein", "carbs", "fat"]));
+  assert.ok(Object.values(changes.properties).every(property => !("default" in property)));
+  const record = document.components.schemas.MealEntry;
+  assert.equal(expectedVersion.pattern, record.properties.editVersion.pattern);
+  for (const key of ["editVersion", "per100g", "referenceCode"]) assert.ok(record.required.includes(key));
+  assert.ok(!("nutritionBasis" in record.properties));
+  assert.ok(!("editVersion" in document.components.schemas.ExportMealEntry.properties));
   for (const status of [200, 400, 401, 404, 409]) assert.ok(patch.responses[status]);
 });
 
