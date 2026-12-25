@@ -401,17 +401,69 @@ test("免费试用只认可 FREE_TRIAL，签名续期信息须一致且不能由
   const result = await submit({ ...tx, offerType: 1, offerDiscountType: "PAY_AS_YOU_GO" });
   assert.equal(result.entitlement.status, "active");
   assert.equal(result.entitlement.autoRenew, false);
+  assert.equal(result.entitlement.autoRenewKnown, false);
+  assert.equal((await member()).autoRenewKnown, false);
   assert.equal(sqlite.prepare("SELECT trial_used_at FROM bodytrace_user_entitlement").get().trial_used_at, null);
-  assert.equal((await submit(tx, renew)).entitlement.autoRenew, true);
+  const enabled = (await submit(tx, renew)).entitlement;
+  assert.equal(enabled.autoRenew, true);
+  assert.equal(enabled.autoRenewKnown, true);
   await send("DID_CHANGE_RENEWAL_STATUS", tx, { ...renew, signedDate: now, autoRenewStatus: 0 },
     { subtype: "AUTO_RENEW_DISABLED" });
   await submit(tx);
   await submit(tx, renew);
-  assert.equal((await member()).autoRenew, false);
+  const disabled = await member();
+  assert.equal(disabled.autoRenew, false);
+  assert.equal(disabled.autoRenewKnown, true);
   assert.equal(count("subscription_event"), 2);
   const second = scenario(t);
   assert.equal((await second.submit({ ...tx, offerDiscountType: "FREE_TRIAL" })).entitlement.status, "trialing");
   assert.ok(second.sqlite.prepare("SELECT trial_used_at FROM bodytrace_user_entitlement").get().trial_used_at);
+});
+
+test("续订状态只认当前账期的签名，新账期缺凭证时不沿用上期设置", async (t) => {
+  const { tx, renew, submit, member, newTx, lifetimeTx } = scenario(t);
+  assert.equal((await member()).autoRenewKnown, false);
+  assert.equal((await submit(tx, renew)).entitlement.autoRenewKnown, true);
+  const next = (await submit(newTx)).entitlement;
+  assert.equal(next.isPro, true);
+  assert.equal(next.autoRenewKnown, false);
+  await submit(tx, renew);
+  assert.equal((await member()).autoRenewKnown, false);
+  const off = (await submit(newTx, { ...renew, autoRenewStatus: 0, signedDate: now })).entitlement;
+  assert.equal(off.autoRenew, false);
+  assert.equal(off.autoRenewKnown, true);
+  const lifetime = (await submit(lifetimeTx)).entitlement;
+  assert.equal(lifetime.plan, "pro_lifetime");
+  assert.equal(lifetime.autoRenewKnown, false);
+});
+
+test("权益与签名链必须属于同一账号、订单、账期和来源，历史快照不猜测续订状态", async (t) => {
+  const { tx, renew, submit, member, sqlite } = scenario(t);
+  await submit(tx, renew);
+  const cases = [
+    "UPDATE bodytrace_apple_subscription SET user_id = 'user-b'",
+    "UPDATE bodytrace_apple_subscription SET environment = 'Sandbox'",
+    "UPDATE bodytrace_apple_subscription SET auto_renew = 0",
+    "UPDATE bodytrace_apple_subscription SET renewal_signed_date = '2000-01-01'",
+    "UPDATE bodytrace_user_entitlement SET external_sub_id = 'other'",
+    "UPDATE bodytrace_user_entitlement SET source = 'admin_grant'",
+    "UPDATE bodytrace_user_entitlement SET current_period_end = '2099-01-01'",
+    "DELETE FROM bodytrace_apple_subscription",
+  ];
+  for (const mutation of cases) {
+    sqlite.exec("SAVEPOINT fixture");
+    sqlite.exec(mutation);
+    const snapshot = await member();
+    assert.equal(snapshot.isPro, true, mutation);
+    assert.equal(snapshot.autoRenewKnown, false, mutation);
+    sqlite.exec("ROLLBACK TO fixture; RELEASE fixture");
+  }
+  assert.equal((await member()).autoRenewKnown, true);
+  sqlite.exec(`UPDATE bodytrace_apple_subscription SET current_period_end = '2000-01-01';
+    UPDATE bodytrace_user_entitlement SET current_period_end = '2000-01-01'`);
+  const expired = await member();
+  assert.equal(expired.isPro, false);
+  assert.equal(expired.autoRenewKnown, false);
 });
 
 test("Webhook 外层、内层交易与续订分别验签；TEST、未知事件不产生权益", async (t) => {
@@ -845,6 +897,7 @@ test("同用户、同交易号、同通知号可在两套账本独立认领、�
     assert.equal(snapshot.appleTransaction.environment, "Sandbox");
     assert.equal(snapshot.appleTransaction.recorded, true);
     assert.equal(snapshot.entitlement.autoRenew, true);
+    assert.equal(snapshot.entitlement.autoRenewKnown, true);
     assert.equal(snapshot.quotas.vision.dailyLimit, 80);
   }
   assert.equal(count("sandbox_subscription_event"), 1);
@@ -854,10 +907,14 @@ test("同用户、同交易号、同通知号可在两套账本独立认领、�
   assert.equal((await read()).entitlement.isPro, false);
   assert.equal((await read(headers)).entitlement.isPro, true);
   assert.equal((await service.resolveUserEntitlement("user-b", "Sandbox")).isPro, false);
+  assert.equal((await verify(sign(tx))).status, 200);
+  assert.equal((await read()).entitlement.autoRenewKnown, false);
+  assert.equal((await read(headers)).entitlement.autoRenewKnown, true);
   assert.equal((await verify(sign(tx), undefined, sign(renew))).status, 200);
   const production = await read();
   assert.equal(production.storeEnvironment, "Production");
   assert.equal(production.entitlement.isPro, true);
+  assert.equal(production.entitlement.autoRenewKnown, true);
   assert.deepEqual(production.quotas, (await read(headers)).quotas);
   const notificationUUID = crypto.randomUUID();
   const notice = (item, environment) => sign({

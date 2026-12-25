@@ -247,6 +247,10 @@ test("Apple 通知免用户会话，只有客户端验签在权益快照之外�
   assert.deepEqual(snapshot.properties.quotas.required, ["vision", "text"]);
   assert.deepEqual(snapshot.properties.limits.required, ["maxFreeTrendDays", "allowDataExport", "allowProThemes"]);
   assert.ok(snapshot.properties.entitlement.properties.expiresAt.type.includes("null"));
+  for (const key of ["autoRenew", "autoRenewKnown"]) {
+    assert.ok(snapshot.properties.entitlement.required.includes(key));
+    assert.equal(snapshot.properties.entitlement.properties[key].type, "boolean");
+  }
   assert.deepEqual(jsonRequest(redeem).required, ["code"]);
   assert.ok(redeem.responses[404]);
   assert.deepEqual(jsonRequest(verify).required, ["signedTransactionInfo"]);

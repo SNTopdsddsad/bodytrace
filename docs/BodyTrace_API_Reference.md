@@ -1124,7 +1124,9 @@ AI 处理前及后续关键步骤复核会话、授权和修订号。会话失�
 
 ### GET /api/v1/entitlement
 
-读取当前登录账号的会员权益、今日 AI 配额、功能开关和云端 AI 授权状态。配额按当前配置计算；导出和装帧分别读取 `allowDataExport` 和 `allowProThemes`。`autoRenew` 表示已记录的自动续订状态，不能用来判断当前是否享有权益。下列三个权益接口均需有效登录，缺失会话返回 `401`。
+读取当前登录账号的会员权益、今日 AI 配额、功能开关和云端 AI 授权状态。配额按当前配置计算，导出和装帧分别读取 `allowDataExport` 和 `allowProThemes`。下列三个权益接口均需有效登录，缺失会话返回 `401`。
+
+查询、兑换和 Apple 验签回执都用 `entitlement.autoRenewKnown` 表示续订状态能否确认。仅当当前权益是有效的 Apple 月费或年费订阅，且同一账号、商店环境、原始订单及账期有相符的已验签续订信息时返回 `true`。此时 `autoRenew=true` 表示自动续订，`false` 表示已关闭。缺少签名、新账期尚未收到凭证、历史数据不足、非 Apple 订阅、买断或权益失效均返回 `autoRenewKnown=false`。旧服务缺此字段时也按未知处理。对于状态未知的 Apple 周期订阅，应提示用户前往 Apple 订阅中确认。续订字段均不能用于判断当前会员权益。
 
 ```json
 {
@@ -1136,6 +1138,7 @@ AI 处理前及后续关键步骤复核会话、授权和修订号。会话失�
     "status": "none",
     "expiresAt": null,
     "autoRenew": false,
+    "autoRenewKnown": false,
     "source": null
   },
   "quotas": {
@@ -1173,7 +1176,7 @@ iOS 客户端购买或恢复时提交 StoreKit 2 原始签名凭证。请求体�
 - 服务端校验 ES256 签名、`x5c` 证书链、证书用途、受信任根及签发时刻的证书有效期。交易内 `bundleId` 必须匹配 `APPLE_BUNDLE_ID`（默认 `com.aigcwe.bodytrace`），交易及续订环境须与本次请求核实的商店环境一致，数据库主账本标记须与服务配置一致。
 - 服务端按 `APPLE_PRODUCT_*` 映射商品。默认月、年、终身依次为 `com.aigcwe.bodytrace.pro.monthly`、`com.aigcwe.bodytrace.pro.yearly`、`com.aigcwe.bodytrace.pro.lifetime`。周期交易类型为 `Auto-Renewable Subscription`，要求到期时间晚于购买时间。终身交易为 `Non-Consumable`，无到期时间。试用按已签名的 `FREE_TRIAL` 判断。
 - 已签名交易必须含 `appAccountToken`。购买时按 RFC 4122 UUID v5 的 URL 命名空间，使用 `bodytrace:user:` 与去除首尾空白的当前 `userId` 拼接作为名称生成。服务端核对当前账号及 `originalTransactionId` 归属。缺失或格式错误返回 `400 INVALID_TX_PAYLOAD`，跨账号返回 `409 SUBSCRIPTION_BOUND_TO_OTHER_ACCOUNT`。
-- 提交续订 JWS 时，额外校验签名、原始交易号、商店环境、商品、签署时间及其中可能携带的账号令牌。`autoRenewStatus` 仅接受 `0` 或 `1`。重复提交旧交易不能覆盖较新的续订状态。未提供续订凭证不能推断自动续订已开启。
+- 提交续订 JWS 时，额外校验签名、原始交易号、商店环境、商品、签署时间及其中可能携带的账号令牌。`autoRenewStatus` 仅接受 `0` 或 `1`。重复提交旧交易不能覆盖较新的续订状态。同一账期补单未附续订凭证时，保留该账期已核验的续订状态。
 - 客户端验签事务内复核账号与原会话。已退出、会话过期或已申请注销时返回 `401 SESSION_EXPIRED`。入口未通过登录校验时也会返回 `401`，可能仅有 `error`。
 - 请求体、签名、商品、应用标识或商店环境不符返回 `400`。商店配置、账本或服务暂时不可用返回 `503`。遇到 `503 APPLE_RENEWAL_PENDING` 或 `503 APPLE_REPLACEMENT_PENDING` 表示旧账期或改购退款仍待核对，保留待完成的交易并稍后重试。业务错误可附带 `code`，参数错误或服务故障可能仅有 `error`。
 

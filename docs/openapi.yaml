@@ -1249,6 +1249,10 @@ components:
               format: date-time
             autoRenew:
               type: boolean
+              description: 兼容字段，仅在 autoRenewKnown 为 true 时可据此展示续订开关。
+            autoRenewKnown:
+              type: boolean
+              description: 有效 Apple 周期订阅的当前账期已有匹配的续订签名。为 false 时不能断言已关闭或开启续订。
             source:
               type:
                 - string
@@ -1266,6 +1270,7 @@ components:
             - status
             - expiresAt
             - autoRenew
+            - autoRenewKnown
             - source
         quotas:
           type: object

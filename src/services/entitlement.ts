@@ -7,7 +7,7 @@
  * 3. 完整支持兑换码事务核销、试用期、账单宽限期（grace_period）、退款吊销（revoked）及跨账号防刷保护。
  */
 import { randomUUID, verify as cryptoVerify, X509Certificate } from "node:crypto";
-import { and, desc, eq, gt, isNotNull, isNull, like, or, sql } from "drizzle-orm";
+import { and, desc, eq, exists, gt, gte, isNotNull, isNull, like, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db } from "@/db";
 import {
@@ -54,7 +54,7 @@ export type EntitlementLimitsView = {
 export type EntitlementFullResponse = {
   storeEnvironment: StoreEnvironment;
   restoredOriginalTransactionIds: string[];
-  entitlement: EntitlementView;
+  entitlement: EntitlementView & { autoRenewKnown: boolean };
   quotas: AiQuotasSnapshot;
   limits: EntitlementLimitsView;
   aiConsentGranted: boolean;
@@ -264,10 +264,28 @@ export async function setAiConsentStatus(
 export async function resolveUserEntitlement(
   userId: string, environment: StoreEnvironment = storeEnvironment(),
 ): Promise<EntitlementView> {
-  const { userEntitlement } = appleTables(environment);
+  return (await readUserEntitlement(userId, environment, false)).entitlement;
+}
+
+async function readUserEntitlement(userId: string, environment: StoreEnvironment, includeRenewal: boolean) {
+  const { userEntitlement, appleSubscription: ledger } = appleTables(environment);
+  // 仅完整快照核验续订凭证，AI 鉴权不查交易链。与权益在同一条语句中读取，避免切换账期时混用。
+  const renewalConfirmed = includeRenewal ? exists(
+    db.select({ id: ledger.originalTransactionId }).from(ledger).where(and(
+      eq(ledger.originalTransactionId, userEntitlement.externalSubId),
+      eq(ledger.userId, userId),
+      eq(ledger.environment, environment),
+      eq(ledger.plan, userEntitlement.plan),
+      eq(ledger.status, userEntitlement.status),
+      eq(ledger.currentPeriodEnd, userEntitlement.currentPeriodEnd),
+      eq(ledger.autoRenew, userEntitlement.autoRenew),
+      gte(ledger.renewalSignedDate, ledger.purchaseDate),
+    )),
+  ) : sql`0`;
   // 单条点查同时核对主表环境，避免配置指向旧独立沙盒库时把该库权益当作正式权益。
   const [row] = await db.select({
     primary: appleStoreLedger.environment,
+    renewalConfirmed,
     member: {
       plan: userEntitlement.plan, status: userEntitlement.status, source: userEntitlement.source,
       currentPeriodEnd: userEntitlement.currentPeriodEnd, autoRenew: userEntitlement.autoRenew,
@@ -279,9 +297,12 @@ export async function resolveUserEntitlement(
     throw new EntitlementError("当前商店账本不可用，请稍后重试", "STORE_LEDGER_UNAVAILABLE", 503);
   }
   const { plan, status, source, currentPeriodEnd, autoRenew } = row.member ?? {};
-  return computeEntitlementState(plan && status && autoRenew != null
+  const entitlement = computeEntitlementState(plan && status && autoRenew != null
     ? { plan, status, source: source ?? null, currentPeriodEnd: currentPeriodEnd ?? null, autoRenew }
     : null);
+  const autoRenewKnown = entitlement.isPro && entitlement.source === "app_store" &&
+    (entitlement.plan === "pro_monthly" || entitlement.plan === "pro_yearly") && Number(row.renewalConfirmed) === 1;
+  return { entitlement, autoRenewKnown };
 }
 
 /** 权益、使用量与功能开关始终属于同一账本，AI 知情同意仍绑定业务账号。 */
@@ -289,8 +310,8 @@ export async function getEntitlementSnapshotForUser(
   userId: string, environment: StoreEnvironment = storeEnvironment(),
 ): Promise<EntitlementFullResponse> {
   const { appleSubscription: ledger } = appleTables(environment);
-  const [entitlement, consent, restored] = await Promise.all([
-    resolveUserEntitlement(userId, environment),
+  const [{ entitlement, autoRenewKnown }, consent, restored] = await Promise.all([
+    readUserEntitlement(userId, environment, true),
     getAiConsentStatus(userId),
     db.select({ id: ledger.originalTransactionId }).from(ledger)
       .where(and(eq(ledger.userId, userId), eq(ledger.environment, environment), isNotNull(ledger.detachedAt))),
@@ -301,7 +322,7 @@ export async function getEntitlementSnapshotForUser(
     storeEnvironment: environment,
     // 退款后仍需识别旧 appAccountToken 的补单；此列表本身不代表会员有效。
     restoredOriginalTransactionIds: restored.map(row => row.id).sort(),
-    entitlement,
+    entitlement: { ...entitlement, autoRenewKnown },
     quotas,
     limits: {
       maxFreeTrendDays: 30,
