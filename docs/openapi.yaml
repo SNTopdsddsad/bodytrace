@@ -1301,6 +1301,147 @@ components:
         - quotas
         - limits
         - aiConsentGranted
+    ExportMealEntry:
+      allOf:
+        - $ref: "#/components/schemas/MealEntry"
+        - type: object
+          properties:
+            referenceCode:
+              type:
+                - string
+                - "null"
+              description: 命中公共食物参考库直记时的 foodCode；个人库或快照记餐为 null
+          required:
+            - referenceCode
+    ExportWorkoutLog:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        exerciseId:
+          type:
+            - string
+            - "null"
+          format: uuid
+        exerciseName:
+          type: string
+        exerciseArchived:
+          type: boolean
+        date:
+          type: string
+        timeZone:
+          type: string
+        sets:
+          type: array
+          items:
+            type: object
+            properties:
+              weightKg:
+                type: number
+                minimum: 0
+                maximum: 1000
+              reps:
+                type: integer
+                minimum: 1
+                maximum: 200
+            required:
+              - weightKg
+              - reps
+            additionalProperties: false
+        setCount:
+          type: integer
+        totalReps:
+          type: integer
+        maxWeightKg:
+          type: number
+        totalVolumeKg:
+          type: number
+        note:
+          type:
+            - string
+            - "null"
+        version:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+      required:
+        - id
+        - exerciseId
+        - exerciseName
+        - exerciseArchived
+        - date
+        - timeZone
+        - sets
+        - setCount
+        - totalReps
+        - maxWeightKg
+        - totalVolumeKg
+        - note
+        - version
+        - createdAt
+        - updatedAt
+    JournalExportResponse:
+      type: object
+      properties:
+        storeEnvironment:
+          type: string
+          enum:
+            - Production
+            - Sandbox
+        today:
+          type: string
+        timeZone:
+          type: string
+        scope:
+          type: string
+          enum:
+            - all
+            - 90d
+            - 30d
+            - day
+        from:
+          type:
+            - string
+            - "null"
+          description: 全量导出（scope=all）时为 null，其余模式为区间起始业务日 YYYY-MM-DD
+        to:
+          type: string
+          description: 区间截止业务日 YYYY-MM-DD
+        goals:
+          $ref: "#/components/schemas/Goals"
+        meals:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExportMealEntry"
+        measurements:
+          type: array
+          items:
+            $ref: "#/components/schemas/Measurement"
+        supplementIntakes:
+          type: array
+          items:
+            $ref: "#/components/schemas/SupplementIntake"
+        workoutLogs:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExportWorkoutLog"
+      required:
+        - storeEnvironment
+        - today
+        - timeZone
+        - scope
+        - from
+        - to
+        - goals
+        - meals
+        - measurements
+        - supplementIntakes
+        - workoutLogs
     BuddyMealSlots:
       type: object
       properties:
@@ -6686,6 +6827,82 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ServiceError"
+  /api/v1/export:
+    get:
+      operationId: exportJournalData
+      tags:
+        - 会员权益与订阅
+      summary: 导出本人结构化手账数据（Pro 专属）
+      description: 按当前商店环境核验 allowDataExport 权益，在同一只读事务内返回指定时间窗口的饮食明细、身体指标、补剂打卡与力量训练快照。不包含餐照签名链接与 Apple HealthKit 能量同步表。
+      parameters:
+        - schema:
+            type: string
+            enum:
+              - all
+              - 90d
+              - 30d
+              - day
+            default: 30d
+          required: false
+          name: scope
+          in: query
+        - schema:
+            type: string
+            description: 仅 scope=day 时可选传入非未来业务日 YYYY-MM-DD，省略默认今天
+          required: false
+          description: 仅 scope=day 时可选传入非未来业务日 YYYY-MM-DD，省略默认今天
+          name: date
+          in: query
+        - schema:
+            type: string
+            description: 沙盒原生客户端专用。仅 Bearer 会话携带 Apple 签名的 Sandbox AppTransaction JWS，正式环境省略。
+          required: false
+          description: 沙盒原生客户端专用。仅 Bearer 会话携带 Apple 签名的 Sandbox AppTransaction JWS，正式环境省略。
+          name: X-BodyTrace-App-Transaction
+          in: header
+      responses:
+        "200":
+          description: 结构化手账导出快照
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                  - private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JournalExportResponse"
+        "400":
+          description: 查询参数、日期范围或商店环境凭据校验失败
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "401":
+          description: 未登录或会话无效
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "403":
+          description: 当前账号未开通数据导出权益（PRO_EXPORT_REQUIRED）
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                enum:
+                  - private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceError"
+        "503":
+          description: 账本配置不一致或服务暂不可用
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
   /api/v1/buddy/today:
     get:
       operationId: getBuddyToday

@@ -27,6 +27,7 @@ import {
   appleWebhookBodySchema,
   redeemPromoCodeSchema,
 } from "@/services/entitlement";
+import { EXPORT_SCOPES } from "@/lib/export";
 import { appleNativeInput } from "@/lib/apple-signin";
 import { energyConsentSchema, energySchemas } from "@/lib/energy";
 import { PERIOD_FEELINGS, PERIOD_FLOWS, periodSchemas } from "@/lib/period";
@@ -2069,6 +2070,75 @@ registry.registerPath({
     "404": jsonReply("交易所属账号不存在或已删除", serviceError),
     "500": jsonReply("通知处理异常", ApiError),
     ...appleErrors,
+  },
+});
+
+const ExportMealEntry = registry.register(
+  "ExportMealEntry",
+  MealEntry.extend({
+    referenceCode: z.string().nullable().describe("命中公共食物参考库直记时的 foodCode；个人库或快照记餐为 null"),
+  }),
+);
+
+const ExportWorkoutLog = registry.register(
+  "ExportWorkoutLog",
+  z.object({
+    id: uuid,
+    exerciseId: uuid.nullable(),
+    exerciseName: z.string(),
+    exerciseArchived: z.boolean(),
+    date: z.string(),
+    timeZone: z.string(),
+    sets: z.array(workoutSetSchema),
+    setCount: z.number().int(),
+    totalReps: z.number().int(),
+    maxWeightKg: z.number(),
+    totalVolumeKg: z.number(),
+    note: z.string().nullable(),
+    version: z.number().int(),
+    createdAt: dateTime,
+    updatedAt: dateTime,
+  }),
+);
+
+const JournalExportResponse = registry.register(
+  "JournalExportResponse",
+  z.object({
+    storeEnvironment: z.enum(appleStoreEnvironments),
+    today: z.string(),
+    timeZone: z.string(),
+    scope: z.enum(EXPORT_SCOPES),
+    from: z.string().nullable().describe("全量导出（scope=all）时为 null，其余模式为区间起始业务日 YYYY-MM-DD"),
+    to: z.string().describe("区间截止业务日 YYYY-MM-DD"),
+    goals: Goals,
+    meals: z.array(ExportMealEntry),
+    measurements: z.array(Measurement),
+    supplementIntakes: z.array(SupplementIntake),
+    workoutLogs: z.array(ExportWorkoutLog),
+  }),
+);
+
+registry.registerPath({
+  method: "get",
+  path: "/api/v1/export",
+  operationId: "exportJournalData",
+  tags: ["会员权益与订阅"],
+  summary: "导出本人结构化手账数据（Pro 专属）",
+  description:
+    "按当前商店环境核验 allowDataExport 权益，在同一只读事务内返回指定时间窗口的饮食明细、身体指标、补剂打卡与力量训练快照。不包含餐照签名链接与 Apple HealthKit 能量同步表。",
+  request: {
+    headers: storeHeaders,
+    query: z.object({
+      scope: z.enum(EXPORT_SCOPES).optional().default("30d"),
+      date: z.string().optional().describe("仅 scope=day 时可选传入非未来业务日 YYYY-MM-DD，省略默认今天"),
+    }),
+  },
+  responses: {
+    "200": privateReply("结构化手账导出快照", JournalExportResponse),
+    "400": jsonReply("查询参数、日期范围或商店环境凭据校验失败", ApiError),
+    "401": noSession,
+    "403": privateReply("当前账号未开通数据导出权益（PRO_EXPORT_REQUIRED）", serviceError),
+    "503": jsonReply("账本配置不一致或服务暂不可用", ApiError),
   },
 });
 

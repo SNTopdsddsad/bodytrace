@@ -16,6 +16,7 @@
     "test:admin": "node --test scripts/admin-api.test.mjs",
     "test:date": "node --test scripts/date.test.mjs",
     "test:apple-store": "node --test scripts/entitlement-apple.test.mjs scripts/food-ai-entitlement.test.mjs",
+    "test:export": "node --test scripts/export.test.mjs",
     "test:store-consent-integration": "node scripts/store-consent-integration-test.mjs",
     "test:ai": "node --test scripts/deepseek-client.test.mjs scripts/ai-consent.test.mjs",
     "test:openapi": "node --test scripts/openapi.test.mjs",

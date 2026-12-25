@@ -329,3 +329,34 @@ test("生理期同步接口带版本控制、禁缓存头与清空记录联动�
   assert.equal(clearedProps.periodEntries.type, "integer");
   assert.equal(clearedProps.periodLogs.type, "integer");
 });
+
+test("Pro 数据导出端点声明商店环境头、禁缓存响应与四大核心模块结构", () => {
+  const exportOp = document.paths["/api/v1/export"].get;
+  assert.equal(exportOp.security, undefined);
+  const appTxHeader = exportOp.parameters.find((p) => p.name === "X-BodyTrace-App-Transaction");
+  assert.equal(appTxHeader.in, "header");
+  assert.equal(appTxHeader.required, false);
+  const scopeParam = exportOp.parameters.find((p) => p.name === "scope");
+  assert.deepEqual(scopeParam.schema.enum, ["all", "90d", "30d", "day"]);
+  assert.deepEqual(exportOp.responses[200].headers["Cache-Control"].schema.enum, ["private, no-store"]);
+  assert.ok(exportOp.responses[401]);
+  assert.ok(exportOp.responses[403]);
+  const schema = document.components.schemas.JournalExportResponse;
+  assert.deepEqual(
+    new Set(schema.required),
+    new Set([
+      "storeEnvironment",
+      "today",
+      "timeZone",
+      "scope",
+      "from",
+      "to",
+      "goals",
+      "meals",
+      "measurements",
+      "supplementIntakes",
+      "workoutLogs",
+    ]),
+  );
+  assert.ok(schema.properties.from.type.includes("null"));
+});

@@ -1117,7 +1117,7 @@ AI 处理前及后续关键步骤复核会话、授权和修订号。会话失�
 ### 商店环境与沙盒请求
 
 - 主账本默认 `Production`。旧客户端和网页均省略商店环境请求头。正式库完成 [0028](../drizzle/mysql/0028_apple_sandbox.sql) 迁移后，同一服务可同时处理生产和沙盒订单。`bodytrace_sandbox_apple_subscription`、`bodytrace_sandbox_subscription_event` 和 `bodytrace_sandbox_user_entitlement` 分别保存沙盒交易链、幂等事件和用户权益。主账本中的正式收入、管理操作、兑换码、历史退款记录不受影响。
-- 仅当 StoreKit 已在本机核实 AppTransaction 为 Sandbox，才在同一可信服务的 `GET /api/v1/entitlement`、`POST /api/v1/entitlement/apple-verify` 和四个 AI 请求中携带 `X-BodyTrace-App-Transaction`。值为原始的 Apple [AppTransaction JWS](https://developer.apple.com/documentation/appstoreserverapi/jwsapptransactiondecodedpayload)，用于选择当前请求的环境。客户端仅发送 `Authorization: Bearer <token>` 作为登录凭据，不携带 Cookie。重定向不得将凭据转发到其他来源。客户端、代理和服务端均不得记录凭据明文。
+- 仅当 StoreKit 已在本机核实 AppTransaction 为 Sandbox，才在同一可信服务的 `GET /api/v1/entitlement`、`POST /api/v1/entitlement/apple-verify`、`GET /api/v1/export` 和四个 AI 请求中携带 `X-BodyTrace-App-Transaction`。值为原始的 Apple [AppTransaction JWS](https://developer.apple.com/documentation/appstoreserverapi/jwsapptransactiondecodedpayload)，用于选择当前请求的环境。客户端仅发送 `Authorization: Bearer <token>` 作为登录凭据，不携带 Cookie。重定向不得将凭据转发到其他来源。客户端、代理和服务端均不得记录凭据明文。
 - 服务端验证应用签名链、`receiptCreationDate`、`bundleId` 和 `receiptType=Sandbox`。该凭据仅选择沙盒，不能代表某个用户或代替订阅交易。业务会话、交易归属、实际商店环境、续订及签名均独立核对。错误或伪造的应用凭据返回 `400`，不会回退到主账本。自研兑换接口拒绝带该头的请求。旧版独立沙盒服务可继续使用匹配独立库的 `APPLE_STORE_ENVIRONMENT=Sandbox`。
 - 权益响应顶层返回 `storeEnvironment`，取值为 `Production` 或 `Sandbox`。客户端按来源、账号与环境隔离缓存，服务端返回环境与当前环境不符时禁止应用该快照。服务端以 `Cache-Control: private, no-store` 禁止缓存。商店主账本标记与服务配置不一致返回 `503`。
 - 生产与沙盒的 App Store Server Notifications V2 可配置同一回调地址，服务端读取外层签名中的环境，再核对内层交易和续订。通知不使用应用凭据请求头。
@@ -1205,6 +1205,34 @@ App Store Server Notifications V2 接收端点，不依赖用户登录会话，�
 - 处理 `SUBSCRIBED`、`DID_RENEW`、`ONE_TIME_CHARGE`、`OFFER_REDEEMED` 等事件。`DID_FAIL_TO_RENEW` 需同时满足 `GRACE_PERIOD` 子类型和有效宽限期凭证才进入宽限期。`EXPIRED`、`GRACE_PERIOD_EXPIRED` 处理到期。`DID_CHANGE_RENEWAL_STATUS` 须与已签名续订状态一致。`REFUND`、`REVOKE` 须含有效撤销时间。保留有效的终身订单，不因旧周期到期而降级。
 - 成功返回 `200`，含 `ok: true` 和 `handledType`（通知类型），重复通知额外含 `duplicate: true`。通过验签但未支持的类型只留事件记录，不据此发放权益。响应不包含用户快照。
 - 校验、归属、大小和配置错误同上。通知已关联的账号不存在或已删除时返回 `404`，未预期的通知处理异常返回 `500`。
+
+### GET /api/v1/export
+
+Pro 会员专属结构化手账数据导出接口。服务端按本次请求的商店环境（`Production` / `Sandbox`）实时核验当前账号的 `limits.allowDataExport` 权益，并在单个只读事务内返回四大核心记录的一致性快照（饮食明细、身体指标、补剂打卡、力量训练）。所有响应均带 `Cache-Control: private, no-store`。
+
+| 查询参数 | 必填 | 校验与说明 |
+| --- | --- | --- |
+| `scope` | 否 | `all`（全量历史）/ `90d`（含今日近 90 天）/ `30d`（默认，含今日近 30 天）/ `day`（指定单日） |
+| `date` | 否 | 仅 `scope=day` 时可传合法非未来日历日期 `YYYY-MM-DD`（省略默认上海时区今天）；其他 `scope` 传入 `date`、未知参数或重复参数均返回 `400` |
+
+```json
+{
+  "storeEnvironment": "Production",
+  "today": "2026-12-25",
+  "timeZone": "Asia/Shanghai",
+  "scope": "all",
+  "from": null,
+  "to": "2026-12-25",
+  "goals": { "calories": 2000, "protein": 120, "carbs": 220, "fat": 60 },
+  "meals": [ /* ExportMealEntry[]，按日期倒序、同日早/午/晚/加餐、餐内录入时间升序 */ ],
+  "measurements": [ /* Measurement[]，排除软删除，按日期/时间/创建时间倒序 */ ],
+  "supplementIntakes": [ /* SupplementIntake[]，排除软删除，按日期倒序、时段与服用时间升序 */ ],
+  "workoutLogs": [ /* ExportWorkoutLog[]，排除软删除，按日期倒序、同日创建时间升序，保留自重 0kg 与动作名快照 */ ]
+}
+```
+
+- 未登录返回 `401`；未开通或已失去导出权益返回 `403 { "code": "PRO_EXPORT_REQUIRED", "error": "当前账号未开通数据导出权益" }`；非法日期、未来日期或商店环境凭据无效返回 `400`。
+- 严格保护用户隐私：响应不包含餐照 COS 签名链接、内部营养基准对象，也不包含 Apple HealthKit 能量同步表（`/api/v1/energy`）与生理期表。
 
 ## 数据管理与账号注销（records / account）
 
