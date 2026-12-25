@@ -47,10 +47,10 @@ const requiredBodies = [
   ["post", "/api/v1/buddy/widget-nudge"],
   ["put", "/api/v1/devices/push-token"],
   ["patch", "/api/v1/period"],
+  ["delete", "/api/v1/period"],
   ["put", "/api/v1/period/entries"],
   ["delete", "/api/v1/period/entries/{id}"],
   ["put", "/api/v1/period/logs/{date}"],
-  ["post", "/api/v1/period/import"],
 ];
 
 test("OpenAPI 必需请求体在 HTTP 层声明必填，包含版本删除和图片上传", () => {
@@ -71,7 +71,6 @@ test("OpenAPI 保留字段必填与可选语义，无请求体的操作仍无需
     if (operations.get) assert.equal(operations.get.requestBody, undefined);
   }
   assert.equal(document.paths["/api/v1/records"].delete.requestBody, undefined);
-  assert.equal(document.paths["/api/v1/period"].delete.requestBody, undefined);
   assert.equal(document.paths["/api/v1/account"].delete.requestBody, undefined);
   assert.deepEqual(document.paths["/api/v1/legal"].get.security, []);
 });
@@ -312,19 +311,20 @@ test("生理期同步接口带版本控制、禁缓存头与清空记录联动�
   const entries = document.paths["/api/v1/period/entries"];
   const entryItem = document.paths["/api/v1/period/entries/{id}"];
   const logItem = document.paths["/api/v1/period/logs/{date}"];
-  const importOp = document.paths["/api/v1/period/import"].post;
-  for (const op of [periodRoot.get, periodRoot.patch, periodRoot.delete, entries.put, entryItem.delete, logItem.put, importOp]) {
+  for (const op of [periodRoot.get, periodRoot.patch, periodRoot.delete, entries.put, entryItem.delete, logItem.put]) {
     assert.equal(op.security, undefined);
     assert.ok(op.responses[401]);
     assert.deepEqual(op.responses[200].headers["Cache-Control"].schema.enum, ["private, no-store"]);
     assert.equal(jsonResponse(op).$ref, "#/components/schemas/PeriodJournalState");
   }
-  for (const op of [periodRoot.patch, entries.put, entryItem.delete, logItem.put, importOp]) {
+  for (const op of [periodRoot.patch, periodRoot.delete, entries.put, entryItem.delete, logItem.put]) {
     assert.ok(jsonRequest(op).required.includes("expectedRevision"));
     assert.equal(jsonRequest(op).additionalProperties, false);
     assert.equal(jsonResponse(op, 409).$ref, "#/components/schemas/PeriodConflictError");
   }
-  assert.deepEqual(jsonRequest(importOp).properties.expectedRevision.enum, [0]);
+  assert.deepEqual(jsonRequest(periodRoot.delete).required, ["expectedRevision"]);
+  assert.equal(jsonRequest(periodRoot.delete).properties.expectedRevision.minimum, 0);
+  assert.ok(periodRoot.delete.responses[400]);
   const clearedProps = jsonResponse(document.paths["/api/v1/records"].delete).properties.cleared.properties;
   assert.equal(clearedProps.periodEntries.type, "integer");
   assert.equal(clearedProps.periodLogs.type, "integer");

@@ -2523,7 +2523,7 @@ registry.registerPath({
   operationId: "getPeriodJournal",
   tags: ["生理期记录"],
   summary: "查询当前用户的生理期完整状态",
-  description: "返回开关状态、乐观锁 revision、全部经期区间及每日体感/流量/笔记。响应禁止缓存。",
+  description: "从同一快照返回开关状态、乐观锁 revision、全部经期区间及每日体感、流量与笔记。响应禁止缓存。",
   responses: {
     "200": periodPrivateJson("当前生理期状态", PeriodJournalState),
     "401": periodCommonErrors["401"],
@@ -2551,11 +2551,11 @@ registry.registerPath({
   operationId: "erasePeriodJournal",
   tags: ["生理期记录"],
   summary: "永久清除本人全部生理期记录并关闭",
-  description: "同一事务内硬删除全部经期区间与每日体感/流量/笔记，并将开关设为关闭同时递增 revision，阻止旧写入或旧本地迁移请求复活已删记录。",
+  description: "须携带确认清除时看到的 expectedRevision。版本一致时在同一事务内删除全部经期区间及日志，关闭开关并递增 revision。冲突时保留数据并返回最新状态，需重新确认。",
+  request: { body: { required: true, content: { "application/json": { schema: period.eraseJournal } } } },
   responses: {
     "200": periodPrivateJson("清空后的空白状态（revision 递增）", PeriodJournalState),
-    "401": periodCommonErrors["401"],
-    "503": periodCommonErrors["503"],
+    ...periodCommonErrors,
   },
 });
 
@@ -2604,20 +2604,6 @@ registry.registerPath({
   },
   responses: {
     "200": periodPrivateJson("保存后的生理期状态", PeriodJournalState),
-    ...periodCommonErrors,
-  },
-});
-
-registry.registerPath({
-  method: "post",
-  path: "/api/v1/period/import",
-  operationId: "importPeriodJournal",
-  tags: ["生理期记录"],
-  summary: "旧版本机生理期记录首次迁移上云",
-  description: "仅当云端处于初始空白状态（revision = 0 且无记录）时原子导入；若云端已有记录或曾被主动清空（revision > 0），返回 409 及云端最新状态，绝不覆盖云端数据。",
-  request: { body: { required: true, content: { "application/json": { schema: period.importJournal } } } },
-  responses: {
-    "200": periodPrivateJson("迁移后的生理期状态", PeriodJournalState),
     ...periodCommonErrors,
   },
 });
@@ -2688,7 +2674,7 @@ const doc = generator.generateDocument({
     { name: "身体指标", description: "体重 kg / 体脂率 % / 血压 mmHg；乐观并发（version）与 requestId 幂等" },
     { name: "补剂记录", description: "个人补剂库（多时段/按星期/按需）与每日服用快照记录，支持批量全服与 requestId 幂等" },
     { name: "力量训练", description: "个人力量训练动作清单、按日期逐组打卡记录、单次总容量/新高对比、自然周复盘与单动作走势" },
-    { name: "生理期记录", description: "可选个人生理期起止区间、每日流量/体感/笔记的跨端同步与旧本机记录首次迁移" },
+    { name: "生理期记录", description: "可选个人生理期起止区间、每日流量、体感和笔记的跨端同步" },
     { name: "个人资料", description: "性别 / 身高 / 体重 / 目标体重，null 表示未填写；含冷静期恢复时间戳" },
     { name: "数据管理", description: "一键清空本人全部业务记录与 7 天冷静期账号注销" },
     { name: "合规与协议", description: "公开免登录的《隐私政策》与《用户协议》结构化内容接口" },

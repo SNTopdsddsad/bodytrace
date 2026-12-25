@@ -45,26 +45,21 @@ try {
   assert.equal(initial.headers.get("cache-control"), "private, no-store");
   assert.deepEqual(initial.json, { enabled: false, revision: 0, today, entries: [], logs: {} });
 
-  // 首次迁移导入
+  // 从空账号开启，添加一段经期并在另一台设备写入当天笔记。
   const entryId = randomUUID();
-  const imported = await api(app.base, a, "/api/v1/period/import", "POST", {
-    enabled: true,
-    entries: [{ id: entryId, start: today, end: null }],
-    logs: { [today]: { feelings: ["well"], flow: "medium", note: "云端首条" } },
-    expectedRevision: 0,
+  const enabled = await api(app.base, a, "/api/v1/period", "PATCH", { enabled: true, expectedRevision: 0 });
+  assert.equal(enabled.status, 200);
+  assert.equal(enabled.json.revision, 1);
+  const created = await api(app.base, a, "/api/v1/period/entries", "PUT", {
+    id: entryId, start: today, end: null, expectedRevision: 1,
   });
-  assert.equal(imported.status, 200);
-  assert.equal(imported.json.revision, 1);
-
-  // 重复导入被 409 拒绝
-  const dupImport = await api(app.base, a, "/api/v1/period/import", "POST", {
-    enabled: true,
-    entries: [],
-    logs: {},
-    expectedRevision: 0,
+  assert.equal(created.status, 200);
+  assert.equal(created.json.revision, 2);
+  const firstLog = await api(app.base, a, `/api/v1/period/logs/${today}`, "PUT", {
+    feelings: ["well"], flow: "medium", note: "云端首条", expectedRevision: 2,
   });
-  assert.equal(dupImport.status, 409);
-  assert.equal(dupImport.json.state.revision, 1);
+  assert.equal(firstLog.status, 200);
+  assert.equal(firstLog.json.revision, 3);
 
   // 账号 B 可独立使用相同 UUID，互不干扰
   assert.equal((await api(app.base, b, "/api/v1/period", "PATCH", { enabled: true, expectedRevision: 0 })).status, 200);
@@ -73,21 +68,25 @@ try {
     200,
   );
 
-  // 账号 A 更新感受与笔记，过期版本返回 409
-  assert.equal(
-    (await api(app.base, a, `/api/v1/period/logs/${today}`, "PUT", {
-      feelings: ["tired"], flow: "heavy", note: "晚些更新", expectedRevision: 0,
-    })).status,
-    409,
-  );
+  // 账号 A 的旧设备不能覆盖新笔记，也不能未经重新确认清空。
+  const stale = await api(app.base, a, `/api/v1/period/logs/${today}`, "PUT", {
+    feelings: ["tired"], flow: null, note: "", expectedRevision: 2,
+  });
+  assert.equal(stale.status, 409);
+  assert.deepEqual(stale.json.state, firstLog.json);
+  assert.equal((await api(app.base, a, "/api/v1/period", "DELETE")).status, 400);
+  const staleClear = await api(app.base, a, "/api/v1/period", "DELETE", { expectedRevision: 2 });
+  assert.equal(staleClear.status, 409);
+  assert.deepEqual(staleClear.json.state, firstLog.json);
+  assert.deepEqual((await api(app.base, a, "/api/v1/period")).json, firstLog.json);
   const updatedLog = await api(app.base, a, `/api/v1/period/logs/${today}`, "PUT", {
-    feelings: ["tired"], flow: "heavy", note: "晚些更新", expectedRevision: 1,
+    feelings: ["tired"], flow: "heavy", note: "晚些更新", expectedRevision: 3,
   });
   assert.equal(updatedLog.status, 200);
-  assert.equal(updatedLog.json.revision, 2);
+  assert.equal(updatedLog.json.revision, 4);
 
   // 删除经期仅清流量保留体感和笔记
-  const deleted = await api(app.base, a, `/api/v1/period/entries/${entryId}`, "DELETE", { expectedRevision: 2 });
+  const deleted = await api(app.base, a, `/api/v1/period/entries/${entryId}`, "DELETE", { expectedRevision: 4 });
   assert.equal(deleted.status, 200);
   assert.deepEqual(deleted.json.entries, []);
   assert.deepEqual(deleted.json.logs[today], { feelings: ["tired"], flow: null, note: "晚些更新" });
@@ -98,10 +97,14 @@ try {
   assert.equal(cleared.json.cleared.periodLogs, 1);
   const afterClearA = await api(app.base, a, "/api/v1/period");
   assert.equal(afterClearA.json.enabled, false);
-  assert.equal(afterClearA.json.revision, 4);
+  assert.equal(afterClearA.json.revision, 6);
   assert.deepEqual(afterClearA.json.logs, {});
   const afterClearB = await api(app.base, b, "/api/v1/period");
   assert.equal(afterClearB.json.entries.length, 1);
+
+  const erased = await api(app.base, b, "/api/v1/period", "DELETE", { expectedRevision: 2 });
+  assert.equal(erased.status, 200);
+  assert.deepEqual(erased.json, { enabled: false, revision: 3, today, entries: [], logs: {} });
 
   console.log("生理期 MySQL 集成测试通过。");
 } finally {

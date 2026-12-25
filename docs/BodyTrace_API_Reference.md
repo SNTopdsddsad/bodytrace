@@ -1220,7 +1220,7 @@ App Store Server Notifications V2 接收端点，不依赖用户登录会话，�
 
 ## 生理期记录（period）
 
-可选的跨端生理期记录与同步接口。全部响应均携带 `Cache-Control: private, no-store`，严格按 `userId` 隔离，不参与饭搭子共享、桌面小组件及 AI 上下文。所有写操作基于账户级单调递增的 `revision` 实施乐观并发控制；冲突时返回 `409 { error, state }` 附带服务端最新完整状态。
+可选的跨端生理期记录与同步接口。全部响应均携带 `Cache-Control: private, no-store`，严格按 `userId` 隔离，不参与饭搭子共享、桌面小组件及 AI 上下文。所有写操作基于账户级单调递增的 `revision` 实施乐观并发控制。客户端应提交开始编辑时看到的版本号。冲突时返回 `409 { error, state }` 附带服务端最新完整状态。请保留未提交的修改，待用户核对后再处理，避免自动使用新版本号重发旧内容。
 
 状态结构 `PeriodJournalState`：
 
@@ -1243,7 +1243,7 @@ App Store Server Notifications V2 接收端点，不依赖用户登录会话，�
 
 ### GET /api/v1/period
 
-返回当前账号完整 `PeriodJournalState`（未启用过时返回 `enabled: false, revision: 0, entries: [], logs: {}`）。
+在同一只读事务中读取版本号、经期和日志，返回当前账号完整 `PeriodJournalState`（未启用过时返回 `enabled: false, revision: 0, entries: [], logs: {}`）。
 
 ### PATCH /api/v1/period
 
@@ -1251,7 +1251,7 @@ App Store Server Notifications V2 接收端点，不依赖用户登录会话，�
 
 ### DELETE /api/v1/period
 
-硬删除当前账号全部经期区间与每日体感/流量/笔记，关闭开关并递增 `revision`（阻止清除前在途请求或旧本地迁移请求复活已删记录）。返回清空后的 `PeriodJournalState`。
+必须提交 JSON 请求体 `{ "expectedRevision": 3 }`，填写用户确认清除时看到的版本号。版本号必须是非负整数，缺失或格式错误时返回 `400`。版本冲突时返回 `409 { error, state }` 并保留所有数据，用户核对最新状态后需重新确认。版本匹配时硬删除当前账号全部经期区间及每日体感、流量和笔记，关闭开关并递增 `revision`，返回清空后的 `PeriodJournalState`。
 
 ### PUT /api/v1/period/entries
 
@@ -1264,10 +1264,6 @@ App Store Server Notifications V2 接收端点，不依赖用户登录会话，�
 ### PUT /api/v1/period/logs/:date
 
 保存或清空指定日期（`YYYY-MM-DD`，不晚于今天）的体感、流量与笔记，请求体 `{ "feelings": [...], "flow": "light"|"medium"|"heavy"|null, "note": "...", "expectedRevision": 3 }`。当 `feelings` 为空、`flow` 为 `null` 且 `note` 去空白后为空时删除该日记录；在已记经期外设置 `flow` 返回 `400`。
-
-### POST /api/v1/period/import
-
-用于旧版纯本机生理期记录升级云同步时的一次性迁移，请求体 `{ "enabled": true, "entries": [...], "logs": {...}, "expectedRevision": 0 }`。仅在云端处于初始空白状态（`revision = 0` 且无任何数据）时原子写入并将 `revision` 置为 `1`；若云端已有记录或曾被主动清空，返回 `409 { error, state }` 保留云端数据。
 
 ### DELETE /api/v1/account
 

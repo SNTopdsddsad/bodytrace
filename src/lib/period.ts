@@ -16,8 +16,6 @@ export type PeriodFlow = (typeof PERIOD_FLOWS)[number];
 
 export const PERIOD_MIN_DATE = "1000-01-01";
 export const PERIOD_NOTE_MAX_LENGTH = 500;
-export const PERIOD_IMPORT_MAX_ENTRIES = 500;
-export const PERIOD_IMPORT_MAX_LOGS = 5000;
 
 export type PeriodEntryDto = {
   id: string;
@@ -190,56 +188,12 @@ export function validatePeriodLogUpdate(
   return { ok: true, log: normalized, isEmpty: isPeriodLogEmpty(normalized) };
 }
 
-export type ValidateImportResult =
-  | { ok: true; enabled: boolean; entries: PeriodEntryDto[]; logs: Record<string, PeriodLogDto> }
-  | { ok: false; error: string };
-
-export function validatePeriodImport(
-  input: { enabled: boolean; entries: PeriodEntryDto[]; logs: Record<string, PeriodLogDto> },
-  today: string,
-): ValidateImportResult {
-  const checkedEntries = validatePeriodEntries(input.entries, today);
-  if (!checkedEntries.ok) {
-    return checkedEntries;
-  }
-  const cleanLogs: Record<string, PeriodLogDto> = {};
-  for (const [date, raw] of Object.entries(input.logs)) {
-    const checkedLog = validatePeriodLogUpdate(checkedEntries.sorted, date, raw, today);
-    if (!checkedLog.ok) {
-      return checkedLog;
-    }
-    if (!checkedLog.isEmpty) {
-      cleanLogs[date] = checkedLog.log;
-    }
-  }
-  return {
-    ok: true,
-    enabled: input.enabled,
-    entries: checkedEntries.sorted,
-    logs: cleanLogs,
-  };
-}
-
 export function periodSchemas(today: string) {
   const date = z
     .string()
     .refine((value) => isPeriodDate(value) && value <= today, "业务日期无效或晚于今天");
   const expectedRevision = z.int().nonnegative();
-  const entryCore = z
-    .strictObject({
-      id: z.uuid().transform((value) => value.toLowerCase()),
-      start: date,
-      end: date.nullable(),
-    })
-    .refine((item) => item.end === null || item.start <= item.end, {
-      message: "结束日不能早于开始日",
-      path: ["end"],
-    });
-  const logCore = z.strictObject({
-    feelings: z.array(z.enum(PERIOD_FEELINGS)).max(PERIOD_FEELINGS.length),
-    flow: z.enum(PERIOD_FLOWS).nullable(),
-    note: z.string().trim().max(PERIOD_NOTE_MAX_LENGTH, `笔记最多 ${PERIOD_NOTE_MAX_LENGTH} 字`),
-  });
+  const deleteWithRevision = z.strictObject({ expectedRevision });
 
   return {
     date,
@@ -258,25 +212,13 @@ export function periodSchemas(today: string) {
         message: "结束日不能早于开始日",
         path: ["end"],
       }),
-    deleteEntry: z.strictObject({
-      expectedRevision,
-    }),
+    deleteEntry: deleteWithRevision,
+    eraseJournal: deleteWithRevision,
     upsertLog: z.strictObject({
       feelings: z.array(z.enum(PERIOD_FEELINGS)).max(PERIOD_FEELINGS.length),
       flow: z.enum(PERIOD_FLOWS).nullable(),
       note: z.string().trim().max(PERIOD_NOTE_MAX_LENGTH, `笔记最多 ${PERIOD_NOTE_MAX_LENGTH} 字`),
       expectedRevision,
     }),
-    importJournal: z
-      .strictObject({
-        enabled: z.boolean(),
-        entries: z.array(entryCore).max(PERIOD_IMPORT_MAX_ENTRIES),
-        logs: z.record(date, logCore),
-        expectedRevision: z.literal(0),
-      })
-      .refine((value) => Object.keys(value.logs).length <= PERIOD_IMPORT_MAX_LOGS, {
-        message: `单次迁移最多支持 ${PERIOD_IMPORT_MAX_LOGS} 天体感记录`,
-        path: ["logs"],
-      }),
   };
 }

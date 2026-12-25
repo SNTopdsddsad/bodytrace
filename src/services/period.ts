@@ -6,7 +6,6 @@ import {
   applyPeriodEntryMutation,
   isPeriodLogEmpty,
   normalizePeriodLog,
-  validatePeriodImport,
   validatePeriodLogUpdate,
   type PeriodEntryDto,
   type PeriodJournalState,
@@ -14,7 +13,6 @@ import {
 } from "@/lib/period";
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
-type DbLike = typeof db | Tx;
 
 export type PeriodMutationResult =
   | { status: "ok"; state: PeriodJournalState }
@@ -33,7 +31,7 @@ async function lockActiveOwner(tx: Tx, userId: string): Promise<boolean> {
   return Boolean(row);
 }
 
-async function readState(executor: DbLike, userId: string, today: string): Promise<PeriodJournalState> {
+async function readState(executor: Tx, userId: string, today: string): Promise<PeriodJournalState> {
   const [[profile], entryRows, logRows] = await Promise.all([
     executor
       .select({
@@ -120,7 +118,11 @@ export async function getPeriodJournal(
   userId: string,
   today: string = todayStr(),
 ): Promise<PeriodJournalState> {
-  return readState(db, userId, today);
+  // 版本号、经期和日志必须来自同一个快照，避免跨设备写入时读到新版本号和旧内容。
+  return db.transaction((tx) => readState(tx, userId, today), {
+    isolationLevel: "repeatable read",
+    accessMode: "read only",
+  });
 }
 
 export async function setPeriodEnabled(
@@ -356,77 +358,9 @@ export async function upsertPeriodLog(
   });
 }
 
-/** 首次升级云同步时将旧版本机生理期记录一次性迁移上云；仅云端处于初始空白状态（revision = 0）才接受。 */
-export async function importPeriodJournal(
-  userId: string,
-  input: { enabled: boolean; entries: PeriodEntryDto[]; logs: Record<string, PeriodLogDto> },
-  today: string = todayStr(),
-): Promise<PeriodMutationResult> {
-  return db.transaction(async (tx) => {
-    if (!(await lockActiveOwner(tx, userId))) return { status: "unauthorized" };
-    const current = await readState(tx, userId, today);
-    if (
-      current.revision !== 0 ||
-      current.enabled ||
-      current.entries.length > 0 ||
-      Object.keys(current.logs).length > 0
-    ) {
-      return { status: "conflict", error: "云端已有生理期记录，已为你保留云端数据。", state: current };
-    }
-
-    const validated = validatePeriodImport(input, today);
-    if (!validated.ok) {
-      return { status: "invalid", error: validated.error };
-    }
-
-    const logEntries = Object.entries(validated.logs);
-    if (!validated.enabled && validated.entries.length === 0 && logEntries.length === 0) {
-      return { status: "ok", state: current };
-    }
-
-    const now = new Date();
-    if (validated.entries.length > 0) {
-      await tx.insert(periodEntry).values(
-        validated.entries.map((entry) => ({
-          userId,
-          id: entry.id,
-          startDate: entry.start,
-          endDate: entry.end,
-          createdAt: now,
-          updatedAt: now,
-        })),
-      );
-    }
-    if (logEntries.length > 0) {
-      await tx.insert(periodLog).values(
-        logEntries.map(([date, log]) => ({
-          userId,
-          date,
-          feelings: log.feelings,
-          flow: log.flow,
-          note: log.note,
-          updatedAt: now,
-        })),
-      );
-    }
-
-    await saveProfileInTx(tx, userId, validated.enabled, 1, now);
-    return {
-      status: "ok",
-      state: {
-        enabled: validated.enabled,
-        revision: 1,
-        today,
-        entries: validated.entries,
-        logs: validated.logs,
-      },
-    };
-  });
-}
-
 /**
  * 调用方已持有 user 行锁。硬删除所有经期与日志，并将开关置为关闭且递增 revision，
- * 防止清除前发出的旧写入或旧本地迁移请求复活已删除的记录。
+ * 防止清除前发出的旧写入恢复已删除的记录。
  */
 export async function clearPeriodInTx(
   tx: Tx,
@@ -453,17 +387,19 @@ export async function clearPeriodInTx(
 
 export async function erasePeriodJournal(
   userId: string,
+  expectedRevision: number,
   today: string = todayStr(),
-): Promise<PeriodJournalState | null> {
+): Promise<PeriodMutationResult> {
   return db.transaction(async (tx) => {
-    if (!(await lockActiveOwner(tx, userId))) return null;
+    if (!(await lockActiveOwner(tx, userId))) return { status: "unauthorized" };
+    const current = await readState(tx, userId, today);
+    if (current.revision !== expectedRevision) {
+      return { status: "conflict", error: "生理期记录已更新，请核对最新内容后再清除。", state: current };
+    }
     const { revision } = await clearPeriodInTx(tx, userId, new Date(), { alwaysBumpRevision: true });
     return {
-      enabled: false,
-      revision,
-      today,
-      entries: [],
-      logs: {},
+      status: "ok",
+      state: { enabled: false, revision, today, entries: [], logs: {} },
     };
   });
 }
