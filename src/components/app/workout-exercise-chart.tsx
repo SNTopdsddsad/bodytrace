@@ -79,7 +79,7 @@ export function WorkoutExerciseChart({
       setsText: formatSetsCompact(item.sets),
       isFirstRecord: item.comparison.isFirstRecord,
       isPr: isDuration
-        ? item.comparison.isDurationPr
+        ? false
         : metric === "volume"
           ? item.comparison.isVolumePr
           : item.comparison.isMaxWeightPr,

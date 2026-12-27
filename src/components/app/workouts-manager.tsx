@@ -261,19 +261,18 @@ export function WorkoutsManager({
     () => data.exercises.filter((item) => item.status === "archived"),
     [data.exercises],
   );
-  const existingNames = useMemo(
-    () => new Set(data.exercises.map((e) => e.name.trim().toLowerCase())),
+  const existingKeys = useMemo(
+    () => new Set(data.exercises.map((e) => `${e.mode}|${e.name.trim().toLowerCase()}`)),
     [data.exercises],
   );
-  if (templateNotice && existingNames.has(templateNotice.name.toLowerCase())) {
-    setTemplateNotice(null);
-  }
+  const visibleTemplateNotice =
+    templateNotice && !existingKeys.has(templateNotice.name) ? templateNotice : null;
   useEffect(() => {
     // 刷新已确认创建成功后，允许用户将来改名或删除后再次从同一模板创建。
-    for (const name of templateRequests.current.keys()) {
-      if (existingNames.has(name.toLowerCase())) templateRequests.current.delete(name);
+    for (const key of templateRequests.current.keys()) {
+      if (existingKeys.has(key)) templateRequests.current.delete(key);
     }
-  }, [existingNames]);
+  }, [existingKeys]);
 
   const dayLogByExercise = useMemo(() => {
     const map = new Map<string, WorkoutLogEntry>();
@@ -344,15 +343,24 @@ export function WorkoutsManager({
     return groups;
   }, [data.weekReview.entries]);
 
-  // 右栏常驻卡的本周亮点：优先展示新高与有正增长的记录，最多 5 条
+  // 右栏常驻卡的本周亮点：兼顾力量新高、时长新高与正向进步，最多 5 条
   const weekHighlights = useMemo(() => {
+    const score = (entry: WorkoutLogEntry) => {
+      if (entry.mode === "duration") {
+        const pr = entry.comparison.isDurationPr ? 1 : 0;
+        const delta = entry.comparison.durationDeltaMinutes ?? 0;
+        return [pr, delta > 0 ? 1 : 0, delta] as const;
+      }
+      const pr = Number(entry.comparison.isVolumePr) + Number(entry.comparison.isMaxWeightPr);
+      const delta = entry.comparison.volumeDeltaKg ?? 0;
+      return [pr, delta > 0 ? 1 : 0, delta] as const;
+    };
     const sorted = [...data.weekReview.entries].sort((a, b) => {
-      const aPr = Number(a.comparison.isVolumePr) + Number(a.comparison.isMaxWeightPr);
-      const bPr = Number(b.comparison.isVolumePr) + Number(b.comparison.isMaxWeightPr);
-      if (aPr !== bPr) return bPr - aPr;
-      const aDelta = a.comparison.volumeDeltaKg ?? -Infinity;
-      const bDelta = b.comparison.volumeDeltaKg ?? -Infinity;
-      if (aDelta !== bDelta) return bDelta - aDelta;
+      const sa = score(a);
+      const sb = score(b);
+      if (sa[0] !== sb[0]) return sb[0] - sa[0];
+      if (sa[1] !== sb[1]) return sb[1] - sa[1];
+      if (sa[2] !== sb[2]) return sb[2] - sa[2];
       return b.date.localeCompare(a.date);
     });
     return sorted.slice(0, 5);
@@ -393,12 +401,13 @@ export function WorkoutsManager({
   }
 
   async function addFromTemplate(template: WorkoutExerciseTemplate) {
-    if (busyRef.current || navPending || existingNames.has(template.name.toLowerCase())) return;
+    const tplKey = `${template.mode}|${template.name.toLowerCase()}`;
+    if (busyRef.current || navPending || existingKeys.has(tplKey)) return;
     busyRef.current = true;
-    setBusyId(`tpl:${template.name}`);
+    setBusyId(`tpl:${tplKey}`);
     setTemplateNotice(null);
-    const requestId = templateRequests.current.get(template.name) ?? crypto.randomUUID();
-    templateRequests.current.set(template.name, requestId);
+    const requestId = templateRequests.current.get(tplKey) ?? crypto.randomUUID();
+    templateRequests.current.set(tplKey, requestId);
     try {
       const { exercise } = await withRequestTimeout((signal) =>
         api<{ exercise: WorkoutExercise }>("/api/v1/workouts/exercises", {
@@ -416,11 +425,11 @@ export function WorkoutsManager({
       startTransition(() => router.refresh());
     } catch (err) {
       if (err instanceof ApiError && [400, 401, 404, 409].includes(err.status)) {
-        templateRequests.current.delete(template.name);
-        setTemplateNotice({ name: template.name, message: err.message });
+        templateRequests.current.delete(tplKey);
+        setTemplateNotice({ name: tplKey, message: err.message });
       } else {
         startTransition(() => router.refresh());
-        setTemplateNotice({ name: template.name, message: `正在核对「${template.name}」。若刷新后仍未出现在清单中，可再次点击该模板重试。` });
+        setTemplateNotice({ name: tplKey, message: `正在核对「${template.name}」。若刷新后仍未出现在清单中，可再次点击该模板重试。` });
       }
     } finally {
       busyRef.current = false;
@@ -509,11 +518,14 @@ export function WorkoutsManager({
   const weekPrev = data.weekReview.previous;
   const weekDaysDelta = weekCurrent.trainingDays - weekPrev.trainingDays;
   const weekSetsDelta = weekCurrent.totalSets - weekPrev.totalSets;
+  const weekDurationDelta = weekCurrent.totalDurationMinutes - weekPrev.totalDurationMinutes;
   const weekVolDelta = round2(weekCurrent.totalVolumeKg - weekPrev.totalVolumeKg);
   const weekVolPct =
     weekPrev.totalVolumeKg > 0
       ? round1(((weekCurrent.totalVolumeKg - weekPrev.totalVolumeKg) / weekPrev.totalVolumeKg) * 100)
       : null;
+  const durationDominantWeek =
+    weekCurrent.totalDurationMinutes > 0 && weekCurrent.totalVolumeKg === 0;
 
   return (
     <div className="space-y-5 pb-20 md:pb-6">
@@ -601,12 +613,12 @@ export function WorkoutsManager({
               }}
             >
               <Plus className="size-4" aria-hidden />
-              新建动作
+              新建项目
             </Button>
           </div>
         </div>
 
-        {/* 三个清爽页签：打卡 / 周复盘 / 管理动作 */}
+        {/* 三个清爽页签：打卡 / 周复盘 / 管理项目 */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t pt-3.5">
           <div
             className="inline-flex items-center gap-1 rounded-xl border bg-background p-1 text-xs"
@@ -617,7 +629,7 @@ export function WorkoutsManager({
               [
                 { id: "checkin", label: isToday ? "今日打卡" : "当日打卡" },
                 { id: "weekly", label: "周复盘" },
-                { id: "manage", label: `管理动作 (${data.exercises.length})` },
+                { id: "manage", label: `管理项目 (${data.exercises.length})` },
               ] as const
             ).map((tab) => {
               const active = activeTab === tab.id;
@@ -658,8 +670,8 @@ export function WorkoutsManager({
         </div>
       </section>
 
-      {templateNotice && (
-        <p role="alert" className="text-sm text-destructive">{templateNotice.message}</p>
+      {visibleTemplateNotice && (
+        <p role="alert" className="text-sm text-destructive">{visibleTemplateNotice.message}</p>
       )}
 
       {/* ==================== 视图 1：打卡（12 列双栏 Bento） ==================== */}
@@ -683,10 +695,11 @@ export function WorkoutsManager({
 
                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
                   {WORKOUT_EXERCISE_TEMPLATES.map((tpl) => {
-                    const loading = busyId === `tpl:${tpl.name}`;
+                    const tplKey = `${tpl.mode}|${tpl.name.toLowerCase()}`;
+                    const loading = busyId === `tpl:${tplKey}`;
                     return (
                       <button
-                        key={tpl.name}
+                        key={tplKey}
                         type="button"
                         disabled={busyId !== null || navPending}
                         onClick={() => void addFromTemplate(tpl)}
@@ -1054,7 +1067,9 @@ export function WorkoutsManager({
                                     <span className="rounded-full border bg-muted px-2 py-0.5 text-[10px] text-muted-foreground">
                                       {log.exerciseId ? "已归档" : "动作已删（保留快照）"}
                                     </span>
-                                    <WorkoutPrBadges comparison={log.comparison} showFirstBadge />
+                                    {log.mode === "sets" && (
+                                      <WorkoutPrBadges comparison={log.comparison} showFirstBadge />
+                                    )}
                                   </div>
                                   <div className="flex flex-wrap items-center gap-1.5">
                                     {log.mode === "duration" && log.durationMinutes !== null ? (
@@ -1166,27 +1181,49 @@ export function WorkoutsManager({
                   </div>
 
                   <div>
-                    <p className="text-[11px] text-white/70">{weekLabel}累计训练容量</p>
-                    <div className="mt-0.5 flex flex-wrap items-baseline gap-2">
-                      <span className="font-mono text-3xl font-bold tracking-tight tabular-nums">
-                        <NumberFlow value={weekCurrent.totalVolumeKg} />
-                      </span>
-                      <span className="text-xs text-white/70">kg</span>
-                      <DeltaPill
-                        inverted
-                        text={
-                          weekPrev.totalVolumeKg === 0 && weekCurrent.totalVolumeKg === 0
-                            ? "上周无记录"
-                            : `较上周 ${formatSignedKg(weekVolDelta)}${
-                                weekVolPct !== null && weekVolDelta !== 0
-                                  ? ` (${weekVolPct > 0 ? "+" : ""}${weekVolPct}%)`
-                                  : ""
-                              }`
-                        }
-                        positive={weekVolDelta > 0}
-                        negative={weekVolDelta < 0}
-                      />
-                    </div>
+                    <p className="text-[11px] text-white/70">
+                      {durationDominantWeek ? `${weekLabel}累计运动时长` : `${weekLabel}累计力量容量`}
+                    </p>
+                    {durationDominantWeek ? (
+                      <div className="mt-0.5 flex flex-wrap items-baseline gap-2">
+                        <span className="font-mono text-3xl font-bold tracking-tight tabular-nums">
+                          <NumberFlow value={weekCurrent.totalDurationMinutes} />
+                        </span>
+                        <span className="text-xs text-white/70">分钟</span>
+                        <DeltaPill
+                          inverted
+                          text={`较上周 ${formatSignedInt(weekDurationDelta, "分钟")}`}
+                          positive={weekDurationDelta > 0}
+                          negative={weekDurationDelta < 0}
+                        />
+                      </div>
+                    ) : (
+                      <div className="mt-0.5 flex flex-wrap items-baseline gap-2">
+                        <span className="font-mono text-3xl font-bold tracking-tight tabular-nums">
+                          <NumberFlow value={weekCurrent.totalVolumeKg} />
+                        </span>
+                        <span className="text-xs text-white/70">kg</span>
+                        <DeltaPill
+                          inverted
+                          text={
+                            weekPrev.totalVolumeKg === 0 && weekCurrent.totalVolumeKg === 0
+                              ? "上周无记录"
+                              : `较上周 ${formatSignedKg(weekVolDelta)}${
+                                  weekVolPct !== null && weekVolDelta !== 0
+                                    ? ` (${weekVolPct > 0 ? "+" : ""}${weekVolPct}%)`
+                                    : ""
+                                }`
+                          }
+                          positive={weekVolDelta > 0}
+                          negative={weekVolDelta < 0}
+                        />
+                      </div>
+                    )}
+                    {weekCurrent.totalCaloriesKcal !== null && (
+                      <p className="mt-1 font-mono text-[11px] text-[var(--brand-light)] tabular-nums">
+                        手动记录消耗 {formatCaloriesKcal(weekCurrent.totalCaloriesKcal)}
+                      </p>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-3 gap-2 rounded-xl bg-white/8 p-3 text-center">
@@ -1199,17 +1236,21 @@ export function WorkoutsManager({
                     </div>
                     <div className="border-x border-white/10">
                       <p className="font-mono text-lg font-bold tabular-nums">
-                        {weekCurrent.totalSets}
-                        <span className="ml-0.5 text-[11px] font-normal text-white/70">组</span>
+                        {weekCurrent.totalDurationMinutes > 0 ? weekCurrent.totalDurationMinutes : "—"}
+                        {weekCurrent.totalDurationMinutes > 0 && (
+                          <span className="ml-0.5 text-[11px] font-normal text-white/70">分</span>
+                        )}
                       </p>
-                      <p className="text-[11px] text-white/65">有效组数</p>
+                      <p className="text-[11px] text-white/65">运动时长</p>
                     </div>
                     <div>
                       <p className="font-mono text-lg font-bold tabular-nums text-[var(--brand-light)]">
-                        {weekCurrent.prCount}
-                        <span className="ml-0.5 text-[11px] font-normal text-white/70">项</span>
+                        {weekCurrent.totalSets > 0 ? weekCurrent.totalSets : "—"}
+                        {weekCurrent.totalSets > 0 && (
+                          <span className="ml-0.5 text-[11px] font-normal text-white/70">组</span>
+                        )}
                       </p>
-                      <p className="text-[11px] text-white/65">刷新新高</p>
+                      <p className="text-[11px] text-white/65">力量组数</p>
                     </div>
                   </div>
 
@@ -1372,25 +1413,27 @@ export function WorkoutsManager({
           {/* 4 张主次分明的周统计卡 */}
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-2xl bg-[var(--brand-deep)] p-5 text-white shadow-[0_10px_28px_-16px_#1d3b2980]">
-              <p className="text-xs text-white/75">{weekLabel}总容量</p>
+              <p className="text-xs text-white/75">{weekLabel}运动时长</p>
               <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums">
-                <NumberFlow value={weekCurrent.totalVolumeKg} />{" "}
-                <span className="text-xs font-normal text-white/70">kg</span>
+                {weekCurrent.totalDurationMinutes > 0 ? (
+                  <>
+                    <NumberFlow value={weekCurrent.totalDurationMinutes} />{" "}
+                    <span className="text-xs font-normal text-white/70">分钟</span>
+                  </>
+                ) : (
+                  "—"
+                )}
               </p>
               <div className="mt-2">
                 <DeltaPill
                   inverted
                   text={
-                    weekPrev.totalVolumeKg === 0 && weekCurrent.totalVolumeKg === 0
-                      ? "上周无记录"
-                      : `较上周 ${formatSignedKg(weekVolDelta)}${
-                          weekVolPct !== null && weekVolDelta !== 0
-                            ? ` (${weekVolPct > 0 ? "+" : ""}${weekVolPct}%)`
-                            : ""
-                        }`
+                    weekPrev.totalDurationMinutes === 0 && weekCurrent.totalDurationMinutes === 0
+                      ? "瑜伽 / 拉伸 / 有氧"
+                      : `较上周 ${formatSignedInt(weekDurationDelta, "分钟")}`
                   }
-                  positive={weekVolDelta > 0}
-                  negative={weekVolDelta < 0}
+                  positive={weekDurationDelta > 0}
+                  negative={weekDurationDelta < 0}
                 />
               </div>
             </div>
@@ -1400,7 +1443,7 @@ export function WorkoutsManager({
               <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-foreground">
                 {weekCurrent.trainingDays} 天
               </p>
-              <div className="mt-2">
+              <div className="mt-2 flex items-center justify-between gap-2">
                 <DeltaPill
                   text={
                     weekPrev.trainingDays === 0 && weekCurrent.trainingDays === 0
@@ -1410,20 +1453,6 @@ export function WorkoutsManager({
                   positive={weekDaysDelta > 0}
                   negative={weekDaysDelta < 0}
                 />
-              </div>
-            </div>
-
-            <div className="rounded-2xl border bg-card p-5 shadow-[0_2px_12px_-8px_#233e2e26]">
-              <p className="text-xs text-muted-foreground">有效组数 / 动作打卡</p>
-              <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-foreground">
-                {weekCurrent.totalSets} 组
-              </p>
-              <div className="mt-2 flex items-center justify-between gap-2">
-                <DeltaPill
-                  text={`较上周 ${formatSignedInt(weekSetsDelta, "组")}`}
-                  positive={weekSetsDelta > 0}
-                  negative={weekSetsDelta < 0}
-                />
                 <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                   {weekCurrent.exerciseCheckins} 次打卡
                 </span>
@@ -1431,17 +1460,38 @@ export function WorkoutsManager({
             </div>
 
             <div className="rounded-2xl border bg-card p-5 shadow-[0_2px_12px_-8px_#233e2e26]">
+              <p className="text-xs text-muted-foreground">力量组数 / 总容量</p>
+              <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-foreground">
+                {weekCurrent.totalSets > 0 ? `${weekCurrent.totalSets} 组` : "—"}
+              </p>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <DeltaPill
+                  text={`较上周 ${formatSignedInt(weekSetsDelta, "组")}`}
+                  positive={weekSetsDelta > 0}
+                  negative={weekSetsDelta < 0}
+                />
+                {weekCurrent.totalVolumeKg > 0 && (
+                  <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                    {formatVolumeKg(weekCurrent.totalVolumeKg)} kg
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="rounded-2xl border bg-card p-5 shadow-[0_2px_12px_-8px_#233e2e26]">
               <div className="flex items-center justify-between text-xs text-muted-foreground">
-                <span>{weekLabel}刷新新高</span>
+                <span>手动消耗 / 新高</span>
                 <Trophy className="size-4 text-primary" aria-hidden />
               </div>
               <p className="mt-1.5 font-mono text-2xl font-bold tabular-nums text-foreground">
-                {weekCurrent.prCount} 项
+                {weekCurrent.totalCaloriesKcal !== null
+                  ? formatCaloriesKcal(weekCurrent.totalCaloriesKcal)
+                  : "—"}
               </p>
               <p className="mt-2 text-[11px] text-muted-foreground">
                 {weekCurrent.prCount > 0
-                  ? "单次容量或最大重量突破历史纪录"
-                  : "首次记录作为基准，后续突破计入新高"}
+                  ? `本周力量刷新 ${weekCurrent.prCount} 项新高`
+                  : "未填热量不计零，独立统计"}
               </p>
             </div>
           </div>
@@ -1672,12 +1722,17 @@ export function WorkoutsManager({
                           <div className="space-y-2">
                             <div className="flex items-start justify-between gap-2">
                               <div className="min-w-0">
-                                <Link
-                                  href={exerciseDetailHref(exercise.id)}
-                                  className="block truncate text-sm font-bold text-foreground hover:text-primary"
-                                >
-                                  {exercise.name}
-                                </Link>
+                                <div className="flex items-center gap-1.5">
+                                  <Link
+                                    href={exerciseDetailHref(exercise.id)}
+                                    className="block truncate text-sm font-bold text-foreground hover:text-primary"
+                                  >
+                                    {exercise.name}
+                                  </Link>
+                                  <span className="shrink-0 rounded-md bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                                    {exercise.mode === "duration" ? "按时长" : "力量"}
+                                  </span>
+                                </div>
                                 {exercise.note ? (
                                   <p className="mt-0.5 truncate text-xs text-muted-foreground">
                                     {exercise.note}
@@ -1799,12 +1854,17 @@ export function WorkoutsManager({
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="min-w-0">
-                              <Link
-                                href={exerciseDetailHref(exercise.id)}
-                                className="block truncate text-sm font-bold text-foreground hover:text-primary"
-                              >
-                                {exercise.name}
-                              </Link>
+                              <div className="flex items-center gap-1.5">
+                                <Link
+                                  href={exerciseDetailHref(exercise.id)}
+                                  className="block truncate text-sm font-bold text-foreground hover:text-primary"
+                                >
+                                  {exercise.name}
+                                </Link>
+                                <span className="shrink-0 rounded-md bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                                  {exercise.mode === "duration" ? "按时长" : "力量"}
+                                </span>
+                              </div>
                               {exercise.note && (
                                 <p className="mt-0.5 truncate text-xs text-muted-foreground">
                                   {exercise.note}
@@ -1847,18 +1907,19 @@ export function WorkoutsManager({
             </>
           )}
 
-          {/* 常驻常见健身房模板补充条 */}
+          {/* 常驻常用运动模板补充条 */}
           <section className="space-y-2.5 rounded-2xl border bg-card p-5 shadow-[0_2px_12px_-8px_#233e2e26]">
             <p className="text-xs font-medium text-muted-foreground">
-              从常见健身房动作快速补充（点击即加入清单）
+              从常用运动项目快速补充（瑜伽/有氧按时长，力量按组次，点击即加入清单）
             </p>
             <div className="flex flex-wrap gap-2">
               {WORKOUT_EXERCISE_TEMPLATES.map((tpl) => {
-                const exists = existingNames.has(tpl.name.toLowerCase());
-                const loading = busyId === `tpl:${tpl.name}`;
+                const tplKey = `${tpl.mode}|${tpl.name.toLowerCase()}`;
+                const exists = existingKeys.has(tplKey);
+                const loading = busyId === `tpl:${tplKey}`;
                 return (
                   <button
-                    key={tpl.name}
+                    key={tplKey}
                     type="button"
                     disabled={busyId !== null || navPending || exists}
                     onClick={() => void addFromTemplate(tpl)}

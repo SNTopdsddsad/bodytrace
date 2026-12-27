@@ -405,6 +405,25 @@ test("按时长模式、可选消耗热量与一步直记校验边界及对比�
   assert.equal(durationLog.log.intensity, "easy");
   assert.equal(durationLog.log.caloriesKcal, 160);
 
+  // 省略 mode 且携带 sets: [] 与 durationMinutes 应按 OpenAPI 契约解析为 duration
+  const omittedModeDuration = logSchemas.create.parse({
+    requestId: "11111111-1111-4111-8111-111111111111",
+    log: {
+      exerciseId: "22222222-2222-4222-8222-222222222222",
+      date: "2026-12-01",
+      sets: [],
+      durationMinutes: 30,
+    },
+  });
+  assert.equal(omittedModeDuration.log.mode, "duration");
+  assert.equal(omittedModeDuration.log.durationMinutes, 30);
+  const omittedModeDurationUpdate = logSchemas.update.parse({
+    version: 1,
+    log: { sets: [], durationMinutes: 35 },
+  });
+  assert.equal(omittedModeDurationUpdate.log.mode, "duration");
+  assert.equal(omittedModeDurationUpdate.log.durationMinutes, 35);
+
   // 边界拒绝：时长越界/小数、热量 0/负/超 5000、跨模式混传、同时传 exerciseId 与 quickExercise
   for (const invalidLog of [
     { exerciseId: "22222222-2222-4222-8222-222222222222", quickExercise: { name: "阴瑜伽", mode: "duration" }, date: "2026-12-01", durationMinutes: 30 },

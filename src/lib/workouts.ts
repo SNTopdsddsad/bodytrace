@@ -750,7 +750,9 @@ export function workoutLogSchemas(today: string) {
       const resolvedMode: WorkoutMode =
         data.quickExercise?.mode ??
         data.mode ??
-        (data.durationMinutes !== undefined && data.durationMinutes !== null && data.sets === undefined
+        (data.durationMinutes !== undefined &&
+        data.durationMinutes !== null &&
+        (!data.sets || data.sets.length === 0)
           ? "duration"
           : "sets");
 
@@ -797,7 +799,9 @@ export function workoutLogSchemas(today: string) {
       const mode: WorkoutMode =
         data.quickExercise?.mode ??
         data.mode ??
-        (data.durationMinutes !== undefined && data.durationMinutes !== null && data.sets === undefined
+        (data.durationMinutes !== undefined &&
+        data.durationMinutes !== null &&
+        (!data.sets || data.sets.length === 0)
           ? "duration"
           : "sets");
       return {
@@ -833,7 +837,9 @@ export function workoutLogSchemas(today: string) {
     .superRefine((data, ctx) => {
       const resolvedMode: WorkoutMode =
         data.mode ??
-        (data.durationMinutes !== undefined && data.durationMinutes !== null && data.sets === undefined
+        (data.durationMinutes !== undefined &&
+        data.durationMinutes !== null &&
+        (!data.sets || data.sets.length === 0)
           ? "duration"
           : "sets");
 
@@ -879,7 +885,9 @@ export function workoutLogSchemas(today: string) {
     .transform((data): WorkoutLogUpdatePayload => {
       const mode: WorkoutMode =
         data.mode ??
-        (data.durationMinutes !== undefined && data.durationMinutes !== null && data.sets === undefined
+        (data.durationMinutes !== undefined &&
+        data.durationMinutes !== null &&
+        (!data.sets || data.sets.length === 0)
           ? "duration"
           : "sets");
       return {
