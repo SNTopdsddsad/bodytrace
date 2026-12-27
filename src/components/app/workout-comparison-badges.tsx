@@ -3,8 +3,10 @@
 import { ArrowDownRight, ArrowUpRight, Minus, Sparkles, Trophy } from "lucide-react";
 import {
   formatKg,
+  formatSignedInt,
   formatSignedKg,
   type WorkoutComparison,
+  type WorkoutMode,
 } from "@/lib/workouts";
 
 export function WorkoutPrBadges({
@@ -45,9 +47,11 @@ export function WorkoutPrBadges({
 
 export function WorkoutComparisonSummary({
   comparison,
+  mode = "sets",
   compact = false,
 }: {
   comparison: WorkoutComparison;
+  mode?: WorkoutMode;
   compact?: boolean;
 }) {
   if (comparison.isFirstRecord) {
@@ -55,6 +59,26 @@ export function WorkoutComparisonSummary({
       <span className="text-xs text-muted-foreground">
         首次记录，后续打卡将自动与本次对比
       </span>
+    );
+  }
+
+  if (mode === "duration") {
+    const delta = comparison.durationDeltaMinutes ?? 0;
+    return (
+      <div
+        className={`flex flex-wrap items-center gap-x-2.5 gap-y-1 tabular-nums ${
+          compact ? "text-[11px]" : "text-xs"
+        }`}
+      >
+        {comparison.previousDate && (
+          <span className="text-muted-foreground">
+            较上次（{comparison.previousDate.slice(5)}）
+          </span>
+        )}
+        <span className={delta > 0 ? "font-semibold text-primary" : "text-muted-foreground"}>
+          时长 {formatSignedInt(delta, "分钟")}
+        </span>
+      </div>
     );
   }
 

@@ -806,6 +806,11 @@ components:
           type:
             - string
             - "null"
+        mode:
+          type: string
+          enum:
+            - sets
+            - duration
         status:
           type: string
           enum:
@@ -823,6 +828,7 @@ components:
         - id
         - name
         - note
+        - mode
         - status
         - sortOrder
         - createdAt
@@ -876,6 +882,24 @@ components:
           type: boolean
         isMaxWeightPr:
           type: boolean
+        previousDurationMinutes:
+          type:
+            - integer
+            - "null"
+        durationDeltaMinutes:
+          type:
+            - integer
+            - "null"
+        isDurationPr:
+          type: boolean
+        previousCaloriesKcal:
+          type:
+            - integer
+            - "null"
+        caloriesDeltaKcal:
+          type:
+            - integer
+            - "null"
       required:
         - isFirstRecord
         - previousDate
@@ -890,6 +914,11 @@ components:
         - setCountDelta
         - isVolumePr
         - isMaxWeightPr
+        - previousDurationMinutes
+        - durationDeltaMinutes
+        - isDurationPr
+        - previousCaloriesKcal
+        - caloriesDeltaKcal
     WorkoutLogEntry:
       type: object
       properties:
@@ -909,6 +938,11 @@ components:
           type: string
         timeZone:
           type: string
+        mode:
+          type: string
+          enum:
+            - sets
+            - duration
         sets:
           type: array
           items:
@@ -934,6 +968,23 @@ components:
           type: number
         totalVolumeKg:
           type: number
+        durationMinutes:
+          type:
+            - integer
+            - "null"
+        intensity:
+          type:
+            - string
+            - "null"
+          enum:
+            - easy
+            - moderate
+            - hard
+            - null
+        caloriesKcal:
+          type:
+            - integer
+            - "null"
         note:
           type:
             - string
@@ -955,11 +1006,15 @@ components:
         - exerciseArchived
         - date
         - timeZone
+        - mode
         - sets
         - setCount
         - totalReps
         - maxWeightKg
         - totalVolumeKg
+        - durationMinutes
+        - intensity
+        - caloriesKcal
         - note
         - version
         - createdAt
@@ -973,6 +1028,11 @@ components:
           format: uuid
         date:
           type: string
+        mode:
+          type: string
+          enum:
+            - sets
+            - duration
         sets:
           type: array
           items:
@@ -998,14 +1058,35 @@ components:
           type: number
         totalVolumeKg:
           type: number
+        durationMinutes:
+          type:
+            - integer
+            - "null"
+        intensity:
+          type:
+            - string
+            - "null"
+          enum:
+            - easy
+            - moderate
+            - hard
+            - null
+        caloriesKcal:
+          type:
+            - integer
+            - "null"
       required:
         - logId
         - date
+        - mode
         - sets
         - setCount
         - totalReps
         - maxWeightKg
         - totalVolumeKg
+        - durationMinutes
+        - intensity
+        - caloriesKcal
     WorkoutWeekSummary:
       type: object
       properties:
@@ -1017,10 +1098,20 @@ components:
           type: integer
         exerciseCheckins:
           type: integer
+        setsCheckins:
+          type: integer
+        durationCheckins:
+          type: integer
         totalSets:
           type: integer
         totalVolumeKg:
           type: number
+        totalDurationMinutes:
+          type: integer
+        totalCaloriesKcal:
+          type:
+            - integer
+            - "null"
         prCount:
           type: integer
       required:
@@ -1028,8 +1119,12 @@ components:
         - weekEnd
         - trainingDays
         - exerciseCheckins
+        - setsCheckins
+        - durationCheckins
         - totalSets
         - totalVolumeKg
+        - totalDurationMinutes
+        - totalCaloriesKcal
         - prCount
     WorkoutWeekReview:
       type: object
@@ -1069,11 +1164,19 @@ components:
           type: integer
         totalVolumeKg:
           type: number
+        totalDurationMinutes:
+          type: integer
+        totalCaloriesKcal:
+          type:
+            - integer
+            - "null"
       required:
         - date
         - exerciseCount
         - totalSets
         - totalVolumeKg
+        - totalDurationMinutes
+        - totalCaloriesKcal
     WorkoutDashboard:
       type: object
       properties:
@@ -1124,6 +1227,20 @@ components:
         - valueKg
         - date
         - logId
+    WorkoutDurationBestRecord:
+      type: object
+      properties:
+        valueMinutes:
+          type: integer
+        date:
+          type: string
+        logId:
+          type: string
+          format: uuid
+      required:
+        - valueMinutes
+        - date
+        - logId
     WorkoutExerciseDetail:
       type: object
       properties:
@@ -1136,6 +1253,12 @@ components:
               type: integer
             totalSets:
               type: integer
+            totalDurationMinutes:
+              type: integer
+            totalCaloriesKcal:
+              type:
+                - integer
+                - "null"
             bestVolume:
               allOf:
                 - $ref: "#/components/schemas/WorkoutBestRecord"
@@ -1148,6 +1271,12 @@ components:
                 - type:
                     - object
                     - "null"
+            bestDuration:
+              allOf:
+                - $ref: "#/components/schemas/WorkoutDurationBestRecord"
+                - type:
+                    - object
+                    - "null"
             latestComparison:
               allOf:
                 - $ref: "#/components/schemas/WorkoutComparison"
@@ -1157,8 +1286,11 @@ components:
           required:
             - totalSessions
             - totalSets
+            - totalDurationMinutes
+            - totalCaloriesKcal
             - bestVolume
             - bestMaxWeight
+            - bestDuration
             - latestComparison
         history:
           type: array
@@ -1404,6 +1536,11 @@ components:
           type: string
         timeZone:
           type: string
+        mode:
+          type: string
+          enum:
+            - sets
+            - duration
         sets:
           type: array
           items:
@@ -1429,6 +1566,23 @@ components:
           type: number
         totalVolumeKg:
           type: number
+        durationMinutes:
+          type:
+            - integer
+            - "null"
+        intensity:
+          type:
+            - string
+            - "null"
+          enum:
+            - easy
+            - moderate
+            - hard
+            - null
+        caloriesKcal:
+          type:
+            - integer
+            - "null"
         note:
           type:
             - string
@@ -1448,11 +1602,15 @@ components:
         - exerciseArchived
         - date
         - timeZone
+        - mode
         - sets
         - setCount
         - totalReps
         - maxWeightKg
         - totalVolumeKg
+        - durationMinutes
+        - intensity
+        - caloriesKcal
         - note
         - version
         - createdAt
@@ -5764,6 +5922,12 @@ paths:
                     - string
                     - "null"
                   maxLength: 255
+                mode:
+                  type: string
+                  enum:
+                    - sets
+                    - duration
+                  default: sets
               required:
                 - name
               additionalProperties: false
@@ -5924,6 +6088,11 @@ paths:
                     - string
                     - "null"
                   maxLength: 255
+                mode:
+                  type: string
+                  enum:
+                    - sets
+                    - duration
                 status:
                   type: string
                   enum:
@@ -5959,7 +6128,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/ApiError"
         "404":
-          description: 动作不存在或非本人
+          description: 项目不存在或非本人
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "409":
+          description: 已有历史训练记录，不支持切换记录模式
           content:
             application/json:
               schema:
@@ -6007,8 +6182,8 @@ paths:
       operationId: createWorkoutLog
       tags:
         - 力量训练
-      summary: 新增一条力量训练动作打卡记录
-      description: 同一动作同一业务日期最多一条有效打卡。首次返回 201，携带原 requestId 与原始内容重放返回 200 和当前版本的记录。载荷冲突、打卡已撤销、同日重复打卡或旧记录无法核对原始载荷时返回 409。拒绝未来日期。
+      summary: 新增一条运动训练打卡记录（支持力量逐组、按时长与一步直记）
+      description: 同一项目同一业务日期最多一条有效打卡。支持已有 exerciseId 或一步直记 quickExercise（自动复用/恢复或建项），支持力量逐组（sets）与按时长（duration）双模式及可选手动消耗热量（caloriesKcal）。首次返回 201，同 requestId 与原始内容重放返回 200。拒绝未来日期。
       requestBody:
         required: true
         content:
@@ -6025,8 +6200,38 @@ paths:
                     exerciseId:
                       type: string
                       format: uuid
+                      description: 已有项目编号，与 quickExercise 二选一
+                    quickExercise:
+                      type: object
+                      properties:
+                        name:
+                          type: string
+                          minLength: 1
+                          maxLength: 100
+                        mode:
+                          type: string
+                          enum:
+                            - sets
+                            - duration
+                        note:
+                          type:
+                            - string
+                            - "null"
+                          maxLength: 255
+                      required:
+                        - name
+                        - mode
+                      additionalProperties: false
+                      description: 一步直记项目信息（自动匹配/恢复或建项），与 exerciseId 二选一
                     date:
                       type: string
+                      description: 真实日历日期 YYYY-MM-DD；记录类接口拒绝未来日期
+                    mode:
+                      type: string
+                      enum:
+                        - sets
+                        - duration
+                      description: sets（力量逐组，默认）或 duration（按时长）
                     sets:
                       type: array
                       items:
@@ -6044,22 +6249,41 @@ paths:
                           - weightKg
                           - reps
                         additionalProperties: false
-                      minItems: 1
-                      maxItems: 30
+                      description: 力量模式必填 1–30 组；时长模式须省略或为空数组
+                    durationMinutes:
+                      type:
+                        - integer
+                        - "null"
+                      minimum: 1
+                      maximum: 600
+                      description: 时长模式必填 1–600 分钟；力量模式须省略或为 null
+                    intensity:
+                      type:
+                        - string
+                        - "null"
+                      enum:
+                        - easy
+                        - moderate
+                        - hard
+                        - null
+                      description: 时长模式可选体感：easy / moderate / hard
+                    caloriesKcal:
+                      type:
+                        - integer
+                        - "null"
+                      minimum: 1
+                      maximum: 5000
+                      description: 可选手动消耗热量（1–5000 整数，留空为 null，独立于 Apple Health 能量同步）
                     note:
                       type:
                         - string
                         - "null"
                       maxLength: 300
                   required:
-                    - exerciseId
                     - date
-                    - sets
-                  additionalProperties: false
               required:
                 - requestId
                 - log
-              additionalProperties: false
       responses:
         "200":
           description: 幂等重放
@@ -6070,6 +6294,8 @@ paths:
                 properties:
                   entry:
                     $ref: "#/components/schemas/WorkoutLogEntry"
+                  exercise:
+                    $ref: "#/components/schemas/WorkoutExercise"
                 required:
                   - entry
         "201":
@@ -6081,6 +6307,8 @@ paths:
                 properties:
                   entry:
                     $ref: "#/components/schemas/WorkoutLogEntry"
+                  exercise:
+                    $ref: "#/components/schemas/WorkoutExercise"
                 required:
                   - entry
         "400":
@@ -6096,13 +6324,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/ApiError"
         "404":
-          description: 动作不存在或非本人
+          description: 项目不存在或非本人
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiError"
         "409":
-          description: requestId 冲突、对应记录已删或同日已打卡
+          description: requestId 冲突、对应记录已删、模式不匹配或同日已打卡
           content:
             application/json:
               schema:
@@ -6112,8 +6340,8 @@ paths:
       operationId: updateWorkoutLog
       tags:
         - 力量训练
-      summary: 修改单条力量训练打卡记录（乐观并发）
-      description: 更新逐组重量/次数或备注，重新计算单次总容量、最大重量与对比；version 冲突返回 409，丢失响应同内容重试返回最新记录。
+      summary: 修改单条运动训练打卡记录（乐观并发）
+      description: 按原记录模式更新逐组数据或时长/体感、可选手动消耗热量与备注；省略 caloriesKcal 时保留原值，传 null 清空；跨模式提交或 version 冲突返回 409。
       parameters:
         - schema:
             type: string
@@ -6134,6 +6362,11 @@ paths:
                 log:
                   type: object
                   properties:
+                    mode:
+                      type: string
+                      enum:
+                        - sets
+                        - duration
                     sets:
                       type: array
                       items:
@@ -6151,20 +6384,36 @@ paths:
                           - weightKg
                           - reps
                         additionalProperties: false
-                      minItems: 1
-                      maxItems: 30
+                    durationMinutes:
+                      type:
+                        - integer
+                        - "null"
+                      minimum: 1
+                      maximum: 600
+                    intensity:
+                      type:
+                        - string
+                        - "null"
+                      enum:
+                        - easy
+                        - moderate
+                        - hard
+                        - null
+                    caloriesKcal:
+                      type:
+                        - integer
+                        - "null"
+                      minimum: 1
+                      maximum: 5000
+                      description: 省略时保留原值，传 null 清空
                     note:
                       type:
                         - string
                         - "null"
                       maxLength: 300
-                  required:
-                    - sets
-                  additionalProperties: false
               required:
                 - version
                 - log
-              additionalProperties: false
       responses:
         "200":
           description: 修改成功
@@ -6196,7 +6445,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ApiError"
         "409":
-          description: 版本冲突
+          description: 版本冲突或记录模式不匹配
           content:
             application/json:
               schema:
@@ -6205,7 +6454,7 @@ paths:
       operationId: deleteWorkoutLog
       tags:
         - 力量训练
-      summary: 软删除一条力量训练打卡记录
+      summary: 软删除一条运动训练打卡记录
       description: 保留删除标记防止旧 requestId 重放；删除后允许同日重新打卡；相同 version 重试幂等返回 200，版本冲突返回 409。
       parameters:
         - schema:
@@ -6226,7 +6475,6 @@ paths:
                   minimum: 1
               required:
                 - version
-              additionalProperties: false
       responses:
         "200":
           description: 删除成功

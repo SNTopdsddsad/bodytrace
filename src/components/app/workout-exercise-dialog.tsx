@@ -21,6 +21,7 @@ import {
   workoutExercisePatchSchema,
   type WorkoutExercise,
   type WorkoutExerciseCreateInput,
+  type WorkoutMode,
 } from "@/lib/workouts";
 
 type Props = {
@@ -47,6 +48,7 @@ function ExerciseFormBody({
 }) {
   const [name, setName] = useState(editing?.name ?? "");
   const [note, setNote] = useState(editing?.note ?? "");
+  const [mode, setMode] = useState<WorkoutMode>(editing?.mode ?? "sets");
   const [error, setError] = useState("");
   const busyRef = useRef(false);
 
@@ -58,6 +60,7 @@ function ExerciseFormBody({
       const parsed = workoutExercisePatchSchema.safeParse({
         name,
         note: note.trim() ? note : null,
+        ...(mode !== editing.mode ? { mode } : {}),
       });
       if (!parsed.success) {
         setError(parsed.error.issues[0]?.message ?? "请检查输入内容");
@@ -75,7 +78,7 @@ function ExerciseFormBody({
             body: JSON.stringify(parsed.data),
           }),
         );
-        toast.success(`已更新动作「${exercise.name}」`);
+        toast.success(`已更新项目「${exercise.name}」`);
         onClose(exercise);
       } catch (err) {
         setError(err instanceof Error ? err.message : "保存失败，请重试");
@@ -89,6 +92,7 @@ function ExerciseFormBody({
     const baseInput = {
       name,
       note: note.trim() ? note : null,
+      mode,
     };
     const parsedBase = workoutExerciseCreateSchema.safeParse(baseInput);
     if (!parsedBase.success) {
@@ -96,11 +100,12 @@ function ExerciseFormBody({
       return;
     }
 
-    // 重试同内容新建时沿用原 requestId，避免网络结果未知导致重复建动作。
+    // 重试同内容新建时沿用原 requestId，避免网络结果未知导致重复建项。
     const samePending =
       pendingCreate &&
       pendingCreate.name === parsedBase.data.name &&
-      pendingCreate.note === parsedBase.data.note;
+      pendingCreate.note === parsedBase.data.note &&
+      pendingCreate.mode === parsedBase.data.mode;
     const payload: WorkoutExerciseCreateInput = samePending
       ? pendingCreate
       : { ...parsedBase.data, requestId: crypto.randomUUID() };
@@ -118,7 +123,7 @@ function ExerciseFormBody({
         }),
       );
       setPendingCreate(null);
-      toast.success(`已添加动作「${exercise.name}」`);
+      toast.success(`已添加项目「${exercise.name}」`);
       onClose(exercise);
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
@@ -134,10 +139,53 @@ function ExerciseFormBody({
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
       <div className="space-y-1.5">
-        <Label htmlFor="workout-ex-name">动作名称</Label>
+        <Label>记录方式</Label>
+        <div className="grid grid-cols-2 gap-2" role="group" aria-label="记录方式">
+          {(
+            [
+              { id: "sets", title: "力量逐组", desc: "重量 × 次数、容量与 PR" },
+              { id: "duration", title: "按时长记录", desc: "瑜伽 / 拉伸 / 有氧分钟数" },
+            ] as const
+          ).map((item) => {
+            const selected = mode === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                disabled={busy}
+                aria-pressed={selected}
+                onClick={() => {
+                  setMode(item.id);
+                  if (pendingCreate) setPendingCreate(null);
+                }}
+                className={`rounded-xl border p-3 text-left transition-colors ${
+                  selected
+                    ? "border-primary bg-secondary/70 text-foreground"
+                    : "bg-background text-muted-foreground hover:border-primary/40"
+                }`}
+              >
+                <div className="text-xs font-semibold text-foreground">{item.title}</div>
+                <div className="mt-0.5 text-[11px] text-muted-foreground">{item.desc}</div>
+              </button>
+            );
+          })}
+        </div>
+        {editing && (
+          <p className="text-[11px] text-muted-foreground">
+            已有历史打卡记录的项目会锁定记录方式，以保持走势曲线连续。
+          </p>
+        )}
+      </div>
+
+      <div className="space-y-1.5">
+        <Label htmlFor="workout-ex-name">项目名称</Label>
         <Input
           id="workout-ex-name"
-          placeholder="例如：杠铃平板卧推、高位下拉、杠铃深蹲"
+          placeholder={
+            mode === "duration"
+              ? "例如：流瑜伽、阴瑜伽、普拉提核心、户外慢跑"
+              : "例如：杠铃平板卧推、高位下拉、杠铃深蹲"
+          }
           maxLength={100}
           required
           autoFocus
@@ -154,7 +202,11 @@ function ExerciseFormBody({
         <Label htmlFor="workout-ex-note">备注（可选）</Label>
         <Input
           id="workout-ex-note"
-          placeholder="例如：杠铃总重 / 单只哑铃 / 固定器械"
+          placeholder={
+            mode === "duration"
+              ? "例如：身心柔韧 / 晚间放松 / 有氧耐力"
+              : "例如：杠铃总重 / 单只哑铃 / 固定器械 / 自重"
+          }
           maxLength={255}
           disabled={busy}
           value={note}
@@ -163,9 +215,6 @@ function ExerciseFormBody({
             if (pendingCreate) setPendingCreate(null);
           }}
         />
-        <p className="text-[11px] text-muted-foreground">
-          按自己习惯填重量（如单只哑铃就始终填单只），同一动作前后口径一致即可准确对比容量与新高。
-        </p>
       </div>
 
       {error && (
@@ -180,7 +229,7 @@ function ExerciseFormBody({
         </Button>
         <Button type="submit" disabled={busy}>
           {busy && <LoaderCircle className="size-3.5 animate-spin" aria-hidden />}
-          {editing ? "保存修改" : "添加动作"}
+          {editing ? "保存修改" : "添加项目"}
         </Button>
       </div>
     </form>
@@ -204,11 +253,11 @@ export function WorkoutExerciseDialog({ open, onOpenChange, editing, onSaved }: 
     >
       <DialogContent className="sm:max-w-md rounded-3xl p-6">
         <DialogHeader>
-          <DialogTitle>{editing ? "编辑训练动作" : "新建训练动作"}</DialogTitle>
+          <DialogTitle>{editing ? "编辑训练项目" : "新建训练项目"}</DialogTitle>
           <DialogDescription>
             {editing
-              ? "修改动作名称后，历史打卡记录与单动作走势仍保持连续。"
-              : "先固定好常练动作，回家补录时点开动作即可编辑重量和组数。"}
+              ? "修改名称后，历史打卡记录与单项目走势仍保持连续。"
+              : "支持力量逐组与按时长（瑜伽、拉伸、有氧等）两种记录方式。"}
           </DialogDescription>
         </DialogHeader>
         <ExerciseFormBody

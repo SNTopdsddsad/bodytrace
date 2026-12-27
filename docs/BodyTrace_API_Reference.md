@@ -829,39 +829,41 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
 
 ## 力量训练（workouts）
 
-个人力量训练动作清单（扁平，不分组）与按日期逐组打卡记录，提供单次总容量、最大重量、较上次对比、历史新高、自然周复盘与单动作走势。写操作统一支持 `requestId` 幂等或 `version` 乐观锁；`date` 与 `weekStart` 拒绝未来日期。
+个人运动训练项目清单（支持力量逐组 `sets` 与按时长 `duration` 双模式，如瑜伽、拉伸、普拉提、有氧）与按日期打卡记录。提供单次总容量、最大重量、训练时长、可选手动消耗热量（`caloriesKcal`，独立统计不叠加 `/api/v1/energy` Apple Health 能量同步）、较上次对比、历史新高、自然周复盘与单项目走势。写操作统一支持 `requestId` 幂等或 `version` 乐观锁；`date` 与 `weekStart` 拒绝未来日期。
 
 ### GET /api/v1/workouts
 
-读取指定日期与自然周的力量训练面板。查询参数：`date`（默认今天）、`weekStart`（可选，自然周任意日期自动对齐到周一）。返回 `{ date, today, timeZone, exercises, dayLogs, previousByExercise, recentDays, weekReview }`。
+读取指定日期与自然周的运动训练面板。查询参数：`date`（默认今天）、`weekStart`（可选，自然周任意日期自动对齐到周一）。返回 `{ date, today, timeZone, exercises, dayLogs, previousByExercise, recentDays, weekReview }`，其中 `recentDays` 与 `weekReview.{current,previous}` 同步聚合 `totalDurationMinutes`、`totalCaloriesKcal`（无手填热量时为 `null`）及力量组数/容量。
 
 ### GET /api/v1/workouts/exercises
 
-列出本人全部动作清单（`active` 在前，按 `sortOrder`、`createdAt` 排序），返回 `{ exercises }`。
+列出本人全部训练项目清单（`active` 在前，按 `sortOrder`、`createdAt` 排序），每项含 `mode`（`sets` / `duration`），返回 `{ exercises }`。
 
 ### POST /api/v1/workouts/exercises
 
-新建个人动作，请求体 `{ "requestId"?: "uuid", "name": "杠铃平板卧推", "note"?: "杠铃总重" }`。携带 `requestId` 时首次返回 `201`，同载荷重放返回 `200`，编号冲突或动作已删除返回 `409`；响应 `{ exercise }`。
+新建个人训练项目，请求体 `{ "requestId"?: "uuid", "name": "流瑜伽", "note"?: "身心柔韧", "mode"?: "sets" | "duration" }`（省略 `mode` 默认 `"sets"` 兼容旧版客户端）。携带 `requestId` 时首次返回 `201`，同载荷重放返回 `200`，编号冲突或项目已删除返回 `409`；响应 `{ exercise }`。
 
 ### POST /api/v1/workouts/exercises/reorder
 
-批量更新动作顺序，请求体 `{ "exerciseIds": ["uuid-1", "uuid-2"] }`。若包含不存在或他人动作返回 `404`，成功返回 `{ "ok": true }`。
+批量更新项目顺序，请求体 `{ "exerciseIds": ["uuid-1", "uuid-2"] }`。若包含不存在或他人项目返回 `404`，成功返回 `{ "ok": true }`。
 
 ### GET /api/v1/workouts/exercises/:id
 
-查看单动作详情与历次走势，返回 `{ exercise, summary: { totalSessions, totalSets, bestVolume, bestMaxWeight, latestComparison }, history }`（`history` 按日期倒序）。
+查看单项目详情与历次走势，返回 `{ exercise, summary: { totalSessions, totalSets, totalDurationMinutes, totalCaloriesKcal, bestVolume, bestMaxWeight, bestDuration, latestComparison }, history }`（`history` 按日期倒序）。
 
 ### PATCH /api/v1/workouts/exercises/:id
 
-修改动作名称、备注、归档状态（`active` / `archived`）或 `sortOrder`。改名保持历史曲线连续；返回 `{ exercise }`。
+修改项目名称、备注、记录模式（`mode`，仅尚无历史打卡记录时允许切换，已有记录返回 `409`）、归档状态（`active` / `archived`）或 `sortOrder`。改名保持历史曲线连续；返回 `{ exercise }`。
 
 ### DELETE /api/v1/workouts/exercises/:id
 
-删除个人动作，返回 `{ "ok": true }`。历史打卡记录的 `exerciseId` 置为 `null`，保留动作名、逐组快照和历史对比。仍可按打卡记录 ID 编辑或撤销。后来创建的同名动作单独计算历史新高。
+删除个人项目，返回 `{ "ok": true }`。历史打卡记录的 `exerciseId` 置为 `null`，保留项目名、模式、逐组/时长/消耗热量快照和历史对比。仍可按打卡记录 ID 编辑或撤销。后来创建的同名项目单独计算历史新高。
 
 ### POST /api/v1/workouts/logs
 
-新增一条按动作逐组打卡记录，同一动作同一业务日期最多一条有效打卡。请求体：
+新增一条按项目打卡记录，同一项目同一业务日期最多一条有效打卡。支持已有 `exerciseId` 或一步直记 `quickExercise: { name, mode, note? }`（服务端行锁内自动按同名同模式复用、恢复已归档项目或新建项目）。
+
+力量逐组示例（`mode` 可省略，默认 `"sets"`）：
 
 ```json
 {
@@ -869,25 +871,46 @@ curl --request POST "$BASE_URL/api/v1/meal-photos" \
   "log": {
     "exerciseId": "0b6b2c6e-6d61-4b0f-9e6f-0b9e6f0b9e6f",
     "date": "2026-12-01",
+    "mode": "sets",
     "sets": [
       { "weightKg": 62.5, "reps": 8 },
       { "weightKg": 62.5, "reps": 8 },
       { "weightKg": 60, "reps": 8 }
     ],
+    "caloriesKcal": 150,
     "note": null
   }
 }
 ```
 
-每组重量为 `[0, 1000]` kg（`0` 表示自重训练），最多两位小数。次数为 `[1, 200]` 整数，每次 `1–30` 组。首次返回 `201`。重放原始创建内容返回 `200` 和当前版本的 `{ entry }`，即使之后编辑了记录或删除了动作。换用其他内容、打卡已撤销、同日同动作重复打卡，或迁移前已无法核对原始载荷时，返回 `409`。
+按时长一步直记示例（瑜伽/拉伸/有氧等，无组数与组间歇）：
+
+```json
+{
+  "requestId": "8b7c5a18-4f2d-4c88-b4cb-0d634e2bc999",
+  "log": {
+    "quickExercise": { "name": "流瑜伽", "mode": "duration", "note": "身心柔韧" },
+    "date": "2026-12-01",
+    "durationMinutes": 45,
+    "intensity": "easy",
+    "caloriesKcal": 160,
+    "note": "开肩开髋"
+  }
+}
+```
+
+- 力量模式：每组重量 `[0, 1000]` kg（`0` 表示自重），最多两位小数；次数 `[1, 200]` 整数；每次 `1–30` 组。
+- 时长模式：`durationMinutes` 为 `[1, 600]` 整数，`intensity` 可选 `easy` / `moderate` / `hard` / `null`，`sets` 恒为空数组 `[]`。
+- 可选手动消耗热量：`caloriesKcal` 为 `[1, 5000]` 整数或 `null`（不填不写 `0`，且不叠加进 `/api/v1/energy`）。
+- 首次返回 `201`（响应含 `{ entry, exercise? }`）；同 `requestId` 原内容重放返回 `200`；载荷冲突、已撤销、跨模式或同日重复打卡返回 `409`。
 
 ### PATCH /api/v1/workouts/logs/:id
 
-乐观并发修改单条打卡记录，请求体 `{ "version": 1, "log": { "sets": [...], "note": null } }`。重新计算单次总容量、最大重量与对比，成功返回 `{ entry }`（`version + 1`）；版本冲突返回 `409`，丢包同内容重试直接返回最新结果。
+乐观并发修改单条打卡记录，请求体 `{ "version": 1, "log": { ... } }`（力量模式传 `sets`，时长模式传 `mode: "duration", durationMinutes, intensity?`，均支持可选 `caloriesKcal` 与 `note`；旧版客户端省略 `caloriesKcal` 键时保留服务端原值，显式传 `null` 清空）。跨模式或版本冲突返回 `409`，丢包同内容重试直接返回最新结果。
 
 ### DELETE /api/v1/workouts/logs/:id
 
-软删除单条打卡记录，请求体 `{ "version": 1 }`。保留删除标记阻止旧 `requestId` 重放，并释放该动作当天可重新打卡；同 `version` 重试幂等返回 `200`，版本冲突返回 `409`。
+软删除单条打卡记录，请求体 `{ "version": 1 }`。保留删除标记阻止旧 `requestId` 重放，并释放该项目当天可重新打卡；同 `version` 重试幂等返回 `200`，版本冲突返回 `409`。
 
 ## 云端托管 AI 与配料表识别（ai）
 

@@ -37,6 +37,9 @@ import { formatDateCn, shiftDate } from "@/lib/date";
 import { withRequestTimeout } from "@/lib/request-timeout";
 import {
   WORKOUT_EXERCISE_TEMPLATES,
+  formatCaloriesKcal,
+  formatDurationMinutes,
+  formatIntensityCn,
   formatKg,
   formatSignedInt,
   formatSignedKg,
@@ -299,18 +302,31 @@ export function WorkoutsManager({
   const daySummary = useMemo(() => {
     let totalSets = 0;
     let totalVolumeKg = 0;
+    let totalDurationMinutes = 0;
+    let totalCalories = 0;
+    let hasCalories = false;
     let prCount = 0;
     for (const log of data.dayLogs) {
-      totalSets += log.setCount;
-      totalVolumeKg += log.totalVolumeKg;
-      if (log.comparison.isVolumePr || log.comparison.isMaxWeightPr) {
-        prCount += 1;
+      if (log.mode === "duration") {
+        totalDurationMinutes += log.durationMinutes ?? 0;
+      } else {
+        totalSets += log.setCount;
+        totalVolumeKg += log.totalVolumeKg;
+        if (log.comparison.isVolumePr || log.comparison.isMaxWeightPr) {
+          prCount += 1;
+        }
+      }
+      if (log.caloriesKcal !== null) {
+        totalCalories += log.caloriesKcal;
+        hasCalories = true;
       }
     }
     return {
       exerciseCount: data.dayLogs.length,
       totalSets,
       totalVolumeKg: round2(totalVolumeKg),
+      totalDurationMinutes,
+      totalCaloriesKcal: hasCalories ? totalCalories : null,
       prCount,
     };
   }, [data.dayLogs]);
@@ -392,6 +408,7 @@ export function WorkoutsManager({
             requestId,
             name: template.name,
             note: template.note,
+            mode: template.mode,
           }),
         }),
       );
@@ -532,20 +549,42 @@ export function WorkoutsManager({
             </div>
 
             <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-              <h1 className="text-xl font-bold tracking-tight sm:text-2xl">力量训练</h1>
+              <h1 className="text-xl font-bold tracking-tight sm:text-2xl">运动训练</h1>
               <p className="font-mono text-xs text-muted-foreground tabular-nums">
                 {daySummary.exerciseCount > 0 ? (
                   <>
                     已练 <strong className="text-foreground">{daySummary.exerciseCount}</strong> 项
-                    {" · "}
-                    <strong className="text-foreground">{daySummary.totalSets}</strong> 组
-                    {" · "}总容量{" "}
-                    <strong className="text-foreground">
-                      <NumberFlow value={daySummary.totalVolumeKg} /> kg
-                    </strong>
+                    {daySummary.totalDurationMinutes > 0 && (
+                      <>
+                        {" · "}
+                        <strong className="text-foreground">{daySummary.totalDurationMinutes}</strong> 分钟
+                      </>
+                    )}
+                    {daySummary.totalSets > 0 && (
+                      <>
+                        {" · "}
+                        <strong className="text-foreground">{daySummary.totalSets}</strong> 组
+                        {daySummary.totalVolumeKg > 0 && (
+                          <>
+                            {" · "}总容量{" "}
+                            <strong className="text-foreground">
+                              <NumberFlow value={daySummary.totalVolumeKg} /> kg
+                            </strong>
+                          </>
+                        )}
+                      </>
+                    )}
+                    {daySummary.totalCaloriesKcal !== null && (
+                      <>
+                        {" · "}手动消耗{" "}
+                        <strong className="text-foreground">
+                          {formatCaloriesKcal(daySummary.totalCaloriesKcal)}
+                        </strong>
+                      </>
+                    )}
                   </>
                 ) : (
-                  "点击下方动作展开录入重量与组数"
+                  "点击下方项目展开记录时长（瑜伽/有氧）或力量逐组"
                 )}
               </p>
             </div>
@@ -774,16 +813,26 @@ export function WorkoutsManager({
                                     >
                                       {exercise.name}
                                     </Link>
+                                    {exercise.mode === "duration" && (
+                                      <span className="rounded-md bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-primary">
+                                        按时长
+                                      </span>
+                                    )}
                                     {exercise.note && (
                                       <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
                                         {exercise.note}
                                       </span>
                                     )}
-                                    {log && (
+                                    {log && log.mode === "sets" && (
                                       <WorkoutPrBadges
                                         comparison={log.comparison}
                                         showFirstBadge
                                       />
+                                    )}
+                                    {log && log.caloriesKcal !== null && (
+                                      <span className="rounded-full bg-chart-3/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-foreground">
+                                        {formatCaloriesKcal(log.caloriesKcal)}
+                                      </span>
                                     )}
                                   </div>
 
@@ -793,18 +842,34 @@ export function WorkoutsManager({
                                       onClick={() => setExpandedKey(expanded ? null : exercise.id)}
                                       className="block w-full space-y-1.5 text-left"
                                     >
-                                      <div className="flex flex-wrap items-center gap-1.5">
-                                        {log.sets.map((s, idx) => (
-                                          <span
-                                            key={idx}
-                                            className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums text-foreground"
-                                          >
-                                            {s.weightKg === 0 ? "自重" : formatKg(s.weightKg)}×{s.reps}
-                                          </span>
-                                        ))}
-                                      </div>
+                                      {log.mode === "duration" ? (
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          {log.durationMinutes !== null && (
+                                            <span className="rounded-lg border bg-secondary/45 px-2.5 py-0.5 font-mono text-xs font-semibold tabular-nums text-foreground">
+                                              {formatDurationMinutes(log.durationMinutes)}
+                                            </span>
+                                          )}
+                                          {formatIntensityCn(log.intensity) && (
+                                            <span className="rounded-lg border bg-background px-2 py-0.5 text-xs text-muted-foreground">
+                                              {formatIntensityCn(log.intensity)}
+                                            </span>
+                                          )}
+                                        </div>
+                                      ) : (
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          {log.sets.map((s, idx) => (
+                                            <span
+                                              key={idx}
+                                              className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums text-foreground"
+                                            >
+                                              {s.weightKg === 0 ? "自重" : formatKg(s.weightKg)}×{s.reps}
+                                            </span>
+                                          ))}
+                                        </div>
+                                      )}
                                       <WorkoutComparisonSummary
                                         comparison={log.comparison}
+                                        mode={log.mode}
                                         compact
                                       />
                                       {log.note && (
@@ -820,17 +885,31 @@ export function WorkoutsManager({
                                       className="block w-full text-left"
                                     >
                                       {previousHint ? (
-                                        <p className="text-xs text-muted-foreground tabular-nums">
-                                          上次（{previousHint.date.slice(5)}）：
-                                          <span className="font-mono text-foreground/85">
-                                            {previousHint.setCount} 组 ·{" "}
-                                            {formatVolumeKg(previousHint.totalVolumeKg)} kg
-                                          </span>
-                                          {" · "}最大 {formatKg(previousHint.maxWeightKg)} kg
-                                        </p>
+                                        previousHint.mode === "duration" && previousHint.durationMinutes !== null ? (
+                                          <p className="text-xs text-muted-foreground tabular-nums">
+                                            上次（{previousHint.date.slice(5)}）：
+                                            <span className="font-mono text-foreground/85">
+                                              {formatDurationMinutes(previousHint.durationMinutes)}
+                                            </span>
+                                            {formatIntensityCn(previousHint.intensity)
+                                              ? ` · ${formatIntensityCn(previousHint.intensity)}`
+                                              : ""}
+                                          </p>
+                                        ) : (
+                                          <p className="text-xs text-muted-foreground tabular-nums">
+                                            上次（{previousHint.date.slice(5)}）：
+                                            <span className="font-mono text-foreground/85">
+                                              {previousHint.setCount} 组 ·{" "}
+                                              {formatVolumeKg(previousHint.totalVolumeKg)} kg
+                                            </span>
+                                            {" · "}最大 {formatKg(previousHint.maxWeightKg)} kg
+                                          </p>
+                                        )
                                       ) : (
                                         <p className="text-xs text-muted-foreground">
-                                          截至当天暂无记录 · 点开填写重量和组数
+                                          {exercise.mode === "duration"
+                                            ? "截至当天暂无记录 · 点开填写时长与体感"
+                                            : "截至当天暂无记录 · 点开填写重量和组数"}
                                         </p>
                                       )}
                                     </button>
@@ -838,30 +917,52 @@ export function WorkoutsManager({
                                 </div>
                               </div>
 
-                              {/* 右侧精简操作区：仅保留数据读数 / 打卡展开 + 单动作走势 */}
+                              {/* 右侧精简操作区：仅保留数据读数 / 打卡展开 + 单项目走势 */}
                               <div className="flex shrink-0 items-center gap-2">
                                 {log ? (
                                   <button
                                     type="button"
                                     onClick={() => setExpandedKey(expanded ? null : exercise.id)}
                                     className="group flex flex-col items-end rounded-xl px-2 py-1 text-right transition-colors hover:bg-secondary/60"
-                                    title="点击编辑当天组数"
+                                    title="点击编辑当天记录"
                                   >
-                                    <span className="font-mono text-base font-bold tabular-nums text-foreground">
-                                      {formatVolumeKg(log.totalVolumeKg)}
-                                      <span className="ml-0.5 text-[11px] font-normal text-muted-foreground">
-                                        kg
-                                      </span>
-                                    </span>
-                                    <span className="inline-flex items-center gap-0.5 font-mono text-[11px] text-muted-foreground tabular-nums group-hover:text-primary">
-                                      {log.setCount}组 · 最大{formatKg(log.maxWeightKg)}
-                                      <ChevronDown
-                                        className={`size-3 transition-transform ${
-                                          expanded ? "rotate-180" : ""
-                                        }`}
-                                        aria-hidden
-                                      />
-                                    </span>
+                                    {log.mode === "duration" && log.durationMinutes !== null ? (
+                                      <>
+                                        <span className="font-mono text-base font-bold tabular-nums text-foreground">
+                                          {log.durationMinutes}
+                                          <span className="ml-0.5 text-[11px] font-normal text-muted-foreground">
+                                            分钟
+                                          </span>
+                                        </span>
+                                        <span className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground group-hover:text-primary">
+                                          {formatIntensityCn(log.intensity) ?? "按时长"}
+                                          <ChevronDown
+                                            className={`size-3 transition-transform ${
+                                              expanded ? "rotate-180" : ""
+                                            }`}
+                                            aria-hidden
+                                          />
+                                        </span>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <span className="font-mono text-base font-bold tabular-nums text-foreground">
+                                          {formatVolumeKg(log.totalVolumeKg)}
+                                          <span className="ml-0.5 text-[11px] font-normal text-muted-foreground">
+                                            kg
+                                          </span>
+                                        </span>
+                                        <span className="inline-flex items-center gap-0.5 font-mono text-[11px] text-muted-foreground tabular-nums group-hover:text-primary">
+                                          {log.setCount}组 · 最大{formatKg(log.maxWeightKg)}
+                                          <ChevronDown
+                                            className={`size-3 transition-transform ${
+                                              expanded ? "rotate-180" : ""
+                                            }`}
+                                            aria-hidden
+                                          />
+                                        </span>
+                                      </>
+                                    )}
                                   </button>
                                 ) : (
                                   <Button
@@ -900,6 +1001,7 @@ export function WorkoutsManager({
                                     key={`${exercise.id}-${data.date}-${log?.version ?? 0}`}
                                     exerciseId={exercise.id}
                                     exerciseName={exercise.name}
+                                    mode={exercise.mode}
                                     date={data.date}
                                     today={data.today}
                                     existingLog={log}
@@ -955,19 +1057,39 @@ export function WorkoutsManager({
                                     <WorkoutPrBadges comparison={log.comparison} showFirstBadge />
                                   </div>
                                   <div className="flex flex-wrap items-center gap-1.5">
-                                    {log.sets.map((s, idx) => (
-                                      <span
-                                        key={idx}
-                                        className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums"
-                                      >
-                                        {s.weightKg === 0 ? "自重" : formatKg(s.weightKg)}×{s.reps}
+                                    {log.mode === "duration" && log.durationMinutes !== null ? (
+                                      <>
+                                        <span className="rounded-lg border bg-secondary/45 px-2.5 py-0.5 font-mono text-xs font-semibold tabular-nums">
+                                          {formatDurationMinutes(log.durationMinutes)}
+                                        </span>
+                                        {formatIntensityCn(log.intensity) && (
+                                          <span className="rounded-lg border bg-background px-2 py-0.5 text-xs text-muted-foreground">
+                                            {formatIntensityCn(log.intensity)}
+                                          </span>
+                                        )}
+                                      </>
+                                    ) : (
+                                      <>
+                                        {log.sets.map((s, idx) => (
+                                          <span
+                                            key={idx}
+                                            className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums"
+                                          >
+                                            {s.weightKg === 0 ? "自重" : formatKg(s.weightKg)}×{s.reps}
+                                          </span>
+                                        ))}
+                                        <span className="font-mono text-xs font-semibold tabular-nums">
+                                          {formatVolumeKg(log.totalVolumeKg)} kg
+                                        </span>
+                                      </>
+                                    )}
+                                    {log.caloriesKcal !== null && (
+                                      <span className="rounded-full bg-chart-3/12 px-2 py-0.5 font-mono text-[11px] font-semibold">
+                                        {formatCaloriesKcal(log.caloriesKcal)}
                                       </span>
-                                    ))}
-                                    <span className="font-mono text-xs font-semibold tabular-nums">
-                                      {formatVolumeKg(log.totalVolumeKg)} kg
-                                    </span>
+                                    )}
                                   </div>
-                                  <WorkoutComparisonSummary comparison={log.comparison} compact />
+                                  <WorkoutComparisonSummary comparison={log.comparison} mode={log.mode} compact />
                                 </div>
                                 <Button
                                   type="button"
@@ -993,6 +1115,7 @@ export function WorkoutsManager({
                                       key={`${log.id}-${log.version}`}
                                       exerciseId={log.exerciseId}
                                       exerciseName={log.exerciseName}
+                                      mode={log.mode}
                                       date={log.date}
                                       today={data.today}
                                       existingLog={log}
@@ -1131,28 +1254,44 @@ export function WorkoutsManager({
                                 )}
                               </div>
                               <p className="mt-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
-                                {entry.date.slice(5)} · {entry.setCount} 组 · 最大{" "}
-                                {formatKg(entry.maxWeightKg)} kg
+                                {entry.mode === "duration" && entry.durationMinutes !== null
+                                  ? `${entry.date.slice(5)} · ${formatDurationMinutes(entry.durationMinutes)}${
+                                      entry.caloriesKcal !== null ? ` · ${entry.caloriesKcal} kcal` : ""
+                                    }`
+                                  : `${entry.date.slice(5)} · ${entry.setCount} 组 · 最大 ${formatKg(entry.maxWeightKg)} kg`}
                               </p>
                             </div>
                             <div className="shrink-0 text-right font-mono tabular-nums">
-                              <p className="text-xs font-bold text-foreground">
-                                {formatVolumeKg(entry.totalVolumeKg)} kg
-                              </p>
-                              {entry.comparison.isFirstRecord ? (
-                                <p className="text-[10px] text-muted-foreground">首次基准</p>
+                              {entry.mode === "duration" && entry.durationMinutes !== null ? (
+                                <>
+                                  <p className="text-xs font-bold text-foreground">
+                                    {entry.durationMinutes} 分
+                                  </p>
+                                  <p className="text-[10px] text-muted-foreground">
+                                    {formatIntensityCn(entry.intensity) ?? "按时长"}
+                                  </p>
+                                </>
                               ) : (
-                                <p
-                                  className={`text-[10px] ${
-                                    (volDelta ?? 0) > 0
-                                      ? "font-semibold text-primary"
-                                      : (volDelta ?? 0) < 0
-                                        ? "text-destructive"
-                                        : "text-muted-foreground"
-                                  }`}
-                                >
-                                  {formatSignedKg(volDelta ?? 0)}
-                                </p>
+                                <>
+                                  <p className="text-xs font-bold text-foreground">
+                                    {formatVolumeKg(entry.totalVolumeKg)} kg
+                                  </p>
+                                  {entry.comparison.isFirstRecord ? (
+                                    <p className="text-[10px] text-muted-foreground">首次基准</p>
+                                  ) : (
+                                    <p
+                                      className={`text-[10px] ${
+                                        (volDelta ?? 0) > 0
+                                          ? "font-semibold text-primary"
+                                          : (volDelta ?? 0) < 0
+                                            ? "text-destructive"
+                                            : "text-muted-foreground"
+                                      }`}
+                                    >
+                                      {formatSignedKg(volDelta ?? 0)}
+                                    </p>
+                                  )}
+                                </>
                               )}
                             </div>
                           </div>
@@ -1378,24 +1517,46 @@ export function WorkoutsManager({
                                 已归档
                               </span>
                             )}
-                            <WorkoutPrBadges
-                              comparison={entry.comparison}
-                              showFirstBadge
-                            />
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {entry.sets.map((s, idx) => (
-                              <span
-                                key={idx}
-                                className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums text-foreground"
-                              >
-                                {s.weightKg === 0 ? "自重" : formatKg(s.weightKg)}×{s.reps}
+                            {entry.mode === "sets" && (
+                              <WorkoutPrBadges
+                                comparison={entry.comparison}
+                                showFirstBadge
+                              />
+                            )}
+                            {entry.caloriesKcal !== null && (
+                              <span className="rounded-full bg-chart-3/12 px-2 py-0.5 font-mono text-[11px] font-semibold text-foreground">
+                                {formatCaloriesKcal(entry.caloriesKcal)}
                               </span>
-                            ))}
+                            )}
                           </div>
 
-                          <WorkoutComparisonSummary comparison={entry.comparison} />
+                          {entry.mode === "duration" ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {entry.durationMinutes !== null && (
+                                <span className="rounded-lg border bg-secondary/45 px-2.5 py-0.5 font-mono text-xs font-semibold tabular-nums text-foreground">
+                                  {formatDurationMinutes(entry.durationMinutes)}
+                                </span>
+                              )}
+                              {formatIntensityCn(entry.intensity) && (
+                                <span className="rounded-lg border bg-background px-2 py-0.5 text-xs text-muted-foreground">
+                                  {formatIntensityCn(entry.intensity)}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {entry.sets.map((s, idx) => (
+                                <span
+                                  key={idx}
+                                  className="rounded-lg border bg-background px-2 py-0.5 font-mono text-xs tabular-nums text-foreground"
+                                >
+                                  {s.weightKg === 0 ? "自重" : formatKg(s.weightKg)}×{s.reps}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          <WorkoutComparisonSummary comparison={entry.comparison} mode={entry.mode} />
 
                           {entry.note && (
                             <p className="text-xs text-muted-foreground">
@@ -1406,15 +1567,31 @@ export function WorkoutsManager({
 
                         <div className="flex shrink-0 items-center justify-between gap-3 sm:flex-col sm:items-end sm:gap-1.5">
                           <div className="sm:text-right">
-                            <p className="font-mono text-lg font-bold tabular-nums text-foreground">
-                              {formatVolumeKg(entry.totalVolumeKg)}
-                              <span className="ml-0.5 text-xs font-normal text-muted-foreground">
-                                kg
-                              </span>
-                            </p>
-                            <p className="font-mono text-[11px] text-muted-foreground tabular-nums">
-                              最大 {formatKg(entry.maxWeightKg)} kg · {entry.setCount} 组
-                            </p>
+                            {entry.mode === "duration" && entry.durationMinutes !== null ? (
+                              <>
+                                <p className="font-mono text-lg font-bold tabular-nums text-foreground">
+                                  {entry.durationMinutes}
+                                  <span className="ml-0.5 text-xs font-normal text-muted-foreground">
+                                    分钟
+                                  </span>
+                                </p>
+                                <p className="text-[11px] text-muted-foreground">
+                                  {formatIntensityCn(entry.intensity) ?? "按时长"}
+                                </p>
+                              </>
+                            ) : (
+                              <>
+                                <p className="font-mono text-lg font-bold tabular-nums text-foreground">
+                                  {formatVolumeKg(entry.totalVolumeKg)}
+                                  <span className="ml-0.5 text-xs font-normal text-muted-foreground">
+                                    kg
+                                  </span>
+                                </p>
+                                <p className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                                  最大 {formatKg(entry.maxWeightKg)} kg · {entry.setCount} 组
+                                </p>
+                              </>
+                            )}
                           </div>
                           {entry.exerciseId && (
                             <Link
@@ -1552,9 +1729,11 @@ export function WorkoutsManager({
 
                             <p className="font-mono text-[11px] text-muted-foreground tabular-nums">
                               {latestHint
-                                ? `${isToday ? "最近" : "截至所选日最近一次"} ${latestHint.date} · ${latestHint.setCount} 组 · 容量 ${formatVolumeKg(
-                                    latestHint.totalVolumeKg,
-                                  )} kg`
+                                ? latestHint.mode === "duration" && latestHint.durationMinutes !== null
+                                  ? `${isToday ? "最近" : "截至所选日最近一次"} ${latestHint.date} · ${formatDurationMinutes(latestHint.durationMinutes)}`
+                                  : `${isToday ? "最近" : "截至所选日最近一次"} ${latestHint.date} · ${latestHint.setCount} 组 · 容量 ${formatVolumeKg(
+                                      latestHint.totalVolumeKg,
+                                    )} kg`
                                 : `截至 ${data.date} 暂无打卡记录`}
                             </p>
                           </div>

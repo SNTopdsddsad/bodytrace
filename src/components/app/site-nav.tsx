@@ -402,7 +402,7 @@ export function SiteNav({
                   }`}
                   aria-hidden
                 />
-                <span>力量训练</span>
+                <span>运动训练</span>
                 {workoutSummary.todayExercises > 0 && (
                   <span
                     className={`rounded-full border px-1.5 py-0.2 font-mono text-[11px] tabular-nums ${

@@ -16,7 +16,7 @@ export default function WorkoutExerciseNotFound() {
         className="mt-6 inline-flex items-center gap-1.5 rounded-xl bg-primary px-4 py-2 text-xs font-semibold text-primary-foreground transition-opacity hover:opacity-90"
       >
         <ArrowLeft className="size-3.5" aria-hidden />
-        返回力量训练
+        返回运动训练
       </Link>
     </div>
   );

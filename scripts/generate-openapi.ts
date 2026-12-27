@@ -50,10 +50,16 @@ import {
 } from "@/lib/supplements";
 import {
   WORKOUT_EXERCISE_STATUSES,
+  WORKOUT_INTENSITIES,
+  WORKOUT_MODES,
+  workoutCaloriesSchema,
+  workoutDurationMinutesSchema,
   workoutExerciseCreateSchema,
   workoutExercisePatchSchema,
   workoutExerciseReorderSchema,
-  workoutLogSchemas,
+  workoutIntensitySchema,
+  workoutModeSchema,
+  workoutQuickExerciseSchema,
   workoutSetSchema,
 } from "@/lib/workouts";
 import {
@@ -1443,7 +1449,7 @@ registry.registerPath({
   },
 });
 
-/* ───────────────────────────── 力量训练 ───────────────────────────── */
+/* ───────────────────────────── 运动训练 ───────────────────────────── */
 
 const WorkoutExercise = registry.register(
   "WorkoutExercise",
@@ -1451,6 +1457,7 @@ const WorkoutExercise = registry.register(
     id: uuid,
     name: z.string(),
     note: z.string().nullable(),
+    mode: z.enum(WORKOUT_MODES),
     status: z.enum(WORKOUT_EXERCISE_STATUSES),
     sortOrder: z.number().int(),
     createdAt: dateTime,
@@ -1474,6 +1481,11 @@ const WorkoutComparison = registry.register(
     setCountDelta: z.number().int().nullable(),
     isVolumePr: z.boolean(),
     isMaxWeightPr: z.boolean(),
+    previousDurationMinutes: z.number().int().nullable(),
+    durationDeltaMinutes: z.number().int().nullable(),
+    isDurationPr: z.boolean(),
+    previousCaloriesKcal: z.number().int().nullable(),
+    caloriesDeltaKcal: z.number().int().nullable(),
   }),
 );
 
@@ -1486,11 +1498,15 @@ const WorkoutLogEntry = registry.register(
     exerciseArchived: z.boolean(),
     date: z.string(),
     timeZone: z.string(),
+    mode: z.enum(WORKOUT_MODES),
     sets: z.array(workoutSetSchema),
     setCount: z.number().int(),
     totalReps: z.number().int(),
     maxWeightKg: z.number(),
     totalVolumeKg: z.number(),
+    durationMinutes: z.number().int().nullable(),
+    intensity: z.enum(WORKOUT_INTENSITIES).nullable(),
+    caloriesKcal: z.number().int().nullable(),
     note: z.string().nullable(),
     version: z.number().int(),
     createdAt: dateTime,
@@ -1504,11 +1520,15 @@ const WorkoutPreviousHint = registry.register(
   z.object({
     logId: uuid,
     date: z.string(),
+    mode: z.enum(WORKOUT_MODES),
     sets: z.array(workoutSetSchema),
     setCount: z.number().int(),
     totalReps: z.number().int(),
     maxWeightKg: z.number(),
     totalVolumeKg: z.number(),
+    durationMinutes: z.number().int().nullable(),
+    intensity: z.enum(WORKOUT_INTENSITIES).nullable(),
+    caloriesKcal: z.number().int().nullable(),
   }),
 );
 
@@ -1519,8 +1539,12 @@ const WorkoutWeekSummary = registry.register(
     weekEnd: z.string(),
     trainingDays: z.number().int(),
     exerciseCheckins: z.number().int(),
+    setsCheckins: z.number().int(),
+    durationCheckins: z.number().int(),
     totalSets: z.number().int(),
     totalVolumeKg: z.number(),
+    totalDurationMinutes: z.number().int(),
+    totalCaloriesKcal: z.number().int().nullable(),
     prCount: z.number().int(),
   }),
 );
@@ -1545,6 +1569,8 @@ const WorkoutRecentDay = registry.register(
     exerciseCount: z.number().int(),
     totalSets: z.number().int(),
     totalVolumeKg: z.number(),
+    totalDurationMinutes: z.number().int(),
+    totalCaloriesKcal: z.number().int().nullable(),
   }),
 );
 
@@ -1571,6 +1597,15 @@ const WorkoutBestRecord = registry.register(
   }),
 );
 
+const WorkoutDurationBestRecord = registry.register(
+  "WorkoutDurationBestRecord",
+  z.object({
+    valueMinutes: z.number().int(),
+    date: z.string(),
+    logId: uuid,
+  }),
+);
+
 const WorkoutExerciseDetail = registry.register(
   "WorkoutExerciseDetail",
   z.object({
@@ -1578,15 +1613,47 @@ const WorkoutExerciseDetail = registry.register(
     summary: z.object({
       totalSessions: z.number().int(),
       totalSets: z.number().int(),
+      totalDurationMinutes: z.number().int(),
+      totalCaloriesKcal: z.number().int().nullable(),
       bestVolume: WorkoutBestRecord.nullable(),
       bestMaxWeight: WorkoutBestRecord.nullable(),
+      bestDuration: WorkoutDurationBestRecord.nullable(),
       latestComparison: WorkoutComparison.nullable(),
     }),
     history: z.array(WorkoutLogEntry),
   }),
 );
 
-const workoutLogDocs = workoutLogSchemas(todayStr());
+const WorkoutLogCreateBody = z.object({
+  requestId: uuid,
+  log: z.object({
+    exerciseId: uuid.optional().describe("已有项目编号，与 quickExercise 二选一"),
+    quickExercise: workoutQuickExerciseSchema.optional().describe("一步直记项目信息（自动匹配/恢复或建项），与 exerciseId 二选一"),
+    date: z.string().describe(BUSINESS_DATE),
+    mode: workoutModeSchema.optional().describe("sets（力量逐组，默认）或 duration（按时长）"),
+    sets: z.array(workoutSetSchema).optional().describe("力量模式必填 1–30 组；时长模式须省略或为空数组"),
+    durationMinutes: workoutDurationMinutesSchema.nullable().optional().describe("时长模式必填 1–600 分钟；力量模式须省略或为 null"),
+    intensity: workoutIntensitySchema.nullable().optional().describe("时长模式可选体感：easy / moderate / hard"),
+    caloriesKcal: workoutCaloriesSchema.nullable().optional().describe("可选手动消耗热量（1–5000 整数，留空为 null，独立于 Apple Health 能量同步）"),
+    note: z.string().max(300).nullable().optional(),
+  }),
+});
+
+const WorkoutLogUpdateBody = z.object({
+  version: z.number().int().min(1),
+  log: z.object({
+    mode: workoutModeSchema.optional(),
+    sets: z.array(workoutSetSchema).optional(),
+    durationMinutes: workoutDurationMinutesSchema.nullable().optional(),
+    intensity: workoutIntensitySchema.nullable().optional(),
+    caloriesKcal: workoutCaloriesSchema.nullable().optional().describe("省略时保留原值，传 null 清空"),
+    note: z.string().max(300).nullable().optional(),
+  }),
+});
+
+const WorkoutLogDeleteBody = z.object({
+  version: z.number().int().min(1),
+});
 
 registry.registerPath({
   method: "get",
@@ -1688,7 +1755,8 @@ registry.registerPath({
     "200": { description: "更新成功", content: { "application/json": { schema: z.object({ exercise: WorkoutExercise }) } } },
     "400": { description: "参数校验失败", content: { "application/json": { schema: ApiError } } },
     "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
-    "404": { description: "动作不存在或非本人", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "项目不存在或非本人", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "已有历史训练记录，不支持切换记录模式", content: { "application/json": { schema: ApiError } } },
   },
 });
 
@@ -1713,17 +1781,17 @@ registry.registerPath({
   path: "/api/v1/workouts/logs",
   operationId: "createWorkoutLog",
   tags: ["力量训练"],
-  summary: "新增一条力量训练动作打卡记录",
+  summary: "新增一条运动训练打卡记录（支持力量逐组、按时长与一步直记）",
   description:
-    "同一动作同一业务日期最多一条有效打卡。首次返回 201，携带原 requestId 与原始内容重放返回 200 和当前版本的记录。载荷冲突、打卡已撤销、同日重复打卡或旧记录无法核对原始载荷时返回 409。拒绝未来日期。",
-  request: { body: { required: true, content: { "application/json": { schema: workoutLogDocs.create } } } },
+    "同一项目同一业务日期最多一条有效打卡。支持已有 exerciseId 或一步直记 quickExercise（自动复用/恢复或建项），支持力量逐组（sets）与按时长（duration）双模式及可选手动消耗热量（caloriesKcal）。首次返回 201，同 requestId 与原始内容重放返回 200。拒绝未来日期。",
+  request: { body: { required: true, content: { "application/json": { schema: WorkoutLogCreateBody } } } },
   responses: {
-    "201": { description: "打卡成功", content: { "application/json": { schema: z.object({ entry: WorkoutLogEntry }) } } },
-    "200": { description: "幂等重放", content: { "application/json": { schema: z.object({ entry: WorkoutLogEntry }) } } },
+    "201": { description: "打卡成功", content: { "application/json": { schema: z.object({ entry: WorkoutLogEntry, exercise: WorkoutExercise.optional() }) } } },
+    "200": { description: "幂等重放", content: { "application/json": { schema: z.object({ entry: WorkoutLogEntry, exercise: WorkoutExercise.optional() }) } } },
     "400": { description: "参数校验失败", content: { "application/json": { schema: ApiError } } },
     "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
-    "404": { description: "动作不存在或非本人", content: { "application/json": { schema: ApiError } } },
-    "409": { description: "requestId 冲突、对应记录已删或同日已打卡", content: { "application/json": { schema: ApiError } } },
+    "404": { description: "项目不存在或非本人", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "requestId 冲突、对应记录已删、模式不匹配或同日已打卡", content: { "application/json": { schema: ApiError } } },
   },
 });
 
@@ -1732,18 +1800,18 @@ registry.registerPath({
   path: "/api/v1/workouts/logs/{id}",
   operationId: "updateWorkoutLog",
   tags: ["力量训练"],
-  summary: "修改单条力量训练打卡记录（乐观并发）",
-  description: "更新逐组重量/次数或备注，重新计算单次总容量、最大重量与对比；version 冲突返回 409，丢失响应同内容重试返回最新记录。",
+  summary: "修改单条运动训练打卡记录（乐观并发）",
+  description: "按原记录模式更新逐组数据或时长/体感、可选手动消耗热量与备注；省略 caloriesKcal 时保留原值，传 null 清空；跨模式提交或 version 冲突返回 409。",
   request: {
     params: z.object({ id: uuid }),
-    body: { required: true, content: { "application/json": { schema: workoutLogDocs.update } } },
+    body: { required: true, content: { "application/json": { schema: WorkoutLogUpdateBody } } },
   },
   responses: {
     "200": { description: "修改成功", content: { "application/json": { schema: z.object({ entry: WorkoutLogEntry }) } } },
     "400": { description: "参数校验失败", content: { "application/json": { schema: ApiError } } },
     "401": { description: "未登录", content: { "application/json": { schema: ApiError } } },
     "404": { description: "记录不存在或非本人", content: { "application/json": { schema: ApiError } } },
-    "409": { description: "版本冲突", content: { "application/json": { schema: ApiError } } },
+    "409": { description: "版本冲突或记录模式不匹配", content: { "application/json": { schema: ApiError } } },
   },
 });
 
@@ -1752,11 +1820,11 @@ registry.registerPath({
   path: "/api/v1/workouts/logs/{id}",
   operationId: "deleteWorkoutLog",
   tags: ["力量训练"],
-  summary: "软删除一条力量训练打卡记录",
+  summary: "软删除一条运动训练打卡记录",
   description: "保留删除标记防止旧 requestId 重放；删除后允许同日重新打卡；相同 version 重试幂等返回 200，版本冲突返回 409。",
   request: {
     params: z.object({ id: uuid }),
-    body: { required: true, content: { "application/json": { schema: workoutLogDocs.remove } } },
+    body: { required: true, content: { "application/json": { schema: WorkoutLogDeleteBody } } },
   },
   responses: {
     "200": { description: "删除成功", content: { "application/json": { schema: OkResult } } },
@@ -2089,11 +2157,15 @@ const ExportWorkoutLog = registry.register(
     exerciseArchived: z.boolean(),
     date: z.string(),
     timeZone: z.string(),
+    mode: z.enum(WORKOUT_MODES),
     sets: z.array(workoutSetSchema),
     setCount: z.number().int(),
     totalReps: z.number().int(),
     maxWeightKg: z.number(),
     totalVolumeKg: z.number(),
+    durationMinutes: z.number().int().nullable(),
+    intensity: z.enum(WORKOUT_INTENSITIES).nullable(),
+    caloriesKcal: z.number().int().nullable(),
     note: z.string().nullable(),
     version: z.number().int(),
     createdAt: dateTime,

@@ -508,9 +508,7 @@ function createWorkoutServiceHarness(t, today = "2026-12-27") {
       return { rows: [{ insertId: info.lastInsertRowid, affectedRows: info.changes }] };
     }
     stmt.setReturnArrays(true);
-    const nowIso = new Date().toISOString();
     const rawRows = stmt.all(...bound);
-    // 兼容 SQLite 中未写 default CURRENT_TIMESTAMP 的 datetime 列为空时兜底
     return {
       rows: rawRows.map((row) => row.map((v) => v)),
     };
