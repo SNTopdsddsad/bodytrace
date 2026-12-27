@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, between, desc, eq, gte, inArray, isNull, lt, lte, max, sql } from "drizzle-orm";
+import { and, asc, between, desc, eq, gte, inArray, isNull, lt, lte, max, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/mysql-core";
 import { db } from "@/db";
 import {
@@ -22,6 +22,7 @@ import {
   type WorkoutComparison,
   type WorkoutComparisonBaseline,
   type WorkoutDashboard,
+  type WorkoutDurationBestRecord,
   type WorkoutExercise,
   type WorkoutExerciseCreateInput,
   type WorkoutExerciseDetail,
@@ -49,8 +50,18 @@ const ownedActiveLog = (userId: string) =>
   and(eq(workoutLog.userId, userId), isNull(workoutLog.deletedAt));
 
 function normalizeSets(raw: unknown): WorkoutSet[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
+  const parsed =
+    typeof raw === "string"
+      ? (() => {
+          try {
+            return JSON.parse(raw) as unknown;
+          } catch {
+            return [];
+          }
+        })()
+      : raw;
+  if (!Array.isArray(parsed)) return [];
+  return parsed
     .filter(
       (item): item is { weightKg: number; reps: number } =>
         Boolean(item) &&
@@ -78,6 +89,7 @@ function exerciseDto(row: WorkoutExerciseRow): WorkoutExercise {
     id: row.id,
     name: row.name,
     note: row.note ?? null,
+    mode: row.mode,
     status: row.status,
     sortOrder: row.sortOrder,
     createdAt: row.createdAt.toISOString(),
@@ -98,11 +110,15 @@ function logDto(
     exerciseArchived: linked ? linked.status === "archived" : false,
     date: row.date,
     timeZone: row.timeZone,
+    mode: row.mode,
     sets: normalizeSets(row.sets),
     setCount: row.setCount,
     totalReps: row.totalReps,
     maxWeightKg: round2(Number(row.maxWeightKg)),
     totalVolumeKg: round2(Number(row.totalVolumeKg)),
+    durationMinutes: row.durationMinutes ?? null,
+    intensity: row.intensity ?? null,
+    caloriesKcal: row.caloriesKcal ?? null,
     note: row.note ?? null,
     version: row.version,
     createdAt: row.createdAt.toISOString(),
@@ -137,10 +153,13 @@ function buildComparisonsForRows(
         id: item.id,
         date: item.date,
         createdAt: item.createdAt,
+        mode: item.mode,
         totalVolumeKg: round2(Number(item.totalVolumeKg)),
         maxWeightKg: round2(Number(item.maxWeightKg)),
         totalReps: item.totalReps,
         setCount: item.setCount,
+        durationMinutes: item.durationMinutes ?? null,
+        caloriesKcal: item.caloriesKcal ?? null,
       })),
       baselines.get(seriesId),
     );
@@ -152,53 +171,71 @@ function buildComparisonsForRows(
   return result;
 }
 
-/** 只读取窗口内动作的历史峰值和窗口前最后一次的对比指标。 */
+/** 只读取窗口内项目的历史峰值和窗口前最后一次的对比指标。 */
 async function comparisonsForWindow(
   reader: WorkoutReader,
   userId: string,
   start: string,
   rows: WorkoutLogRow[],
 ) {
-  const ids = [...new Set(rows.flatMap((row) => row.seriesId ? [row.seriesId] : []))];
+  const ids = [...new Set(rows.flatMap((row) => (row.seriesId ? [row.seriesId] : [])))];
   if (!ids.length) return buildComparisonsForRows(rows);
 
-  const prior = reader.select({
-    seriesId: workoutLog.seriesId,
-    lastDate: max(workoutLog.date).as("last_date"),
-    bestVolume: max(workoutLog.totalVolumeKg).as("best_volume"),
-    bestWeight: max(workoutLog.maxWeightKg).as("best_weight"),
-  })
+  const prior = reader
+    .select({
+      seriesId: workoutLog.seriesId,
+      lastDate: max(workoutLog.date).as("last_date"),
+      bestVolume: max(workoutLog.totalVolumeKg).as("best_volume"),
+      bestWeight: max(workoutLog.maxWeightKg).as("best_weight"),
+      bestDuration: max(workoutLog.durationMinutes).as("best_duration"),
+    })
     .from(workoutLog)
     .where(and(ownedActiveLog(userId), inArray(workoutLog.seriesId, ids), lt(workoutLog.date, start)))
     .groupBy(workoutLog.seriesId)
     .as("prior");
-  const previousRows = await reader.select({
-    seriesId: workoutLog.seriesId,
-    date: workoutLog.date,
-    totalVolumeKg: workoutLog.totalVolumeKg,
-    maxWeightKg: workoutLog.maxWeightKg,
-    totalReps: workoutLog.totalReps,
-    setCount: workoutLog.setCount,
-    bestVolume: prior.bestVolume,
-    bestWeight: prior.bestWeight,
-  }).from(prior).innerJoin(workoutLog, and(
-    ownedActiveLog(userId),
-    eq(workoutLog.seriesId, prior.seriesId),
-    eq(workoutLog.date, prior.lastDate),
-  ));
+
+  const previousRows = await reader
+    .select({
+      seriesId: workoutLog.seriesId,
+      date: workoutLog.date,
+      mode: workoutLog.mode,
+      totalVolumeKg: workoutLog.totalVolumeKg,
+      maxWeightKg: workoutLog.maxWeightKg,
+      totalReps: workoutLog.totalReps,
+      setCount: workoutLog.setCount,
+      durationMinutes: workoutLog.durationMinutes,
+      caloriesKcal: workoutLog.caloriesKcal,
+      bestVolume: prior.bestVolume,
+      bestWeight: prior.bestWeight,
+      bestDuration: prior.bestDuration,
+    })
+    .from(prior)
+    .innerJoin(
+      workoutLog,
+      and(
+        ownedActiveLog(userId),
+        eq(workoutLog.seriesId, prior.seriesId),
+        eq(workoutLog.date, prior.lastDate),
+      ),
+    );
+
   const baselines = new Map<string, WorkoutComparisonBaseline>();
   for (const item of previousRows) {
     if (!item.seriesId) continue;
     baselines.set(item.seriesId, {
       previous: {
         date: item.date,
+        mode: item.mode,
         totalVolumeKg: Number(item.totalVolumeKg),
         maxWeightKg: Number(item.maxWeightKg),
         totalReps: item.totalReps,
         setCount: item.setCount,
+        durationMinutes: item.durationMinutes ?? null,
+        caloriesKcal: item.caloriesKcal ?? null,
       },
       bestVolumeKg: Number(item.bestVolume),
       bestMaxWeightKg: Number(item.bestWeight),
+      bestDurationMinutes: item.bestDuration !== null ? Number(item.bestDuration) : null,
     });
   }
   return buildComparisonsForRows(rows, baselines);
@@ -210,30 +247,75 @@ async function computeComparisonInTx(tx: Tx, userId: string, row: WorkoutLogRow)
 }
 
 function logCreateHash(input: WorkoutLogCreatePayload): string {
-  const sets = input.sets.map(({ weightKg, reps }) => [weightKg, reps]);
-  const payload = [input.exerciseId, input.date, sets, input.note ?? null];
+  // 保持与 0015–0029 老客户端力量打卡哈希 100% 兼容，确保发版瞬间在途重试不冲突。
+  if (input.exerciseId && input.mode === "sets" && input.caloriesKcal === null) {
+    const sets = input.sets.map(({ weightKg, reps }) => [weightKg, reps]);
+    const payload = [input.exerciseId, input.date, sets, input.note ?? null];
+    return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  }
+
+  const target = input.exerciseId
+    ? { exerciseId: input.exerciseId }
+    : {
+        quickExercise: {
+          name: input.quickExercise!.name.trim().toLowerCase(),
+          mode: input.quickExercise!.mode,
+          note: input.quickExercise!.note ?? null,
+        },
+      };
+  const payload = {
+    v: 2,
+    target,
+    date: input.date,
+    mode: input.mode,
+    sets: input.mode === "sets" ? input.sets.map(({ weightKg, reps }) => [weightKg, reps]) : [],
+    durationMinutes: input.mode === "duration" ? input.durationMinutes : null,
+    intensity: input.mode === "duration" ? input.intensity : null,
+    caloriesKcal: input.caloriesKcal,
+    note: input.note ?? null,
+  };
   return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
 function originalLogHash(row: WorkoutLogRow): string | null {
   if (row.createPayloadHash) return row.createPayloadHash;
-  // 0015 旧记录仅在首次编辑前仍有完整的创建载荷。
-  if (row.version !== 1 || !row.seriesId) return null;
+  // 0015 旧记录仅在首次编辑前仍有完整的创建载荷（全为 sets 模式且无 caloriesKcal）。
+  if (row.version !== 1 || !row.seriesId || row.mode !== "sets" || row.caloriesKcal !== null) {
+    return null;
+  }
   return logCreateHash({
-    exerciseId: row.seriesId, date: row.date, sets: normalizeSets(row.sets), note: row.note,
+    exerciseId: row.seriesId,
+    date: row.date,
+    mode: "sets",
+    sets: normalizeSets(row.sets),
+    durationMinutes: null,
+    intensity: null,
+    caloriesKcal: null,
+    note: row.note ?? null,
   });
 }
 
 function matchesLogUpdateInput(row: WorkoutLogRow, input: WorkoutLogUpdatePayload): boolean {
-  return (
-    (row.note ?? null) === (input.note ?? null) &&
-    setsEqual(normalizeSets(row.sets), input.sets)
-  );
+  if (row.mode !== input.mode) return false;
+  if ((row.note ?? null) !== (input.note ?? null)) return false;
+  if (input.caloriesKcal !== undefined && (row.caloriesKcal ?? null) !== input.caloriesKcal) {
+    return false;
+  }
+  if (input.mode === "duration") {
+    return (
+      (row.durationMinutes ?? null) === (input.durationMinutes ?? null) &&
+      (row.intensity ?? null) === (input.intensity ?? null)
+    );
+  }
+  return setsEqual(normalizeSets(row.sets), input.sets);
 }
 
-/* ───────────────────────────── 个人动作清单 ───────────────────────────── */
+/* ───────────────────────────── 个人训练项目清单 ───────────────────────────── */
 
-export async function listWorkoutExercises(userId: string, reader: WorkoutReader = db): Promise<WorkoutExercise[]> {
+export async function listWorkoutExercises(
+  userId: string,
+  reader: WorkoutReader = db,
+): Promise<WorkoutExercise[]> {
   const rows = await reader
     .select()
     .from(workoutExercise)
@@ -251,36 +333,40 @@ export async function createWorkoutExercise(
   userId: string,
   input: WorkoutExerciseCreateInput,
 ): Promise<{ exercise: WorkoutExercise; created: boolean }> {
-  const { requestId, ...values } = input;
-  const payloadHash = createHash("sha256").update(JSON.stringify(values)).digest("hex");
+  const mode = input.mode ?? "sets";
+  const hashObject =
+    mode === "sets"
+      ? { name: input.name, note: input.note }
+      : { name: input.name, note: input.note, mode };
+  const payloadHash = createHash("sha256").update(JSON.stringify(hashObject)).digest("hex");
   const id = randomUUID();
 
   return db.transaction(async (tx) => {
     await lockWorkoutOwner(tx, userId);
 
-    if (requestId) {
+    if (input.requestId) {
       const [prior] = await tx
         .select()
         .from(workoutExerciseCreateRequest)
         .where(
           and(
             eq(workoutExerciseCreateRequest.userId, userId),
-            eq(workoutExerciseCreateRequest.requestId, requestId),
+            eq(workoutExerciseCreateRequest.requestId, input.requestId),
           ),
         );
       if (prior) {
         if (prior.payloadHash !== payloadHash) {
-          throw new WorkoutConflict("本次提交编号已用于其他动作");
+          throw new WorkoutConflict("本次提交编号已用于其他项目");
         }
         if (!prior.exerciseId) {
-          throw new WorkoutConflict("这个动作已删除");
+          throw new WorkoutConflict("该项目已删除");
         }
         const [row] = await tx
           .select()
           .from(workoutExercise)
           .where(and(eq(workoutExercise.userId, userId), eq(workoutExercise.id, prior.exerciseId)));
         if (!row) {
-          throw new WorkoutConflict("这个动作已删除");
+          throw new WorkoutConflict("该项目已删除");
         }
         return { exercise: exerciseDto(row), created: false };
       }
@@ -298,14 +384,15 @@ export async function createWorkoutExercise(
       userId,
       name: input.name,
       note: input.note,
+      mode,
       status: "active",
       sortOrder: nextSortOrder,
     });
 
-    if (requestId) {
+    if (input.requestId) {
       await tx.insert(workoutExerciseCreateRequest).values({
         userId,
-        requestId,
+        requestId: input.requestId,
         payloadHash,
         exerciseId: id,
       });
@@ -325,6 +412,8 @@ export async function updateWorkoutExercise(
   patch: WorkoutExercisePatchInput,
 ): Promise<WorkoutExercise | null> {
   return db.transaction(async (tx) => {
+    await lockWorkoutOwner(tx, userId);
+
     const [existing] = await tx
       .select()
       .from(workoutExercise)
@@ -332,11 +421,28 @@ export async function updateWorkoutExercise(
       .for("update");
     if (!existing) return null;
 
+    if (patch.mode && patch.mode !== existing.mode) {
+      const [existingLog] = await tx
+        .select({ id: workoutLog.id })
+        .from(workoutLog)
+        .where(
+          and(
+            ownedActiveLog(userId),
+            or(eq(workoutLog.exerciseId, id), eq(workoutLog.seriesId, id)),
+          ),
+        )
+        .limit(1);
+      if (existingLog) {
+        throw new WorkoutConflict("该项目已有历史训练记录，为保持走势连续不支持切换模式，请新建项目。");
+      }
+    }
+
     await tx
       .update(workoutExercise)
       .set({
         name: patch.name ?? existing.name,
         note: patch.note !== undefined ? patch.note : existing.note,
+        mode: patch.mode ?? existing.mode,
         status: patch.status ?? existing.status,
         sortOrder: patch.sortOrder ?? existing.sortOrder,
         updatedAt: new Date(),
@@ -370,7 +476,7 @@ export async function reorderWorkoutExercises(
     const ownedSet = new Set(owned.map((row) => row.id));
     for (const id of exerciseIds) {
       if (!ownedSet.has(id)) {
-        throw new WorkoutNotFound("动作不存在");
+        throw new WorkoutNotFound("项目不存在");
       }
     }
 
@@ -391,19 +497,20 @@ export async function reorderWorkoutExercises(
 export async function deleteWorkoutExercise(userId: string, id: string): Promise<boolean> {
   return db.transaction(async (tx) => {
     await lockWorkoutOwner(tx, userId);
-    const [result] = await tx.delete(workoutExercise)
+    const [result] = await tx
+      .delete(workoutExercise)
       .where(and(eq(workoutExercise.id, id), eq(workoutExercise.userId, userId)));
     return result.affectedRows > 0;
   });
 }
 
-/* ───────────────────────────── 按动作打卡记录 ───────────────────────────── */
+/* ───────────────────────────── 按项目打卡记录 ───────────────────────────── */
 
 export async function createWorkoutLog(
   userId: string,
   requestId: string,
   input: WorkoutLogCreatePayload,
-): Promise<{ entry: WorkoutLogEntry; created: boolean }> {
+): Promise<{ entry: WorkoutLogEntry; exercise?: WorkoutExercise; created: boolean }> {
   return db.transaction(async (tx) => {
     await lockWorkoutOwner(tx, userId);
 
@@ -422,6 +529,7 @@ export async function createWorkoutLog(
         throw new WorkoutConflict("本次提交编号已用于其他打卡内容。");
       }
       const exerciseMap = new Map<string, WorkoutExercise>();
+      let linkedExercise: WorkoutExercise | undefined;
       if (existingByReq.exerciseId) {
         const [exRow] = await tx
           .select()
@@ -432,18 +540,85 @@ export async function createWorkoutLog(
               eq(workoutExercise.id, existingByReq.exerciseId),
             ),
           );
-        if (exRow) exerciseMap.set(exRow.id, exerciseDto(exRow));
+        if (exRow) {
+          linkedExercise = exerciseDto(exRow);
+          exerciseMap.set(exRow.id, linkedExercise);
+        }
       }
       const cmp = await computeComparisonInTx(tx, userId, existingByReq);
-      return { entry: logDto(existingByReq, exerciseMap, cmp), created: false };
+      return { entry: logDto(existingByReq, exerciseMap, cmp), exercise: linkedExercise, created: false };
     }
 
-    const [exerciseRow] = await tx
-      .select()
-      .from(workoutExercise)
-      .where(and(eq(workoutExercise.userId, userId), eq(workoutExercise.id, input.exerciseId)));
-    if (!exerciseRow) {
-      throw new WorkoutNotFound("动作不存在");
+    let exerciseRow: WorkoutExerciseRow;
+    if (input.exerciseId) {
+      const [found] = await tx
+        .select()
+        .from(workoutExercise)
+        .where(and(eq(workoutExercise.userId, userId), eq(workoutExercise.id, input.exerciseId)));
+      if (!found) {
+        throw new WorkoutNotFound("项目不存在");
+      }
+      if (found.mode !== input.mode) {
+        throw new WorkoutConflict(
+          found.mode === "duration"
+            ? "该项目为按时长记录，请使用时长方式打卡。"
+            : "该项目为力量逐组记录，请使用逐组方式打卡。",
+        );
+      }
+      exerciseRow = found;
+    } else if (input.quickExercise) {
+      const quick = input.quickExercise;
+      const targetName = quick.name.trim().toLowerCase();
+      const candidates = await tx
+        .select()
+        .from(workoutExercise)
+        .where(and(eq(workoutExercise.userId, userId), eq(workoutExercise.mode, quick.mode)))
+        .orderBy(
+          asc(workoutExercise.status),
+          asc(workoutExercise.sortOrder),
+          asc(workoutExercise.createdAt),
+          asc(workoutExercise.id),
+        );
+      const matched = candidates.find((row) => row.name.trim().toLowerCase() === targetName);
+      if (matched) {
+        if (matched.status === "archived") {
+          await tx
+            .update(workoutExercise)
+            .set({ status: "active", updatedAt: new Date() })
+            .where(and(eq(workoutExercise.userId, userId), eq(workoutExercise.id, matched.id)));
+          const [restored] = await tx
+            .select()
+            .from(workoutExercise)
+            .where(and(eq(workoutExercise.userId, userId), eq(workoutExercise.id, matched.id)));
+          exerciseRow = restored;
+        } else {
+          exerciseRow = matched;
+        }
+      } else {
+        const [maxOrderRow] = await tx
+          .select({ maxOrder: sql<number | null>`MAX(${workoutExercise.sortOrder})` })
+          .from(workoutExercise)
+          .where(eq(workoutExercise.userId, userId));
+        const nextSortOrder =
+          maxOrderRow && maxOrderRow.maxOrder !== null ? Number(maxOrderRow.maxOrder) + 1 : 0;
+        const newExerciseId = randomUUID();
+        await tx.insert(workoutExercise).values({
+          id: newExerciseId,
+          userId,
+          name: quick.name,
+          note: quick.note,
+          mode: quick.mode,
+          status: "active",
+          sortOrder: nextSortOrder,
+        });
+        const [createdExercise] = await tx
+          .select()
+          .from(workoutExercise)
+          .where(and(eq(workoutExercise.userId, userId), eq(workoutExercise.id, newExerciseId)));
+        exerciseRow = createdExercise;
+      }
+    } else {
+      throw new WorkoutNotFound("项目不存在");
     }
 
     const [sameDayExisting] = await tx
@@ -452,46 +627,74 @@ export async function createWorkoutLog(
       .where(
         and(
           ownedActiveLog(userId),
-          eq(workoutLog.exerciseId, input.exerciseId),
+          eq(workoutLog.exerciseId, exerciseRow.id),
           eq(workoutLog.date, input.date),
         ),
       );
     if (sameDayExisting) {
-      throw new WorkoutConflict("该动作当天已打卡，请直接编辑当天记录。");
+      throw new WorkoutConflict("该项目当天已打卡，请直接编辑当天记录。");
     }
 
-    const metrics = computeWorkoutMetrics(input.sets);
     const id = randomUUID();
     const timeZone = process.env.APP_TIMEZONE ?? "Asia/Shanghai";
 
-    await tx.insert(workoutLog).values({
-      id,
-      userId,
-      exerciseId: exerciseRow.id,
-      seriesId: exerciseRow.id,
-      createPayloadHash: logCreateHash(input),
-      date: input.date,
-      timeZone,
-      exerciseName: exerciseRow.name,
-      sets: input.sets,
-      setCount: metrics.setCount,
-      totalReps: metrics.totalReps,
-      maxWeightKg: metrics.maxWeightKg.toFixed(2),
-      totalVolumeKg: metrics.totalVolumeKg.toFixed(2),
-      note: input.note,
-      requestId,
-      version: 1,
-    });
+    if (input.mode === "duration") {
+      await tx.insert(workoutLog).values({
+        id,
+        userId,
+        exerciseId: exerciseRow.id,
+        seriesId: exerciseRow.id,
+        createPayloadHash: logCreateHash(input),
+        date: input.date,
+        timeZone,
+        exerciseName: exerciseRow.name,
+        mode: "duration",
+        sets: [],
+        setCount: 0,
+        totalReps: 0,
+        maxWeightKg: "0.00",
+        totalVolumeKg: "0.00",
+        durationMinutes: input.durationMinutes,
+        intensity: input.intensity,
+        caloriesKcal: input.caloriesKcal,
+        note: input.note,
+        requestId,
+        version: 1,
+      });
+    } else {
+      const metrics = computeWorkoutMetrics(input.sets);
+      await tx.insert(workoutLog).values({
+        id,
+        userId,
+        exerciseId: exerciseRow.id,
+        seriesId: exerciseRow.id,
+        createPayloadHash: logCreateHash(input),
+        date: input.date,
+        timeZone,
+        exerciseName: exerciseRow.name,
+        mode: "sets",
+        sets: input.sets,
+        setCount: metrics.setCount,
+        totalReps: metrics.totalReps,
+        maxWeightKg: metrics.maxWeightKg.toFixed(2),
+        totalVolumeKg: metrics.totalVolumeKg.toFixed(2),
+        durationMinutes: null,
+        intensity: null,
+        caloriesKcal: input.caloriesKcal,
+        note: input.note,
+        requestId,
+        version: 1,
+      });
+    }
 
     const [inserted] = await tx
       .select()
       .from(workoutLog)
       .where(and(eq(workoutLog.userId, userId), eq(workoutLog.id, id)));
     const cmp = await computeComparisonInTx(tx, userId, inserted);
-    const exerciseMap = new Map<string, WorkoutExercise>([
-      [exerciseRow.id, exerciseDto(exerciseRow)],
-    ]);
-    return { entry: logDto(inserted, exerciseMap, cmp), created: true };
+    const exercise = exerciseDto(exerciseRow);
+    const exerciseMap = new Map<string, WorkoutExercise>([[exercise.id, exercise]]);
+    return { entry: logDto(inserted, exerciseMap, cmp), exercise, created: true };
   });
 }
 
@@ -510,6 +713,14 @@ export async function updateWorkoutLog(
       .where(and(ownedActiveLog(userId), eq(workoutLog.id, id)))
       .for("update");
     if (!existing) return null;
+
+    if (existing.mode !== input.mode) {
+      throw new WorkoutConflict(
+        existing.mode === "duration"
+          ? "该记录为按时长训练，请升级应用或使用时长方式编辑。"
+          : "该记录为力量逐组训练，请使用逐组方式编辑。",
+      );
+    }
 
     const loadExerciseMap = async (exerciseId: string | null) => {
       const map = new Map<string, WorkoutExercise>();
@@ -534,21 +745,47 @@ export async function updateWorkoutLog(
       throw new WorkoutConflict("这条记录已在别处更新，请刷新后再试。");
     }
 
-    const metrics = computeWorkoutMetrics(input.sets);
-    await tx
-      .update(workoutLog)
-      .set({
-        sets: input.sets,
-        setCount: metrics.setCount,
-        totalReps: metrics.totalReps,
-        maxWeightKg: metrics.maxWeightKg.toFixed(2),
-        totalVolumeKg: metrics.totalVolumeKg.toFixed(2),
-        note: input.note,
-        createPayloadHash: originalLogHash(existing),
-        version: version + 1,
-        updatedAt: new Date(),
-      })
-      .where(and(ownedActiveLog(userId), eq(workoutLog.id, id)));
+    const nextCalories =
+      input.caloriesKcal === undefined ? (existing.caloriesKcal ?? null) : input.caloriesKcal;
+
+    if (existing.mode === "duration") {
+      await tx
+        .update(workoutLog)
+        .set({
+          sets: [],
+          setCount: 0,
+          totalReps: 0,
+          maxWeightKg: "0.00",
+          totalVolumeKg: "0.00",
+          durationMinutes: input.durationMinutes,
+          intensity: input.intensity,
+          caloriesKcal: nextCalories,
+          note: input.note,
+          createPayloadHash: originalLogHash(existing),
+          version: version + 1,
+          updatedAt: new Date(),
+        })
+        .where(and(ownedActiveLog(userId), eq(workoutLog.id, id)));
+    } else {
+      const metrics = computeWorkoutMetrics(input.sets);
+      await tx
+        .update(workoutLog)
+        .set({
+          sets: input.sets,
+          setCount: metrics.setCount,
+          totalReps: metrics.totalReps,
+          maxWeightKg: metrics.maxWeightKg.toFixed(2),
+          totalVolumeKg: metrics.totalVolumeKg.toFixed(2),
+          durationMinutes: null,
+          intensity: null,
+          caloriesKcal: nextCalories,
+          note: input.note,
+          createPayloadHash: originalLogHash(existing),
+          version: version + 1,
+          updatedAt: new Date(),
+        })
+        .where(and(ownedActiveLog(userId), eq(workoutLog.id, id)));
+    }
 
     const [updated] = await tx
       .select()
@@ -596,13 +833,18 @@ export async function deleteWorkoutLog(
   });
 }
 
-/* ───────────────────────────── 面板、周复盘与单动作详情 ───────────────────────────── */
+/* ───────────────────────────── 面板、周复盘与单项目详情 ───────────────────────────── */
 
 async function entriesForWindow(
-  reader: WorkoutReader, userId: string, start: string, end: string,
+  reader: WorkoutReader,
+  userId: string,
+  start: string,
+  end: string,
   exerciseMap: Map<string, WorkoutExercise>,
 ) {
-  const rows = await reader.select().from(workoutLog)
+  const rows = await reader
+    .select()
+    .from(workoutLog)
     .where(and(ownedActiveLog(userId), between(workoutLog.date, start, end)));
   const comparisons = await comparisonsForWindow(reader, userId, start, rows);
   return rows.map((row) => logDto(row, exerciseMap, comparisons.get(row.id) ?? emptyComparison()));
@@ -610,29 +852,49 @@ async function entriesForWindow(
 
 async function previousWorkoutHints(reader: WorkoutReader, userId: string, date: string) {
   const earlier = alias(workoutLog, "earlier");
-  const lastId = reader.select({ id: earlier.id }).from(earlier)
-    .where(and(
-      eq(earlier.userId, userId), eq(earlier.exerciseId, workoutExercise.id),
-      lt(earlier.date, date), isNull(earlier.deletedAt),
-    )).orderBy(desc(earlier.date)).limit(1);
-  const rows = await reader.select({
-    exerciseId: workoutExercise.id,
-    logId: workoutLog.id,
-    date: workoutLog.date,
-    sets: workoutLog.sets,
-    setCount: workoutLog.setCount,
-    totalReps: workoutLog.totalReps,
-    maxWeightKg: workoutLog.maxWeightKg,
-    totalVolumeKg: workoutLog.totalVolumeKg,
-  }).from(workoutExercise)
+  const lastId = reader
+    .select({ id: earlier.id })
+    .from(earlier)
+    .where(
+      and(
+        eq(earlier.userId, userId),
+        eq(earlier.exerciseId, workoutExercise.id),
+        lt(earlier.date, date),
+        isNull(earlier.deletedAt),
+      ),
+    )
+    .orderBy(desc(earlier.date))
+    .limit(1);
+
+  const rows = await reader
+    .select({
+      exerciseId: workoutExercise.id,
+      logId: workoutLog.id,
+      date: workoutLog.date,
+      mode: workoutLog.mode,
+      sets: workoutLog.sets,
+      setCount: workoutLog.setCount,
+      totalReps: workoutLog.totalReps,
+      maxWeightKg: workoutLog.maxWeightKg,
+      totalVolumeKg: workoutLog.totalVolumeKg,
+      durationMinutes: workoutLog.durationMinutes,
+      intensity: workoutLog.intensity,
+      caloriesKcal: workoutLog.caloriesKcal,
+    })
+    .from(workoutExercise)
     .innerJoin(workoutLog, and(eq(workoutLog.userId, userId), eq(workoutLog.id, lastId)))
     .where(eq(workoutExercise.userId, userId));
 
   const hints: Record<string, WorkoutPreviousHint> = {};
   for (const { exerciseId, ...row } of rows) {
     hints[exerciseId] = {
-      ...row, sets: normalizeSets(row.sets),
-      maxWeightKg: Number(row.maxWeightKg), totalVolumeKg: Number(row.totalVolumeKg),
+      ...row,
+      sets: normalizeSets(row.sets),
+      maxWeightKg: Number(row.maxWeightKg),
+      totalVolumeKg: Number(row.totalVolumeKg),
+      durationMinutes: row.durationMinutes ?? null,
+      intensity: row.intensity ?? null,
+      caloriesKcal: row.caloriesKcal ?? null,
     };
   }
   return hints;
@@ -654,21 +916,31 @@ export async function getWorkoutDashboard(
   const previousWeekEnd = shiftDate(weekRange.weekStart, -1);
 
   const { exercises, reviewEntries, dayLogs, previousByExercise, recentDays } =
-    await db.transaction(async (tx) => {
-      const exercises = await listWorkoutExercises(userId, tx);
-      const byId = new Map(exercises.map((item) => [item.id, item]));
-      const reviewEntries = await entriesForWindow(tx, userId, previousWeekStart, weekRange.weekEnd, byId);
-      const dayLogs = date >= previousWeekStart && date <= weekRange.weekEnd
-        ? reviewEntries.filter((entry) => entry.date === date)
-        : await entriesForWindow(tx, userId, date, date, byId);
-      const previousByExercise = await previousWorkoutHints(tx, userId, date);
-      const { recentDays } = await getWorkoutNavSummary(userId, today, tx);
-      return { exercises, reviewEntries, dayLogs, previousByExercise, recentDays };
-    }, { isolationLevel: "repeatable read", accessMode: "read only" });
+    await db.transaction(
+      async (tx) => {
+        const exercises = await listWorkoutExercises(userId, tx);
+        const byId = new Map(exercises.map((item) => [item.id, item]));
+        const reviewEntries = await entriesForWindow(
+          tx,
+          userId,
+          previousWeekStart,
+          weekRange.weekEnd,
+          byId,
+        );
+        const dayLogs =
+          date >= previousWeekStart && date <= weekRange.weekEnd
+            ? reviewEntries.filter((entry) => entry.date === date)
+            : await entriesForWindow(tx, userId, date, date, byId);
+        const previousByExercise = await previousWorkoutHints(tx, userId, date);
+        const { recentDays } = await getWorkoutNavSummary(userId, today, tx);
+        return { exercises, reviewEntries, dayLogs, previousByExercise, recentDays };
+      },
+      { isolationLevel: "repeatable read", accessMode: "read only" },
+    );
 
   const exerciseOrderMap = new Map(exercises.map((item, idx) => [item.id, idx]));
 
-  // 选定日期当天的打卡记录（按动作列表顺序排，已删动作靠后）
+  // 选定日期当天的打卡记录（按项目列表顺序排，已删项目靠后）
   dayLogs.sort((a, b) => {
     const oa = a.exerciseId ? (exerciseOrderMap.get(a.exerciseId) ?? Infinity) : Infinity;
     const ob = b.exerciseId ? (exerciseOrderMap.get(b.exerciseId) ?? Infinity) : Infinity;
@@ -676,7 +948,7 @@ export async function getWorkoutDashboard(
     return a.createdAt.localeCompare(b.createdAt);
   });
 
-  // 周复盘：本周与上周汇总 + 本周动作对比明细（日期倒序，同日按动作顺序）
+  // 周复盘：本周与上周汇总 + 本周项目对比明细（日期倒序，同日按项目顺序）
   const weekEntries = reviewEntries
     .filter((entry) => entry.date >= weekRange.weekStart && entry.date <= weekRange.weekEnd)
     .sort((a, b) => {
@@ -735,16 +1007,33 @@ export async function getWorkoutExerciseDetail(
   );
 
   let totalSets = 0;
+  let totalDurationMinutes = 0;
+  let totalCalories = 0;
+  let hasCalories = false;
   let bestVolume: WorkoutBestRecord | null = null;
   let bestMaxWeight: WorkoutBestRecord | null = null;
+  let bestDuration: WorkoutDurationBestRecord | null = null;
 
   for (const entry of ascEntries) {
-    totalSets += entry.setCount;
-    if (!bestVolume || entry.totalVolumeKg > bestVolume.valueKg) {
-      bestVolume = { valueKg: entry.totalVolumeKg, date: entry.date, logId: entry.id };
+    if (entry.mode === "duration") {
+      if (entry.durationMinutes !== null) {
+        totalDurationMinutes += entry.durationMinutes;
+        if (!bestDuration || entry.durationMinutes > bestDuration.valueMinutes) {
+          bestDuration = { valueMinutes: entry.durationMinutes, date: entry.date, logId: entry.id };
+        }
+      }
+    } else {
+      totalSets += entry.setCount;
+      if (!bestVolume || entry.totalVolumeKg > bestVolume.valueKg) {
+        bestVolume = { valueKg: entry.totalVolumeKg, date: entry.date, logId: entry.id };
+      }
+      if (!bestMaxWeight || entry.maxWeightKg > bestMaxWeight.valueKg) {
+        bestMaxWeight = { valueKg: entry.maxWeightKg, date: entry.date, logId: entry.id };
+      }
     }
-    if (!bestMaxWeight || entry.maxWeightKg > bestMaxWeight.valueKg) {
-      bestMaxWeight = { valueKg: entry.maxWeightKg, date: entry.date, logId: entry.id };
+    if (entry.caloriesKcal !== null) {
+      totalCalories += entry.caloriesKcal;
+      hasCalories = true;
     }
   }
 
@@ -754,8 +1043,11 @@ export async function getWorkoutExerciseDetail(
     summary: {
       totalSessions: ascEntries.length,
       totalSets,
+      totalDurationMinutes,
+      totalCaloriesKcal: hasCalories ? totalCalories : null,
       bestVolume,
       bestMaxWeight,
+      bestDuration,
       latestComparison: history[0]?.comparison ?? null,
     },
     history,
@@ -765,6 +1057,8 @@ export async function getWorkoutExerciseDetail(
 export type WorkoutNavSummary = {
   todayExercises: number;
   todaySets: number;
+  todayDurationMinutes: number;
+  todayCaloriesKcal: number | null;
   recentDays: WorkoutRecentDay[];
 };
 
@@ -780,6 +1074,8 @@ export async function getWorkoutNavSummary(
       date: workoutLog.date,
       setCount: workoutLog.setCount,
       totalVolumeKg: workoutLog.totalVolumeKg,
+      durationMinutes: workoutLog.durationMinutes,
+      caloriesKcal: workoutLog.caloriesKcal,
     })
     .from(workoutLog)
     .where(
@@ -797,12 +1093,16 @@ export async function getWorkoutNavSummary(
       date: row.date,
       setCount: row.setCount,
       totalVolumeKg: round2(Number(row.totalVolumeKg)),
+      durationMinutes: row.durationMinutes ?? null,
+      caloriesKcal: row.caloriesKcal ?? null,
     })),
   );
   const todayItem = recentDays.find((item) => item.date === today);
   return {
     todayExercises: todayItem?.exerciseCount ?? 0,
     todaySets: todayItem?.totalSets ?? 0,
+    todayDurationMinutes: todayItem?.totalDurationMinutes ?? 0,
+    todayCaloriesKcal: todayItem?.totalCaloriesKcal ?? null,
     recentDays,
   };
 }

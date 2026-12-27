@@ -637,9 +637,9 @@ export const supplementCreateRequest = mysqlTable(
   ],
 );
 
-/* ---------------- 力量训练动作打卡与对比 ---------------- */
+/* ---------------- 运动训练动作打卡与对比 ---------------- */
 
-/** 个人力量训练动作清单（扁平，不强制分组）；归档或删除不影响历史打卡快照。 */
+/** 个人运动训练项目清单（支持按组次力量与按时长训练）；归档或删除不影响历史打卡快照。 */
 export const workoutExercise = mysqlTable(
   "bodytrace_workout_exercise",
   {
@@ -649,6 +649,7 @@ export const workoutExercise = mysqlTable(
       .references(() => user.id, { onDelete: "cascade" }),
     name: varchar("name", { length: 100 }).notNull(),
     note: varchar("note", { length: 255 }),
+    mode: varchar("mode", { length: 16, enum: ["sets", "duration"] }).notNull().default("sets"),
     status: varchar("status", { length: 16, enum: ["active", "archived"] }).notNull().default("active"),
     sortOrder: int("sort_order").notNull().default(0),
     createdAt: datetime("created_at", { mode: "date", fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3)`),
@@ -657,6 +658,7 @@ export const workoutExercise = mysqlTable(
   (t) => [
     index("workout_exercise_user_idx").on(t.userId, t.status, t.sortOrder),
     check("workout_exercise_status_valid", sql`${t.status} IN ('active', 'archived')`),
+    check("workout_exercise_mode_valid", sql`${t.mode} IN ('sets', 'duration')`),
   ],
 );
 
@@ -703,11 +705,15 @@ export const workoutLog = mysqlTable(
     createPayloadHash: varchar("create_payload_hash", { length: 64 }),
     timeZone: varchar("time_zone", { length: 64 }).notNull(),
     exerciseName: varchar("exercise_name", { length: 100 }).notNull(),
+    mode: varchar("mode", { length: 16, enum: ["sets", "duration"] }).notNull().default("sets"),
     sets: json("sets").$type<WorkoutSet[]>().notNull(),
     setCount: int("set_count").notNull(),
     totalReps: int("total_reps").notNull(),
     maxWeightKg: decimal("max_weight_kg", { precision: 7, scale: 2 }).notNull(),
     totalVolumeKg: decimal("total_volume_kg", { precision: 12, scale: 2 }).notNull(),
+    durationMinutes: int("duration_minutes"),
+    intensity: varchar("intensity", { length: 16, enum: ["easy", "moderate", "hard"] }),
+    caloriesKcal: int("calories_kcal"),
     note: varchar("note", { length: 300 }),
     requestId: varchar("request_id", { length: 36 }).notNull(),
     version: int("version").notNull().default(1),
@@ -729,14 +735,33 @@ export const workoutLog = mysqlTable(
     check(
       "workout_log_values_valid",
       sql`
-        ${t.setCount} >= 1 AND ${t.setCount} <= 30
-        AND ${t.totalReps} >= 1
-        AND ${t.maxWeightKg} >= 0 AND ${t.maxWeightKg} <= 1000
-        AND ${t.totalVolumeKg} >= 0
-        AND ${t.version} > 0
+        ${t.version} > 0
+        AND (${t.caloriesKcal} IS NULL OR (${t.caloriesKcal} >= 1 AND ${t.caloriesKcal} <= 5000))
         AND JSON_TYPE(${t.sets}) = 'ARRAY'
-        AND JSON_LENGTH(${t.sets}) >= 1
-        AND JSON_LENGTH(${t.sets}) <= 30
+        AND (
+          (
+            ${t.mode} = 'sets'
+            AND ${t.durationMinutes} IS NULL
+            AND ${t.intensity} IS NULL
+            AND ${t.setCount} >= 1 AND ${t.setCount} <= 30
+            AND ${t.totalReps} >= 1
+            AND ${t.maxWeightKg} >= 0 AND ${t.maxWeightKg} <= 1000
+            AND ${t.totalVolumeKg} >= 0
+            AND JSON_LENGTH(${t.sets}) >= 1
+            AND JSON_LENGTH(${t.sets}) <= 30
+          )
+          OR
+          (
+            ${t.mode} = 'duration'
+            AND ${t.durationMinutes} >= 1 AND ${t.durationMinutes} <= 600
+            AND (${t.intensity} IS NULL OR ${t.intensity} IN ('easy', 'moderate', 'hard'))
+            AND ${t.setCount} = 0
+            AND ${t.totalReps} = 0
+            AND ${t.maxWeightKg} = 0
+            AND ${t.totalVolumeKg} = 0
+            AND JSON_LENGTH(${t.sets}) = 0
+          )
+        )
       `,
     ),
   ],

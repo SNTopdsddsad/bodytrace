@@ -11,12 +11,15 @@ export async function POST(request: Request) {
   );
   if (!parsed.success) return invalidBody(parsed.error);
   try {
-    const { entry, created } = await createWorkoutLog(
+    const { entry, exercise, created } = await createWorkoutLog(
       session.user.id,
       parsed.data.requestId,
       parsed.data.log,
     );
-    return Response.json({ entry }, { status: created ? 201 : 200 });
+    return Response.json(
+      exercise ? { entry, exercise } : { entry },
+      { status: created ? 201 : 200 },
+    );
   } catch (error) {
     if (error instanceof WorkoutNotFound) {
       return Response.json({ error: error.message }, { status: 404 });

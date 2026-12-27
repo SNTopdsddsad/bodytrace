@@ -211,6 +211,13 @@
       "when": 1798120016494,
       "tag": "0029_account_purge_restore",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "5",
+      "when": 1798362558680,
+      "tag": "0030_workout_modes_and_calories",
+      "breakpoints": true
     }
   ]
 }

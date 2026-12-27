@@ -5,6 +5,7 @@ import {
   deleteWorkoutExercise,
   getWorkoutExerciseDetail,
   updateWorkoutExercise,
+  WorkoutConflict,
 } from "@/services/workouts";
 
 type Context = { params: Promise<{ id: string }> };
@@ -30,8 +31,15 @@ export async function PATCH(request: Request, { params }: Context) {
   }
   const parsed = workoutExercisePatchSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return invalidBody(parsed.error);
-  const exercise = await updateWorkoutExercise(session.user.id, id, parsed.data);
-  return exercise ? Response.json({ exercise }) : missing();
+  try {
+    const exercise = await updateWorkoutExercise(session.user.id, id, parsed.data);
+    return exercise ? Response.json({ exercise }) : missing();
+  } catch (error) {
+    if (error instanceof WorkoutConflict) {
+      return Response.json({ error: error.message }, { status: 409 });
+    }
+    throw error;
+  }
 }
 
 export async function DELETE(request: Request, { params }: Context) {

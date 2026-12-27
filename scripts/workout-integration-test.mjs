@@ -502,7 +502,161 @@ try {
       !bw2.json.entry.comparison.isVolumePr &&
       !bw2.json.entry.comparison.isMaxWeightPr);
 
-  console.log(`\n${passed} 项力量训练 MySQL 集成检查全部通过。`);
+  // 10. 按时长模式（瑜伽等）、可选消耗热量、一步直记与跨版本兼容保护
+  const quickYogaReq = randomUUID();
+  const quickYoga1 = await api(b, "/api/v1/workouts/logs", "POST", {
+    requestId: quickYogaReq,
+    log: {
+      quickExercise: { name: "流瑜伽", mode: "duration", note: "身心柔韧" },
+      date: yesterday,
+      durationMinutes: 30,
+      intensity: "easy",
+      caloriesKcal: 140,
+      note: "晨间开肩",
+    },
+  });
+  check(
+    "一步直记自动建项并完成时长+消耗热量打卡",
+    quickYoga1.status === 201 &&
+      quickYoga1.json.exercise?.mode === "duration" &&
+      quickYoga1.json.exercise?.name === "流瑜伽" &&
+      quickYoga1.json.entry.mode === "duration" &&
+      quickYoga1.json.entry.durationMinutes === 30 &&
+      quickYoga1.json.entry.intensity === "easy" &&
+      quickYoga1.json.entry.caloriesKcal === 140 &&
+      quickYoga1.json.entry.sets.length === 0 &&
+      quickYoga1.json.entry.setCount === 0,
+  );
+  const yogaEx = quickYoga1.json.exercise;
+
+  const quickYogaReplay = await api(b, "/api/v1/workouts/logs", "POST", {
+    requestId: quickYogaReq,
+    log: {
+      quickExercise: { name: "流瑜伽", mode: "duration", note: "身心柔韧" },
+      date: yesterday,
+      durationMinutes: 30,
+      intensity: "easy",
+      caloriesKcal: 140,
+      note: "晨间开肩",
+    },
+  });
+  check(
+    "一步直记同 requestId 重放幂等返回 200 且不重复建项",
+    quickYogaReplay.status === 200 &&
+      quickYogaReplay.json.entry.id === quickYoga1.json.entry.id &&
+      quickYogaReplay.json.exercise?.id === yogaEx.id,
+  );
+
+  // 归档后通过一步直记同名项目应自动恢复并保持走势连续
+  assert.equal((await api(b, `/api/v1/workouts/exercises/${yogaEx.id}`, "PATCH", { status: "archived" })).status, 200);
+  const quickYoga2 = await api(b, "/api/v1/workouts/logs", "POST", {
+    requestId: randomUUID(),
+    log: {
+      quickExercise: { name: "流瑜伽", mode: "duration" },
+      date: today,
+      durationMinutes: 45,
+      intensity: "moderate",
+      caloriesKcal: 195,
+    },
+  });
+  check(
+    "一步直记命中已归档同名同模式项目自动恢复并延续时长对比",
+    quickYoga2.status === 201 &&
+      quickYoga2.json.exercise?.id === yogaEx.id &&
+      quickYoga2.json.exercise?.status === "active" &&
+      quickYoga2.json.entry.comparison.durationDeltaMinutes === 15 &&
+      quickYoga2.json.entry.comparison.isDurationPr === true &&
+      quickYoga2.json.entry.comparison.caloriesDeltaKcal === 55 &&
+      quickYoga2.json.entry.comparison.isVolumePr === false,
+  );
+
+  // 已有记录项目禁止切换模式；空项目允许切换模式
+  const lockedModePatch = await api(b, `/api/v1/workouts/exercises/${yogaEx.id}`, "PATCH", { mode: "sets" });
+  check("已有历史记录的项目禁止切换记录模式并返回 409", lockedModePatch.status === 409);
+
+  const freshEx = (await api(b, "/api/v1/workouts/exercises", "POST", { name: "待定项目", mode: "sets" })).json.exercise;
+  const freshModeSwitch = await api(b, `/api/v1/workouts/exercises/${freshEx.id}`, "PATCH", { mode: "duration" });
+  check("尚无记录的项目允许切换记录模式", freshModeSwitch.status === 200 && freshModeSwitch.json.exercise.mode === "duration");
+
+  // 跨模式打卡/编辑拦截
+  check(
+    "向按时长项目提交逐组打卡返回 409",
+    (
+      await api(b, "/api/v1/workouts/logs", "POST", {
+        requestId: randomUUID(),
+        log: { exerciseId: freshEx.id, date: today, sets: [{ weightKg: 20, reps: 10 }] },
+      })
+    ).status === 409,
+  );
+  check(
+    "旧版客户端用逐组载荷编辑时长记录返回 409 不覆写原记录",
+    (
+      await api(b, `/api/v1/workouts/logs/${quickYoga2.json.entry.id}`, "PATCH", {
+        version: 1,
+        log: { sets: [{ weightKg: 10, reps: 10 }] },
+      })
+    ).status === 409,
+  );
+
+  // 旧客户端编辑力量记录不传 caloriesKcal 时保留已有热量；显式传 null 清空热量
+  const bwWithCal = await api(b, `/api/v1/workouts/logs/${bw2.json.entry.id}`, "PATCH", {
+    version: 1,
+    log: {
+      mode: "sets",
+      sets: [{ weightKg: 0, reps: 12 }, { weightKg: 0, reps: 12 }],
+      caloriesKcal: 130,
+      note: "手动填热量",
+    },
+  });
+  assert.equal(bwWithCal.status, 200);
+  const bwLegacyEdit = await api(b, `/api/v1/workouts/logs/${bw2.json.entry.id}`, "PATCH", {
+    version: 2,
+    log: {
+      sets: [{ weightKg: 0, reps: 13 }, { weightKg: 0, reps: 12 }],
+      note: "旧端加次数",
+    },
+  });
+  check(
+    "旧版客户端编辑力量记录省略 caloriesKcal 时保留服务端已有热量",
+    bwLegacyEdit.status === 200 && bwLegacyEdit.json.entry.caloriesKcal === 130,
+  );
+  const bwClearCal = await api(b, `/api/v1/workouts/logs/${bw2.json.entry.id}`, "PATCH", {
+    version: 3,
+    log: {
+      mode: "sets",
+      sets: [{ weightKg: 0, reps: 13 }, { weightKg: 0, reps: 12 }],
+      caloriesKcal: null,
+      note: "清空热量",
+    },
+  });
+  check(
+    "显式传 caloriesKcal: null 可清空已填消耗热量",
+    bwClearCal.status === 200 && bwClearCal.json.entry.caloriesKcal === null,
+  );
+
+  // 单项目时长详情与面板汇总校验
+  const yogaDetail = (await api(b, `/api/v1/workouts/exercises/${yogaEx.id}`)).json;
+  check(
+    "时长项目详情返回累计时长、单次最长与累计手动消耗且不误报重量最佳",
+    yogaDetail.summary.totalSessions === 2 &&
+      yogaDetail.summary.totalDurationMinutes === 75 &&
+      yogaDetail.summary.totalCaloriesKcal === 335 &&
+      yogaDetail.summary.bestDuration?.valueMinutes === 45 &&
+      yogaDetail.summary.bestVolume === null &&
+      yogaDetail.summary.bestMaxWeight === null,
+  );
+
+  const bTodayDash = (await api(b, `/api/v1/workouts?date=${today}`)).json;
+  const todayRecent = bTodayDash.recentDays.find((d) => d.date === today);
+  check(
+    "训练面板近 15 日摘要与周复盘准确聚合时长与手动消耗",
+    todayRecent?.totalDurationMinutes === 45 &&
+      todayRecent?.totalCaloriesKcal === 195 &&
+      bTodayDash.weekReview.current.totalDurationMinutes >= 45 &&
+      bTodayDash.weekReview.current.totalCaloriesKcal >= 195,
+  );
+
+  console.log(`\n${passed} 项运动训练 MySQL 集成检查全部通过。`);
 } finally {
   try {
     await stop();

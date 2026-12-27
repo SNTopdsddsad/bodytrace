@@ -305,14 +305,17 @@ test("GET /api/v1/export 数据完整性：隔离账号与软删除行、精准�
         ('sp-200d', 'user-pro', null, '2026-05-01', 'bedtime', '22:30', 'Asia/Shanghai', '甘氨酸镁', '1.50', '粒', '200mg', '助眠', 1, 'sreq-2', 1, '2026-05-01 14:30:00.000', '2026-05-01 14:30:00.000', null),
         ('sp-deleted', 'user-pro', null, '2026-12-25', 'lunch', '12:30', 'Asia/Shanghai', '已删补剂', '1.00', '片', null, null, 0, 'sreq-3', 2, '2026-12-25 04:30:00.000', '2026-12-25 04:31:00.000', '2026-12-25 04:31:00.000');
 
-    INSERT INTO bodytrace_workout_exercise(id, user_id, name, note, status, sort_order, created_at, updated_at)
-      VALUES ('ex-pullup', 'user-pro', '自重引体向上（宽握）', null, 'active', 0, '2026-01-01 00:00:00.000', '2026-12-01 00:00:00.000');
-
-    INSERT INTO bodytrace_workout_log(id, user_id, exercise_id, date, series_id, create_payload_hash, time_zone, exercise_name, sets, set_count, total_reps, max_weight_kg, total_volume_kg, note, request_id, version, created_at, updated_at, deleted_at)
+    INSERT INTO bodytrace_workout_exercise(id, user_id, name, note, mode, status, sort_order, created_at, updated_at)
       VALUES
-        ('wk-today', 'user-pro', 'ex-pullup', '2026-12-25', 'ex-pullup', 'h1', 'Asia/Shanghai', '旧动作名', '[{"weightKg":0,"reps":10},{"weightKg":0,"reps":8}]', 2, 18, '0.00', '0.00', '全程自重', 'wreq-1', 1, '2026-12-25 09:00:00.000', '2026-12-25 09:00:00.000', null),
-        ('wk-200d-orphan', 'user-pro', null, '2026-05-01', 'ex-old', 'h2', 'Asia/Shanghai', '杠铃深蹲', '[{"weightKg":80,"reps":5}]', 1, 5, '80.00', '400.00', null, 'wreq-2', 1, '2026-05-01 09:00:00.000', '2026-05-01 09:00:00.000', null),
-        ('wk-deleted', 'user-pro', 'ex-pullup', '2026-12-24', 'ex-pullup', 'h3', 'Asia/Shanghai', '旧动作名', '[{"weightKg":0,"reps":6}]', 1, 6, '0.00', '0.00', null, 'wreq-3', 2, '2026-12-24 09:00:00.000', '2026-12-24 09:01:00.000', '2026-12-24 09:01:00.000');
+        ('ex-pullup', 'user-pro', '自重引体向上（宽握）', null, 'sets', 'active', 0, '2026-01-01 00:00:00.000', '2026-12-01 00:00:00.000'),
+        ('ex-yoga', 'user-pro', '晨间流瑜伽', '身心柔韧', 'duration', 'active', 1, '2026-01-02 00:00:00.000', '2026-12-01 00:00:00.000');
+
+    INSERT INTO bodytrace_workout_log(id, user_id, exercise_id, date, series_id, create_payload_hash, time_zone, exercise_name, mode, sets, set_count, total_reps, max_weight_kg, total_volume_kg, duration_minutes, intensity, calories_kcal, note, request_id, version, created_at, updated_at, deleted_at)
+      VALUES
+        ('wk-today', 'user-pro', 'ex-pullup', '2026-12-25', 'ex-pullup', 'h1', 'Asia/Shanghai', '旧动作名', 'sets', '[{"weightKg":0,"reps":10},{"weightKg":0,"reps":8}]', 2, 18, '0.00', '0.00', null, null, 110, '全程自重', 'wreq-1', 1, '2026-12-25 09:00:00.000', '2026-12-25 09:00:00.000', null),
+        ('wk-today-yoga', 'user-pro', 'ex-yoga', '2026-12-25', 'ex-yoga', 'h4', 'Asia/Shanghai', '晨间流瑜伽', 'duration', '[]', 0, 0, '0.00', '0.00', 45, 'easy', 165, '舒展肩背', 'wreq-4', 1, '2026-12-25 09:30:00.000', '2026-12-25 09:30:00.000', null),
+        ('wk-200d-orphan', 'user-pro', null, '2026-05-01', 'ex-old', 'h2', 'Asia/Shanghai', '杠铃深蹲', 'sets', '[{"weightKg":80,"reps":5}]', 1, 5, '80.00', '400.00', null, null, null, null, 'wreq-2', 1, '2026-05-01 09:00:00.000', '2026-05-01 09:00:00.000', null),
+        ('wk-deleted', 'user-pro', 'ex-pullup', '2026-12-24', 'ex-pullup', 'h3', 'Asia/Shanghai', '旧动作名', 'sets', '[{"weightKg":0,"reps":6}]', 1, 6, '0.00', '0.00', null, null, null, null, 'wreq-3', 2, '2026-12-24 09:00:00.000', '2026-12-24 09:01:00.000', '2026-12-24 09:01:00.000');
   `);
 
   // 1. 全量导出（scope=all）覆盖 200 天前的历史记录
@@ -335,10 +338,11 @@ test("GET /api/v1/export 数据完整性：隔离账号与软删除行、精准�
     ["sp-today", "sp-200d"],
   );
   assert.deepEqual(
-    allData.workoutLogs.map((w) => [w.id, w.exerciseName, w.totalVolumeKg]),
+    allData.workoutLogs.map((w) => [w.id, w.exerciseName, w.mode, w.totalVolumeKg, w.durationMinutes, w.intensity, w.caloriesKcal]),
     [
-      ["wk-today", "自重引体向上（宽握）", 0],
-      ["wk-200d-orphan", "杠铃深蹲", 400],
+      ["wk-today", "自重引体向上（宽握）", "sets", 0, null, null, 110],
+      ["wk-today-yoga", "晨间流瑜伽", "duration", 0, 45, "easy", 165],
+      ["wk-200d-orphan", "杠铃深蹲", "sets", 400, null, null, null],
     ],
   );
 
@@ -351,7 +355,7 @@ test("GET /api/v1/export 数据完整性：隔离账号与软删除行、精准�
     ["m-today-bf", "m-today-dinner", "m-60d"],
   );
   assert.equal(d90Data.supplementIntakes.length, 1);
-  assert.equal(d90Data.workoutLogs.length, 1);
+  assert.equal(d90Data.workoutLogs.length, 2);
 
   // 3. 近 30 天导出（默认 scope=30d）：排除 60 天前记录
   const d30Res = await exportRoute.GET(new Request("https://bodytrace.example.com/api/v1/export"));
@@ -366,6 +370,7 @@ test("GET /api/v1/export 数据完整性：隔离账号与软删除行、精准�
     d30Data.measurements.map((m) => m.id),
     ["ms-today-w"],
   );
+  assert.equal(d30Data.workoutLogs.length, 2);
 
   // 4. 指定单日导出（scope=day&date=2026-10-20）
   const dayRes = await exportRoute.GET(

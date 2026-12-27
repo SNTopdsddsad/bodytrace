@@ -3,7 +3,7 @@ import { isValidDateStr, shiftDate } from "./date";
 import type { MealType } from "./nutrition";
 import type { Measurement } from "./measurements";
 import type { SupplementIntake } from "./supplements";
-import type { WorkoutSet } from "./workouts";
+import type { WorkoutIntensity, WorkoutMode, WorkoutSet } from "./workouts";
 import type { appleStoreEnvironments } from "@/db/schema";
 
 export type ExportStoreEnvironment = (typeof appleStoreEnvironments)[number];
@@ -95,11 +95,15 @@ export type ExportWorkoutLog = {
   exerciseArchived: boolean;
   date: string;
   timeZone: string;
+  mode: WorkoutMode;
   sets: WorkoutSet[];
   setCount: number;
   totalReps: number;
   maxWeightKg: number;
   totalVolumeKg: number;
+  durationMinutes: number | null;
+  intensity: WorkoutIntensity | null;
+  caloriesKcal: number | null;
   note: string | null;
   version: number;
   createdAt: string;
